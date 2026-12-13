@@ -55,6 +55,14 @@ cargo build --release --locked
 
 All state stays local under `%LOCALAPPDATA%\viro\`, scoped by a hash of the canonical vault path: `layout-<hash>.bin` holds graph positions and pins, `layout-<hash>.json` holds the workspace (schema 2). Workspaces saved by older versions still load, and fields this version no longer knows are ignored. Only one window can save a given vault and profile; other windows open read-only. Local state can contain private filenames and queries.
 
+Graph and list colours come from each note's top-level folder. To pin a colour for a folder, add it to `%LOCALAPPDATA%\viro\domains.json`:
+
+```json
+{ "Projects": "#9b7bff", "Research": "#35e9dd" }
+```
+
+Folders not listed get a stable colour from the built-in palette. Viro reads the file at startup.
+
 ## Local MCP server
 
 `viro-mcp` speaks newline-delimited JSON-RPC over stdio, opens no network ports and never writes to the vault.
@@ -87,3 +95,7 @@ cargo build --release --locked
 | `src/ui/extensions/lua` | Luau runtime, package validation and Community registry |
 | `src/bin/viro-mcp` | MCP server |
 | `tests/mcp.rs` | Stdio integration test for `viro-mcp` |
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.

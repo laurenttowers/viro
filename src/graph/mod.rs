@@ -1,7 +1,7 @@
 pub mod filters;
 use crate::parse::{Files, Index, Info};
 use eframe::egui::Color32;
-use std::collections::HashMap;
+use std::{collections::HashMap, sync::OnceLock};
 #[derive(PartialEq, Clone, Copy)]
 pub enum Kind {
     Note,
@@ -94,15 +94,34 @@ impl Node {
         self.incoming.iter().chain(&self.outgoing).copied()
     }
 }
+/// Per-domain colour overrides from `%LOCALAPPDATA%\\viro\\domains.json`, a JSON
+/// object mapping a top-level folder name to `"#rrggbb"`. Read once per process;
+/// a missing or malformed file leaves every domain on the generated palette.
+fn domain_colors() -> &'static HashMap<String, Color32> {
+    static COLORS: OnceLock<HashMap<String, Color32>> = OnceLock::new();
+    COLORS.get_or_init(|| {
+        std::env::var_os("LOCALAPPDATA")
+            .map(|base| {
+                std::path::Path::new(&base)
+                    .join("viro")
+                    .join("domains.json")
+            })
+            .and_then(|path| std::fs::read(path).ok())
+            .map_or_else(HashMap::new, |bytes| parse_domain_colors(&bytes))
+    })
+}
+fn parse_domain_colors(bytes: &[u8]) -> HashMap<String, Color32> {
+    serde_json::from_slice::<HashMap<String, String>>(bytes)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(domain, hex)| Some((domain, Color32::from_hex(&hex).ok()?)))
+        .collect()
+}
 pub fn color(domain: &str) -> Color32 {
+    if let Some(&c) = domain_colors().get(domain) {
+        return c;
+    }
     let [r, g, b] = match domain {
-        "10 Roblox Knowledge" => [155, 123, 255],
-        "20 R6 Animation" => [157, 59, 227],
-        "30 VFX" => [238, 47, 111],
-        "40 Modelling and Building" => [246, 116, 50],
-        "80 Skills" => [47, 238, 159],
-        "90 Orin Research" => [53, 233, 221],
-        "_meta" => [154, 220, 244],
         "Root" => [255; 3],
         _ => {
             // Stable across vaults and bounded even for very long domain names.
@@ -124,6 +143,13 @@ pub fn color(domain: &str) -> Color32 {
         }
     };
     Color32::from_rgb(r, g, b)
+}
+#[test]
+fn domain_colors_accept_hex_and_skip_bad_entries() {
+    let colors = parse_domain_colors(br##"{"Notes": "#9b7bff", "Bad": "blue", "Short": "#12"}"##);
+    assert_eq!(colors.get("Notes"), Some(&Color32::from_rgb(155, 123, 255)));
+    assert!(!colors.contains_key("Bad"));
+    assert!(parse_domain_colors(b"not json").is_empty());
 }
 #[derive(Default)]
 pub struct Graph {
