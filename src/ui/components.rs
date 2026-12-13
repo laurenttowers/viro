@@ -300,15 +300,7 @@ pub fn glyph(ui: &mut Ui, icon: Icon, color: Color32) {
     draw_icon(ui, rect.center(), icon, color)
 }
 pub fn row_fill(ui: &Ui, r: &Response, active: bool) {
-    let t = ui.ctx().animate_bool_with_time(
-        r.id.with("over"),
-        r.hovered(),
-        if ui.style().animation_time > 0. {
-            HOVER_TIME
-        } else {
-            0.
-        },
-    );
+    let t = ink(ui, r.id.with("over"), r.hovered(), HOVER_TIME);
     let fill = if r.is_pointer_button_down_on() {
         tokens().pressed
     } else if active {
@@ -366,12 +358,20 @@ pub fn page_mark(ui: &mut Ui, icon: Icon) {
 
 pub fn brand(ui: &mut Ui, size: f32) {
     let dark = ui.visuals().dark_mode;
-    let id = Id::new(("viro-mark", dark));
+    let hero = size >= 60.;
+    let id = Id::new(("viro-mark", dark, hero));
     let tex = ui.data_mut(|data| data.get_temp::<TextureHandle>(id));
     let tex = tex.unwrap_or_else(|| {
         let tex = ui.ctx().load_texture(
             if dark { "Viro" } else { "Viro-light" },
-            ColorImage::from_rgba_unmultiplied([128, 128], &crate::mark::glyph_pixels(128, dark)),
+            ColorImage::from_rgba_unmultiplied(
+                [128, 128],
+                &if hero {
+                    crate::mark::engraved(128, dark)
+                } else {
+                    crate::mark::glyph_pixels(128, dark)
+                },
+            ),
             TextureOptions::LINEAR,
         );
         ui.data_mut(|data| data.insert_temp(id, tex.clone()));
@@ -443,9 +443,54 @@ fn search_input(ui: &mut Ui, text: &mut String, hint: &str, id: Id, clearable: b
                     0.
                 };
                 let width = ui.available_width() - margin.sum().x - reserve;
+                let mut syntax = |ui: &Ui, text: &dyn TextBuffer, _: f32| {
+                    let mut job = text::LayoutJob::default();
+                    let font = FontId::proportional(18.);
+                    for word in text.as_str().split_inclusive(char::is_whitespace) {
+                        let len = word
+                            .find(':')
+                            .filter(|&i| {
+                                matches!(
+                                    &word[..i],
+                                    "tag"
+                                        | "task"
+                                        | "task-todo"
+                                        | "task-done"
+                                        | "file"
+                                        | "path"
+                                        | "alias"
+                                        | "heading"
+                                        | "section"
+                                        | "block"
+                                        | "line"
+                                        | "content"
+                                        | "code"
+                                        | "match-case"
+                                        | "ignore-case"
+                                )
+                            })
+                            .map_or(0, |i| i + 1);
+                        for (part, color) in [
+                            (&word[..len], tokens().lavender),
+                            (&word[len..], tokens().text),
+                        ] {
+                            if !part.is_empty() {
+                                job.append(part, 0., TextFormat::simple(font.clone(), color));
+                            }
+                        }
+                    }
+                    if job.sections.is_empty() {
+                        job =
+                            text::LayoutJob::simple_singleline(String::new(), font, tokens().text);
+                    }
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let mut edit = TextEdit::singleline(text);
+                if id == Id::new("note search") {
+                    edit = edit.font(FontId::proportional(18.)).layouter(&mut syntax);
+                }
                 let mut response = ui.add(
-                    TextEdit::singleline(text)
-                        .id(id)
+                    edit.id(id)
                         .frame(false)
                         .margin(margin)
                         .hint_text(hint)
@@ -651,7 +696,21 @@ pub(super) fn view_choices<T: Copy + PartialEq>(
     let mut changed = false;
     let mut choices = |ui: &mut Ui| {
         for &(option, label) in options {
-            changed |= ui.selectable_value(value, option, label).changed();
+            let active = *value == option;
+            let response = ui.add(
+                Button::new(RichText::new(label).color(if active {
+                    tokens().lavender
+                } else {
+                    tokens().secondary
+                }))
+                .frame_when_inactive(false),
+            );
+            active_rule(ui, &response, active);
+            if response.clicked() {
+                *value = option;
+                changed |= !active;
+                ui.close_kind(UiKind::Popup);
+            }
         }
     };
     if ui.available_size_before_wrap().x >= needed {

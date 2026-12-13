@@ -41,6 +41,13 @@ impl App {
     }
 
     pub(super) fn canvas(&mut self, ui: &mut Ui) {
+        if self.g.notes == 0 {
+            self.empty_vault(ui);
+            return;
+        }
+        if self.show_folio(ui) {
+            return;
+        }
         let slot = self.graph_runtime.pane;
         let previous = (self.offset, self.zoom, self.fit, self.fly);
         if let Some((offset, zoom, fit)) = self.graph_runtime.cameras[slot] {

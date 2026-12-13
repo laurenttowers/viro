@@ -19,6 +19,24 @@ pub(super) struct Find {
     source: Option<Arc<str>>,
 }
 impl Find {
+    pub(super) fn reset_focus(&mut self) {
+        self.focused = false;
+    }
+    pub(super) fn draft(
+        &mut self,
+        ui: &mut Ui,
+        open: &mut bool,
+        text: &str,
+    ) -> Option<Range<usize>> {
+        let source = self
+            .source
+            .as_ref()
+            .filter(|s| s.as_ref() == text)
+            .cloned()
+            .unwrap_or_else(|| Arc::from(text));
+        let at = self.ui(ui, open, &source)?;
+        self.pattern.as_ref()?.find_at(text, at).map(|m| m.range())
+    }
     fn update(&mut self, source: &Arc<str>) {
         self.current = 0;
         self.source = Some(source.clone());

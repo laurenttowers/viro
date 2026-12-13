@@ -36,14 +36,14 @@ pub(super) struct Tokens {
 }
 const MIDNIGHT: Tokens = Tokens {
     window: rgb(0x09090b),
-    sidebar: rgb(0x101012),
-    bg: rgb(0x111113),
+    sidebar: rgb(0x0e0e11),
+    bg: rgb(0x101014),
     panel: rgb(0x171719),
     elevated: rgb(0x19191c),
     input: rgb(0x1c1c20),
     hover: rgb(0x202023),
-    selected: rgb(0x252528),
-    pressed: rgb(0x303035),
+    selected: rgb(0x302444),
+    pressed: rgb(0x443360),
     subtle: rgb(0x1f1f23),
     border: rgb(0x29292e),
     strong: rgb(0x37373d),
@@ -57,13 +57,16 @@ const MIDNIGHT: Tokens = Tokens {
     warning: rgb(0xf5b454),
     error: rgb(0xf26785),
     info: rgb(0x69a8ff),
-    radius: 12,
+    radius: 5,
 };
 thread_local! {static PAINT:Cell<Tokens> = const {Cell::new(MIDNIGHT)};}
 pub(super) fn tokens() -> Tokens {
     PAINT.get()
 }
 pub(super) struct Scope(Tokens);
+pub(super) fn scope(p: Tokens) -> Scope {
+    Scope(PAINT.replace(p))
+}
 impl Drop for Scope {
     fn drop(&mut self) {
         PAINT.set(self.0);
@@ -136,7 +139,7 @@ const PRESETS: [(&str, [u32; 7]); 10] = [
     (
         "Viro Midnight",
         [
-            0x09090b, 0x101012, 0x19191c, 0xf4f4f5, 0x9999a6, 0xb69afa, 0x29292e,
+            0x09090b, 0x0e0e11, 0x19191c, 0xf4f4f5, 0x9999a6, 0xb69afa, 0x29292e,
         ],
     ),
     (
@@ -166,7 +169,7 @@ const PRESETS: [(&str, [u32; 7]); 10] = [
     (
         "Paper",
         [
-            0xfbf9f4, 0xefece5, 0xffffff, 0x232322, 0x5d5c58, 0x60439e, 0xcac6bb,
+            0xf7f6f2, 0xecebe7, 0xfffefa, 0x171619, 0x65636a, 0x6346b4, 0xc9c8c5,
         ],
     ),
     (
@@ -233,7 +236,7 @@ impl Theme {
                 hover: None,
             },
             layout: Layout {
-                corner_radius: 12,
+                corner_radius: 5,
                 density: Density::Comfortable,
             },
         }
@@ -338,12 +341,88 @@ impl Appearance {
     }
 }
 type FontJob = search::Job<Option<(FontDefinitions, bool)>>;
+// These two Windows faces exceed 25 MiB together before rasterization.
+// Discover their use off the typing path and load each at most once per theme.
+#[derive(Clone, Copy, Default, PartialEq)]
+struct Coverage {
+    emoji: bool,
+    cjk: bool,
+}
+impl Coverage {
+    fn observe(&mut self, text: &str) {
+        if text.is_ascii() || self.emoji && self.cjk {
+            return;
+        }
+        for ch in text.chars() {
+            match ch as u32 {
+                0x1f000..=0x1faff | 0xfe0f => self.emoji = true,
+                0x3000..=0x9fff | 0xac00..=0xd7af | 0xf900..=0xfaff => self.cjk = true,
+                _ => {}
+            }
+        }
+    }
+    fn install(self, fonts: &mut FontDefinitions) {
+        let dir = std::path::PathBuf::from(
+            std::env::var_os("WINDIR").unwrap_or_else(|| "C:/Windows".into()),
+        )
+        .join("Fonts");
+        for (requested, name) in [(self.emoji, "seguiemj"), (self.cjk, "malgun")] {
+            if requested {
+                if let Ok(bytes) = std::fs::read(dir.join(format!("{name}.ttf"))) {
+                    fonts
+                        .font_data
+                        .insert(name.into(), FontData::from_owned(bytes).into());
+                    for family in fonts.families.values_mut() {
+                        family.push(name.into());
+                    }
+                }
+            }
+        }
+    }
+}
 #[derive(Default)]
 pub(super) struct ThemeState {
+    coverage: Coverage,
+    scan: Option<search::Job<Coverage>>,
     loaded: assets::Loaded,
     pending_fonts: Option<FontJob>,
     last: Option<(Tokens, bool, i8, i8, i8, bool)>,
     hex: Option<(usize, String)>,
+}
+impl ThemeState {
+    pub(super) fn observe_graph(&mut self, graph: &std::sync::Arc<crate::graph::Graph>) {
+        let graph = graph.clone();
+        self.scan = Some(search::Job::new(move |cancel| {
+            let mut needed = Coverage::default();
+            for n in &graph.nodes {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) || needed.emoji && needed.cjk {
+                    break;
+                }
+                needed.observe(&n.path);
+                needed.observe(&n.info.source);
+            }
+            needed
+        }));
+    }
+    fn observe_input(&mut self, ctx: &Context) -> Coverage {
+        let mut needed = self.coverage;
+        if let Some(extra) = self.scan.as_ref().and_then(|job| job.poll(ctx)) {
+            self.scan = None;
+            needed.cjk |= extra.cjk;
+            needed.emoji |= extra.emoji;
+        }
+        ctx.input(|i| {
+            for event in &i.events {
+                match event {
+                    Event::Text(s)
+                    | Event::Paste(s)
+                    | Event::Ime(ImeEvent::Commit(s) | ImeEvent::Preedit(s)) => needed.observe(s),
+                    _ => {}
+                }
+            }
+        });
+        needed
+    }
 }
 impl App {
     pub(super) fn base_theme(&self, ctx: &Context) -> Tokens {
@@ -373,12 +452,17 @@ impl App {
     }
     pub(super) fn apply_appearance(&mut self, ctx: &Context) -> Scope {
         let a = &self.ws.layout.appearance;
-        if self.platform.theme.loaded.faces != a.assets.faces {
+        let needed = self.platform.theme.observe_input(ctx);
+        if self.platform.theme.loaded.faces != a.assets.faces
+            || self.platform.theme.coverage != needed
+        {
+            self.platform.theme.coverage = needed;
             self.platform.theme.loaded.faces.clone_from(&a.assets.faces);
             let root = self.root.clone();
             let faces = a.assets.faces.clone();
             self.platform.theme.pending_fonts = Some(search::Job::new(move |cancel| {
                 let mut fonts = base_fonts();
+                needed.install(&mut fonts);
                 let valid = assets::custom_fonts(&mut fonts, &root, &faces, cancel);
                 Some((fonts, valid))
             }));
@@ -402,7 +486,7 @@ impl App {
         }
         let p = self.base_theme(ctx);
         let p = self.plugin_theme(p);
-        let scope = Scope(PAINT.replace(p));
+        let scope = scope(p);
         let signature = (
             p,
             a.compact(),
@@ -669,17 +753,41 @@ impl App {
         }
     }
 }
-pub const GAP: i8 = 8;
+pub const GAP: i8 = 4;
 
 pub const RAIL: f32 = 52.;
-pub const NAV_HEIGHT: f32 = 30.;
+pub const NAV_HEIGHT: f32 = 32.;
 pub const ICON_SIZE: f32 = 16.;
 pub const CONTROL: f32 = 26.;
-pub const ROW_RADIUS: u8 = 8;
+pub const ROW_RADIUS: u8 = 4;
 pub const BODY: f32 = 14.;
-pub const LABEL: f32 = 13.;
+pub const LABEL: f32 = 14.;
 pub const META: f32 = 12.;
 pub const HOVER_TIME: f32 = 0.1;
+
+/// Interruptible ink feedback. The application speed control scales every
+/// duration, and reduced motion resolves to the target in the input frame.
+pub(super) fn ink(ui: &Ui, id: Id, active: bool, seconds: f32) -> f32 {
+    let duration = seconds * ui.style().animation_time / 0.12;
+    if duration <= 0. {
+        return if active { 1. } else { 0. };
+    }
+    let t = ui.ctx().animate_bool_with_time(id, active, duration);
+    t * t * (3. - 2. * t)
+}
+
+pub(super) fn active_rule(ui: &Ui, response: &Response, active: bool) {
+    let amount = ink(ui, response.id.with("rule"), active, 0.14);
+    if amount > 0. {
+        let r = response.rect;
+        let radius = (r.width() * 0.5 - 5.).max(1.) * amount;
+        ui.painter().hline(
+            r.center().x - radius..=r.center().x + radius,
+            r.bottom(),
+            Stroke::new(1.5_f32, tokens().accent.gamma_multiply(amount)),
+        );
+    }
+}
 pub const PANEL_TIME: f32 = 0.17;
 
 pub fn semibold(size: f32) -> FontId {
@@ -761,14 +869,15 @@ fn style(ctx: &Context, a: &Appearance, reduced: bool, delay: f32) {
     v.extreme_bg_color = tokens().input;
     v.faint_bg_color = tokens().panel;
     v.code_bg_color = tokens().selected;
-    v.selection.bg_fill = tokens().selected;
+    v.selection.bg_fill = tokens().selected.lerp_to_gamma(tokens().accent, 0.14);
+    v.text_cursor.stroke = Stroke::new(1.6_f32, tokens().lavender);
     v.selection.stroke = Stroke::new(1.5_f32, tokens().lavender);
     v.hyperlink_color = tokens().lavender;
     v.warn_fg_color = tokens().warning;
     v.error_fg_color = tokens().error;
     v.weak_text_color = Some(tokens().muted);
     v.window_corner_radius = tokens().radius.into();
-    v.menu_corner_radius = 9.into();
+    v.menu_corner_radius = 6.into();
     v.window_stroke = Stroke::new(1_f32, tokens().strong);
     v.window_highlight_topmost = false;
     v.popup_shadow = Shadow {
@@ -825,7 +934,7 @@ fn style(ctx: &Context, a: &Appearance, reduced: bool, delay: f32) {
     }
     s.spacing.item_spacing =
         vec2(6., if a.compact() { 2. } else { 4. }) + Vec2::splat(f32::from(a.spacing));
-    s.spacing.button_padding = vec2(10., 4.);
+    s.spacing.button_padding = vec2(9., 4.);
     s.spacing.interact_size = vec2(28., CONTROL);
     s.spacing.menu_margin = 6.into();
     s.spacing.scroll.bar_width = 8.;

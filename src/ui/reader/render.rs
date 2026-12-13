@@ -64,6 +64,8 @@ pub(super) struct Page<'a> {
     pub pattern: Option<&'a Regex>,
     pub visible: Option<usize>,
     pub next: Option<(usize, Option<usize>, u8)>,
+    pub toggle: Option<usize>,
+    pub edit_revision: Option<u64>,
 }
 impl Paragraph {
     pub(super) fn anchor(&self, raw: &str, offset: usize) -> Option<usize> {
@@ -119,7 +121,15 @@ impl Page<'_> {
             s.format.extra_letter_spacing = self.app.prefs.tracking;
             let line = if p.heading.is_some() {
                 s.format.font_id.size *= self.app.prefs.heading_scale;
-                1.32
+                if width.is_finite() {
+                    s.format.font_id.size = s
+                        .format
+                        .font_id
+                        .size
+                        .min((width * 0.09).max(1.5 * self.app.prefs.size));
+                }
+                s.format.extra_letter_spacing -= s.format.font_id.size * 0.022;
+                1.26
             } else {
                 self.app.prefs.line
             };
@@ -162,6 +172,55 @@ impl Page<'_> {
             );
             if self.scroll {
                 ui.scroll_to_rect(row, Some(Align::Center))
+            }
+        }
+        if let Some(task) = &p.task {
+            let caret = galley.pos_from_cursor(eframe::egui::text::CCursor::new(task.character));
+            let size = self.app.prefs.size;
+            let center = response.rect.min + caret.center().to_vec2() + vec2(size * 0.5, 0.);
+            let rect = Rect::from_center_size(center, Vec2::splat(size * 0.91));
+            let interactive = task.editable && self.edit_revision.is_some() && ui.is_enabled();
+            let hit = if interactive {
+                let hit = ui
+                    .interact(
+                        rect.expand(3.),
+                        response.id.with(("task", self.edit_revision, task.offset)),
+                        Sense::click(),
+                    )
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                hit.widget_info(|| {
+                    WidgetInfo::selected(WidgetType::Checkbox, true, task.done, p.job.text.trim())
+                });
+                if hit.clicked() {
+                    self.toggle = Some(task.offset);
+                }
+                hit.hovered() || hit.has_focus()
+            } else {
+                false
+            };
+            let ink = tokens().lavender;
+            if hit {
+                ui.painter()
+                    .rect_filled(rect.expand(3.), 5., tokens().purple_bg);
+            }
+            if task.done {
+                ui.painter().rect_filled(rect, 3., ink);
+                let d = size * 0.3;
+                ui.painter().add(Shape::line(
+                    vec![
+                        center + vec2(-d, 0.),
+                        center + vec2(-0.25 * d, 0.7 * d),
+                        center + vec2(d, -0.72 * d),
+                    ],
+                    Stroke::new(size * 0.1, tokens().bg),
+                ));
+            } else {
+                ui.painter().rect_stroke(
+                    rect,
+                    3.,
+                    Stroke::new(if hit { 2.0_f32 } else { 1.35 }, ink),
+                    StrokeKind::Inside,
+                );
             }
         }
         // Keep pointer selection on the label while giving each link a Tab stop.
@@ -510,6 +569,7 @@ impl Page<'_> {
             Block::Code { .. } => self.code(ui, p, mark),
             Block::Table { align, rows } => self.table(ui, doc, p, align, rows),
             Block::Embed {
+                attachment,
                 target,
                 label,
                 fragment,
@@ -517,6 +577,10 @@ impl Page<'_> {
             } => {
                 if self.scroll && mark.is_some() {
                     ui.scroll_to_cursor(Some(Align::Center))
+                }
+                if let Some(path) = attachment {
+                    media::show_path(ui, self.app, path);
+                    return;
                 }
                 match target {
                     Some(j) if *j < self.app.g.notes => {

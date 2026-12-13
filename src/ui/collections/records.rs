@@ -20,15 +20,30 @@ pub(super) fn line(ui: &Ui, rect: Rect, s: &str, font: FontId, color: Color32, r
     ui.painter_at(rect)
         .galley(pos2(x, rect.center().y - text.size().y * 0.5), text, color);
 }
-fn cell(ui: &Ui, rect: Rect, n: &Node, key: &str, props: &[(String, String)]) {
+fn cover<'a>(app: &'a App, n: &Node) -> Option<&'a str> {
+    n.outgoing
+        .iter()
+        .map(|&i| &app.g.nodes[i])
+        .find(|node| {
+            node.kind == Kind::Attachment
+                && matches!(
+                    node.search.rsplit('.').next(),
+                    Some("png" | "svg" | "jpg" | "jpeg" | "webp" | "gif")
+                )
+        })
+        .map(|node| node.path.as_str())
+}
+fn cell(ui: &Ui, rect: Rect, n: &Node, key: &str, props: &[(String, String)], app: &App) {
     if !ui.is_rect_visible(rect) {
         return;
     }
     let mut inner = rect.shrink2(vec2(10., 0.));
     if key == "Title" {
-        ui.painter()
-            .circle_filled(inner.left_center() + vec2(4., 0.), 3.5, n.color());
-        inner.min.x += 16.;
+        if let Some(path) = cover(app, n).filter(|_| inner.width() > 94.) {
+            let area = Rect::from_center_size(inner.left_center() + vec2(18., 0.), vec2(36., 20.));
+            reader::thumbnail(ui, app, path, area);
+            inner.min.x += 46.;
+        }
         line(ui, inner, &n.title, medium(14.), tokens().text, false);
     } else if key == "Tags" || key == "Conflict" {
         let (label, color) = if key == "Conflict" {
@@ -74,34 +89,60 @@ fn cell(ui: &Ui, rect: Rect, n: &Node, key: &str, props: &[(String, String)]) {
         );
     }
 }
-fn card(ui: &Ui, rect: Rect, n: &Node, is_card: bool, hovered: bool) {
-    let p = ui.painter();
-    if is_card || hovered {
-        p.rect_filled(
-            rect,
-            8.,
-            if hovered {
-                tokens().hover
-            } else {
-                tokens().panel
-            },
-        );
-    }
+fn card(ui: &Ui, rect: Rect, n: &Node, is_card: bool, hovered: bool, app: &App) {
     if is_card {
-        p.rect_stroke(
-            rect,
-            8.,
-            Stroke::new(
-                1_f32,
-                if hovered {
-                    tokens().selected
-                } else {
-                    tokens().border
-                },
-            ),
-            StrokeKind::Inside,
+        let area = rect.shrink2(vec2(5., 0.));
+        let picture = area.with_max_y(area.bottom() - 49.);
+        let title = area
+            .with_min_y(picture.bottom() + 4.)
+            .with_max_y(picture.bottom() + 27.);
+        if !cover(app, n).is_some_and(|path| reader::thumbnail(ui, app, path, picture)) {
+            ui.painter().rect_filled(picture, 2., tokens().panel);
+            let body = picture.shrink(14.);
+            let mut job = text::LayoutJob::simple(
+                n.info.preview.chars().take(300).collect(),
+                FontId::proportional(15.),
+                tokens().secondary,
+                body.width().max(1.),
+            );
+            job.wrap.max_rows = 4;
+            let galley = ui.fonts_mut(|f| f.layout_job(job));
+            ui.painter_at(body)
+                .galley(body.min, galley, tokens().secondary);
+        }
+        line(
+            ui,
+            title,
+            &n.title,
+            semibold(16.),
+            if hovered {
+                tokens().lavender
+            } else {
+                tokens().text
+            },
+            false,
         );
-    } else if !hovered {
+        line(
+            ui,
+            title.translate(vec2(0., 20.)),
+            &n.path,
+            FontId::proportional(12.),
+            tokens().muted,
+            false,
+        );
+        if hovered {
+            ui.painter().hline(
+                picture.x_range(),
+                picture.bottom(),
+                Stroke::new(2_f32, tokens().accent),
+            );
+        }
+        return;
+    }
+    let p = ui.painter();
+    if hovered {
+        p.rect_filled(rect, 4., tokens().hover);
+    } else {
         p.hline(
             rect.x_range(),
             rect.bottom(),
@@ -109,10 +150,10 @@ fn card(ui: &Ui, rect: Rect, n: &Node, is_card: bool, hovered: bool) {
         );
     }
     let mut text = rect.shrink2(vec2(12., 0.));
-    let y = rect.top() + if is_card { 22. } else { 17. };
+    let y = rect.top() + 17.;
     p.circle_filled(pos2(text.left() + 4., y), 3.5, n.color());
     text.min.x += 16.;
-    if !is_card && text.width() > 430. {
+    if text.width() > 430. {
         line(
             ui,
             text,
@@ -134,25 +175,6 @@ fn card(ui: &Ui, rect: Rect, n: &Node, is_card: bool, hovered: bool) {
         tokens().muted,
         false,
     );
-    if is_card {
-        let preview = n
-            .info
-            .preview
-            .chars()
-            .take(280)
-            .collect::<String>()
-            .replace('\n', " ");
-        let mut job = text::LayoutJob::simple(
-            preview,
-            FontId::proportional(13.),
-            tokens().secondary,
-            (rect.width() - 24.).max(1.),
-        );
-        job.wrap.max_rows = 3;
-        let galley = ui.fonts_mut(|f| f.layout_job(job));
-        ui.painter_at(rect)
-            .galley(rect.min + vec2(12., 62.), galley, tokens().secondary);
-    }
 }
 
 impl App {
@@ -290,7 +312,7 @@ impl App {
     }
     pub(super) fn records(&mut self, ui: &mut Ui, mode: usize) -> f32 {
         let g = self.g.clone();
-        let height = [54., 128., 34.][mode];
+        let height = [55., 178., 38.][mode];
         let cols = if mode == 1 {
             (ui.available_width() / 260.).floor().max(1.) as usize
         } else {
@@ -365,7 +387,7 @@ impl App {
                             for (key, w) in &self.ws.db.columns {
                                 let cell_rect =
                                     Rect::from_min_size(pos2(x, rect.top()), vec2(*w, height));
-                                cell(ui, cell_rect, n, key, &self.library.properties[i]);
+                                cell(ui, cell_rect, n, key, &self.library.properties[i], self);
                                 x += *w;
                             }
                             if self.ws.db.projection.freeze && rect.left() < ui.clip_rect().left() {
@@ -375,10 +397,10 @@ impl App {
                                     vec2(*w, height),
                                 );
                                 ui.painter().rect_filled(r, 0., tokens().panel);
-                                cell(ui, r, n, key, &self.library.properties[i]);
+                                cell(ui, r, n, key, &self.library.properties[i], self);
                             }
                         } else {
-                            card(ui, rect, n, mode == 1, r.hovered());
+                            card(ui, rect, n, mode == 1, r.hovered() || r.has_focus(), self);
                         }
                         let r = r.on_hover_ui(|ui| self.preview(ui, i));
                         r.context_menu(|ui| self.note_menu(ui, i));

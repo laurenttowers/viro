@@ -301,6 +301,10 @@ impl App {
         }
     }
     pub(super) fn collection(&mut self, ui: &mut Ui, db: bool) {
+        if self.g.notes == 0 {
+            self.empty_vault(ui);
+            return;
+        }
         self.index_library();
         let margin = if ui.available_width() < 520. { 12 } else { 20 };
         egui_frame(tokens().bg, margin).show(ui, |ui| {
@@ -380,11 +384,7 @@ impl App {
         });
     }
     pub(super) fn empty_vault(&mut self, ui: &mut Ui) {
-        ui.add_space(16.);
-        ui.label("This vault has no Markdown notes.");
-        if ui.button("Open local folder…").clicked() {
-            self.pick_vault(ui.ctx());
-        }
+        self.first_note(ui);
     }
     pub(super) fn reset_filters(&mut self) {
         let c = &mut self.ws.db;

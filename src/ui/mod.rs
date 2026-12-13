@@ -1,9 +1,13 @@
+mod author;
 pub(super) mod catalog;
 pub mod chrome;
 mod dashboard;
 mod dock;
+mod editor;
 mod extensions;
+mod folio;
 mod platform;
+mod storage;
 mod theme;
 #[cfg(test)]
 mod verification;
@@ -40,6 +44,8 @@ use crate::{
 use eframe::egui::*;
 use std::{path::PathBuf, sync::Arc};
 pub struct App {
+    author: author::Desk,
+    folio: folio::Folio,
     lua: extensions::lua::Engine,
     platform: platform::Platform,
     pending_root: Option<PathBuf>,
@@ -132,6 +138,11 @@ impl App {
         let restore_error = parsed.is_err();
         let last_saved = last_saved.unwrap_or_default();
         let mut ws = parsed.unwrap_or_default().unwrap_or_default();
+        if last_saved.is_empty() && !cfg!(test) {
+            ws.tabs[0].page.view = View::Library;
+            ws.section = 0;
+            ws.right = false;
+        }
         let mut platform = platform::Platform::new(&ws.extensions, profile, safe);
         if !cfg!(test) {
             platform.catalog = catalog::Editor::open(&root, writer.is_some() && !restore_error);
@@ -171,6 +182,8 @@ impl App {
             }
         });
         Self {
+            author: author::Desk::open(&root, writer.is_some() && !restore_error),
+            folio: Default::default(),
             lua: Default::default(),
             platform,
             pending_root: None,
@@ -334,6 +347,8 @@ impl App {
                 self.graph_runtime.selection.clear();
                 self.graph_runtime.history.clear();
                 self.graph_runtime.isolate = false;
+                self.platform.theme.observe_graph(&g);
+                self.author.index_changed(&g);
                 self.g = g;
                 self.nav = Default::default();
                 self.nav.index(&self.g);
@@ -377,7 +392,11 @@ impl eframe::App for App {
         visuals.panel_fill.to_normalized_gamma_f32()
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        if ctx.input(|i| i.viewport().close_requested()) {
+        self.author
+            .tick(ctx, &mut self.feed, &self.root, &self.ws.tabs);
+        if ctx.input(|i| i.viewport().close_requested()) && !self.author.ready_to_leave(ctx) {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if ctx.input(|i| i.viewport().close_requested()) {
             if let Err(reason) = self.checkpoint() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.save_error = reason;
@@ -404,7 +423,13 @@ impl eframe::App for App {
                 }
             });
         }
-        let mut switch_ready = self.pending_root.is_some();
+        let mut switch_ready = self.pending_root.is_some() && self.author.ready_to_leave(ctx);
+        if self.author.cancel_switch {
+            self.pending_root = None;
+            self.platform.pending_profile = None;
+            self.author.cancel_switch = false;
+            switch_ready = false;
+        }
         if switch_ready && self.platform.catalog.dirty() {
             switch_ready = false;
             let confirm = Modal::new(Id::new("catalog-switch")).show(ctx, |ui| {
@@ -443,6 +468,7 @@ impl eframe::App for App {
                     } else {
                         reader::invalidate_media(ctx);
                         ctx.memory_mut(|m| m.data.clear());
+                        self.author.release();
                         *self = Self::open(root, ctx, profile, self.platform.host.forced_safe)
                     }
                 }
@@ -464,10 +490,12 @@ impl eframe::App for App {
         if !self.platform.close_failed
             && self.pending_root.is_none()
             && !self.platform.confirm_reload
+            && !self.author.modal()
             && !reader::viewer(ctx)
         {
             self.shortcuts(ctx);
         }
+        self.draft_strip(ctx);
         let search_displayed = self.panels(ctx);
         self.sync();
         if !search_displayed {
@@ -477,6 +505,7 @@ impl eframe::App for App {
         }
         chrome::caption(ctx);
         self.palette(ctx);
+        self.author_dialogs(ctx);
         chrome::resize_edges(ctx);
         let now = ctx.input(|i| i.time);
         if !self.platform.close_failed && now - self.saved_at > 5. {

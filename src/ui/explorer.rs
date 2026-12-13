@@ -98,6 +98,11 @@ impl App {
             return;
         }
         ui.set_width(210.);
+        if nav_row(ui, Icon::Code, "Edit with live preview", "", false, 26.).clicked() {
+            self.open_note(i, None, 0);
+            self.edit_current(true);
+            ui.close();
+        }
         for (k, label) in [
             "Open",
             "Open in new tab",
@@ -460,6 +465,10 @@ impl App {
                     r.on_hover_ui(|ui| self.preview(ui, i));
                 } else {
                     r.context_menu(|ui| {
+                        if ui.button("New note here…").clicked() {
+                            self.new_note(&format!("{path}/"));
+                            ui.close();
+                        }
                         if ui.button("Bookmark folder").clicked() {
                             self.ws.bookmarks.push(Bookmark {
                                 name: path.clone(),

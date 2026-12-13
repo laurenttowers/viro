@@ -441,16 +441,17 @@ impl App {
             if wide {
                 ui.horizontal(|ui| {
                     ui.add_space(3.);
-                    brand(ui, 25.);
+                    brand(ui, 29.);
                     ui.label(
                         RichText::new("Viro")
-                            .font(semibold(16.))
+                            .font(semibold(19.))
                             .color(tokens().text),
                     );
                     icon_menu(ui, Icon::ChevronDown, "Vault and workspace", |ui| {
                         ui.set_max_width(280.);
                         ui.label(this.root.display().to_string());
                         for (action, label) in [
+                            (Action::NewNote, "New note"),
                             (Action::Open, "Open note"),
                             (Action::Palette, "Commands"),
                             (Action::Layouts, "Save or restore workspace"),
@@ -561,13 +562,26 @@ impl App {
                 let rows = COUNT as f32;
                 let short = body
                     < if wide {
-                        h * rows + 208.
+                        h * (rows + 1.) + 208.
                     } else {
                         h * rows + 88.
                     };
                 let show = |this: &mut Self, ui: &mut Ui| {
                     header(this, ui);
                     ui.add_space(if dense { 4. } else { 10. });
+                    if wide
+                        && nav_row(
+                            ui,
+                            Icon::Plus,
+                            "New note",
+                            this.ws.keys.binding(Action::NewNote),
+                            false,
+                            h,
+                        )
+                        .clicked()
+                    {
+                        this.new_note("");
+                    }
                     ui.scope(|ui| links(this, ui));
                     if !wide {
                         return;

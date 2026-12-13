@@ -24,6 +24,11 @@ impl Palette {
 )]
 #[serde(rename_all = "kebab-case")]
 pub(super) enum Action {
+    NewNote,
+    EditNote,
+    SplitNote,
+    SaveNote,
+    Connections,
     Open,
     Search,
     NewTab,
@@ -82,6 +87,11 @@ pub(super) enum Action {
 impl Action {
     fn description(self) -> &'static str {
         match self {
+            Self::NewNote => "Create a local Markdown file",
+            Self::EditNote => "Switch between reading and writing",
+            Self::SplitNote => "Write beside the rendered note",
+            Self::SaveNote => "Save this Markdown file to disk",
+            Self::Connections => "Explore incoming and outgoing links by name",
             Self::Open => "Browse indexed titles, paths and aliases",
             Self::Search => "Search the visible vault with structured queries",
             Self::NewTab => "Add a Library tab in this group",
@@ -145,6 +155,11 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Extensions", "Ctrl+Shift+X", Action::Extensions),
     ("Themes", "", Action::Themes),
     ("Start / stop focus timer", "", Action::Timer),
+    ("New note", "Ctrl+N", Action::NewNote),
+    ("Edit note", "Ctrl+E", Action::EditNote),
+    ("Live preview", "Ctrl+Shift+E", Action::SplitNote),
+    ("Save note", "Ctrl+S", Action::SaveNote),
+    ("Note connections", "Ctrl+Alt+G", Action::Connections),
     ("Open note", "Ctrl+O", Action::Open),
     ("Search", "Ctrl+K", Action::Search),
     ("New tab", "Ctrl+T", Action::NewTab),
@@ -271,10 +286,10 @@ fn category(k: Action) -> &'static str {
 }
 impl Keys {
     pub(super) fn hint(&self, k: Action) -> String {
-        let Some(&(name, default, _)) = ITEMS.iter().find(|v| v.2 == k) else {
+        let Some(&(name, _, _)) = ITEMS.iter().find(|v| v.2 == k) else {
             return String::new();
         };
-        let key = self.overrides.get(&k).map_or(default, String::as_str);
+        let key = self.binding(k);
         if key.is_empty() {
             name.to_owned()
         } else {
@@ -282,10 +297,24 @@ impl Keys {
         }
     }
     pub(super) fn binding(&self, k: Action) -> &str {
-        self.overrides.get(&k).map_or_else(
-            || ITEMS.iter().find(|v| v.2 == k).map_or("", |v| v.1),
-            String::as_str,
-        )
+        if let Some(key) = self.overrides.get(&k) {
+            return key;
+        }
+        let default = ITEMS.iter().find(|v| v.2 == k).map_or("", |v| v.1);
+        // A saved custom binding predating the editor wins over a new default.
+        if matches!(
+            k,
+            Action::NewNote
+                | Action::EditNote
+                | Action::SplitNote
+                | Action::SaveNote
+                | Action::Connections
+        ) && self.overrides.values().any(|s| chord(s) == chord(default))
+        {
+            ""
+        } else {
+            default
+        }
     }
     pub(super) fn reserved(&self, pair: (Modifiers, Key)) -> bool {
         self.reserved
@@ -339,6 +368,9 @@ impl Keys {
 impl App {
     pub(super) fn available(&self, k: Action) -> bool {
         match k {
+            Action::SaveNote | Action::EditNote | Action::SplitNote | Action::Connections => {
+                self.ws.view() == View::Note
+            }
             Action::Random => self.enabled(Contribution::Random) && self.g.notes > 0,
             Action::Timer => self.enabled(Contribution::Timer),
             Action::Fit | Action::Freeze => self.ws.view() == View::Graph && self.ws.section != 1,
@@ -540,6 +572,14 @@ impl App {
             self.ws.keys.recent.truncate(10);
         }
         match k {
+            Action::NewNote => self.new_note(""),
+            Action::EditNote => self.edit_current(false),
+            Action::SplitNote => self.start_split(),
+            Action::SaveNote => {
+                self.save_current();
+                ctx.request_repaint();
+            }
+            Action::Connections => self.connections(),
             Action::PinTab => {
                 let j = self.ws.active;
                 self.ws.tabs[j].pin ^= true;
@@ -634,7 +674,10 @@ impl App {
                 self.focus_tab((self.ws.active + if k == Action::Next { 1 } else { n - 1 }) % n)
             }
             Action::Bookmark => self.bookmark(),
-            Action::Global | Action::Local => self.show_graph(k == Action::Local),
+            Action::Global | Action::Local => {
+                self.folio.active = false;
+                self.show_graph(k == Action::Local)
+            }
             Action::Settings => self.show_view(View::Settings),
             Action::SplitVertical | Action::SplitHorizontal => {
                 self.ws.horizontal = k == Action::SplitHorizontal;
@@ -726,6 +769,10 @@ impl App {
             self.platform.recording = None;
         }
         let pop = self.commands.mode != 0;
+        let writing = self.author.focused(ctx);
+        if writing && self.author.completing() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
+        }
         // Leave Escape to the focused editor when the shell has nothing to dismiss.
         let can_dismiss = pop
             || self.ws.section == 1
@@ -775,7 +822,7 @@ impl App {
         }
         let c = Modifiers::COMMAND;
         if Popup::is_any_open(ctx)
-            || ctx.wants_keyboard_input()
+            || (ctx.wants_keyboard_input() && !writing)
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))))
         {
             return;
@@ -793,6 +840,9 @@ impl App {
                 let Some((m, key)) = chord(self.ws.keys.binding(k)) else {
                     continue;
                 };
+                if writing && (!m.command && !m.alt || k == Action::Duplicate) {
+                    continue;
+                }
                 if self.available(k)
                     && ctx.input_mut(|input| {
                         let exact = input.events.iter().any(|event| {

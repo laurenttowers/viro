@@ -83,6 +83,33 @@ pub fn glyph_pixels(side: u32, dark_surface: bool) -> Vec<u8> {
     })
 }
 
+/// Static, supersampled brushed facets for the larger welcome mark.
+pub fn engraved(side: u32, dark: bool) -> Vec<u8> {
+    rasterize(side, |u, v| {
+        let point = (256. + u * 128., 258. + v * 128.);
+        let facet = PRIMARY_FACETS
+            .iter()
+            .position(|&tri| in_triangle(point, tri))
+            .or_else(|| in_triangle(point, ACCENT_FACET).then_some(3))?;
+        let projection = if facet == 2 {
+            v - u * 0.68
+        } else {
+            u + v * 0.46
+        };
+        let grain = ((v - u * 0.42) * 864.).sin() * 0.025;
+        let sheen = ((projection * 3.4 + facet as f32 * 1.6).cos() * 0.5 + 0.5).powf(1.5);
+        let (low, high) = match (facet == 3, dark) {
+            (true, true) => ([79., 47., 149.], [191., 163., 255.]),
+            (true, false) => ([66., 30., 138.], [132., 94., 224.]),
+            (false, true) => ([117., 117., 126.], [254., 254., 255.]),
+            (false, false) => ([36., 35., 42.], [155., 152., 162.]),
+        };
+        Some(std::array::from_fn(|k| {
+            (low[k] + (high[k] - low[k]) * (sheen + grain)) as u32
+        }))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -207,6 +207,7 @@ impl App {
                                 ui.separator();
                             }
                             for (k, name) in [
+                                (Action::NewNote, "New note"),
                                 (Action::Open, "Open note"),
                                 (Action::Palette, "Command palette"),
                                 (Action::Layouts, "Save or restore workspace"),
@@ -279,7 +280,9 @@ impl App {
             self.graph_runtime.pane = group;
             match page.view {
                 View::Note => {
-                    if let Some(i) = id.filter(|&i| i < self.g.notes) {
+                    if self.note_desk(ui, &page.path, id.filter(|&i| i < self.g.notes), other) {
+                        // The working copy can outlive a rename or deletion.
+                    } else if let Some(i) = id.filter(|&i| i < self.g.notes) {
                         self.full_note(ui, i)
                     } else {
                         ui.vertical_centered(|ui| {
@@ -431,7 +434,10 @@ impl App {
                             .filter(|(_, t)| t.group == group)
                         {
                             let active = self.ws.visible_tab(group) == Some(j);
-                            let title = t.display_title();
+                            let mut title = t.display_title();
+                            if self.author.dirty(&t.page.path) {
+                                title.push_str("  •");
+                            }
                             let color = self
                                 .g
                                 .path_id(&t.page.path)

@@ -9,12 +9,14 @@ mod code;
 mod find;
 mod inspector;
 mod media;
-pub(super) use media::viewer;
+pub(super) use media::{thumbnail, viewer};
 pub(super) fn invalidate_media(ctx: &Context) {
     media::invalidate(ctx);
 }
+mod preview;
 mod render;
 use find::Find;
+pub(super) use preview::{Preview, PreviewAction};
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -175,7 +177,11 @@ impl Reader {
             self.scroll = false;
         }
     }
+    pub(super) fn find_draft(&mut self, ui: &mut Ui, text: &str) -> Option<Range<usize>> {
+        self.find.draft(ui, &mut self.find_open, text)
+    }
     pub(super) fn close_find(&mut self) {
+        self.find.reset_focus();
         self.find_open = false;
         self.clear_source_match();
     }
@@ -230,8 +236,8 @@ impl Documents {
                 g,
                 &self.index,
                 0..raw.len(),
-                &mut vec![],
-                &mut 16,
+                &mut EmbedState::default(),
+                None,
             ))
         };
         // Bound the number of cached pages and the combined source of nested embeds.
@@ -268,8 +274,15 @@ struct Paragraph {
     span: Range<usize>,
     links: Vec<(Range<usize>, usize)>,
     chars: usize,
+    task: Option<TaskMarker>,
     // Markdown byte ranges mapped to character indices in the rendered paragraph.
     anchors: Vec<(Range<usize>, usize)>,
+}
+struct TaskMarker {
+    offset: usize,
+    character: usize,
+    done: bool,
+    editable: bool,
 }
 #[derive(Default)]
 enum Block {
@@ -292,6 +305,7 @@ enum Block {
     },
     Embed {
         target: Option<usize>,
+        attachment: Option<String>,
         fragment: String,
         label: String,
         content: Option<Box<Document>>,
@@ -347,7 +361,9 @@ fn heading(s: &str) -> &str {
         .trim()
 }
 fn section(g: &Graph, id: usize, fragment: &str) -> Option<Range<usize>> {
-    let info = &g.nodes[id].info;
+    section_in(&g.nodes[id].info, fragment)
+}
+fn section_in(info: &crate::parse::Info, fragment: &str) -> Option<Range<usize>> {
     let raw = &info.source;
     if fragment.is_empty() {
         return Some(0..raw.len());
@@ -399,6 +415,12 @@ fn section(g: &Graph, id: usize, fragment: &str) -> Option<Range<usize>> {
         .unwrap_or(raw.len());
     Some(start..end)
 }
+#[derive(Default)]
+struct EmbedState {
+    stack: Vec<usize>,
+    used: usize,
+}
+
 impl Document {
     fn source_bytes(&self) -> usize {
         fn nested(p: &Paragraph) -> usize {
@@ -424,7 +446,7 @@ impl Document {
         let paths: Vec<_> = g.nodes.iter().map(|n| n.path.clone()).collect();
         let index = Index::new(&paths);
         let len = raw.len();
-        Self::parse_range(id, raw, g, &index, 0..len, &mut vec![], &mut 16)
+        Self::parse_range(id, raw, g, &index, 0..len, &mut EmbedState::default(), None)
     }
     fn parse_range(
         id: usize,
@@ -432,10 +454,10 @@ impl Document {
         g: &Graph,
         index: &Index,
         range: Range<usize>,
-        stack: &mut Vec<usize>,
-        budget: &mut usize,
+        embeds: &mut EmbedState,
+        draft: Option<&preview::Draft>,
     ) -> Self {
-        stack.push(id);
+        embeds.stack.push(id);
         let body = &raw[range.clone()];
         let body = search::frontmatter(body).map_or(body, |(_, s)| s);
         let base = range.end - body.len();
@@ -490,7 +512,8 @@ impl Document {
                     if heading == 1
                         && paragraphs.is_empty()
                         && block.job.text.trim() == g.nodes[id].title
-                        && stack.len() == 1
+                        && draft.is_none()
+                        && embeds.stack.len() == 1
                     {
                         block = Paragraph::default();
                     }
@@ -690,14 +713,18 @@ impl Document {
                     let name = decode(name);
                     let part = decode(part);
                     let part = part.as_str();
+                    let is_embed = raw[span.clone()].starts_with('!');
+                    let offset = span.start + usize::from(is_embed);
                     let dest = if name.is_empty() && !part.is_empty() {
                         Some(id)
+                    } else if let Some(draft) = draft {
+                        draft.refs.get(&offset).copied().flatten()
                     } else {
                         index.resolve(id, wiki, name.trim()).filter(|&j| {
                             g.nodes[j].kind != Kind::Ghost && g.occurrences.contains_key(&(id, j))
                         })
                     };
-                    if raw[span.clone()].starts_with('!') {
+                    if is_embed {
                         image = true;
                         let mut embed = Paragraph {
                             span,
@@ -705,23 +732,32 @@ impl Document {
                         };
                         let content = dest
                             .filter(|&j| {
-                                j < g.notes && *budget > 0 && stack.len() < 4 && !stack.contains(&j)
+                                j < g.notes
+                                    && embeds.used < 16
+                                    && embeds.stack.len() < 4
+                                    && !embeds.stack.contains(&j)
                             })
                             .and_then(|j| {
                                 let r = section(g, j, part)?;
-                                *budget -= 1;
+                                embeds.used += 1;
                                 Some(Box::new(Self::parse_range(
                                     j,
                                     g.nodes[j].info.source.to_string(),
                                     g,
                                     index,
                                     r,
-                                    stack,
-                                    budget,
+                                    embeds,
+                                    None,
                                 )))
                             });
                         embed.kind = Block::Embed {
-                            target: dest,
+                            // Draft references are file-index IDs. Only the leading notes
+                            // share their IDs with graph nodes.
+                            attachment: draft
+                                .and_then(|_| dest.filter(|&j| j >= g.notes))
+                                .and_then(|j| g.files.get(j))
+                                .cloned(),
+                            target: dest.filter(|&j| draft.is_none() || j < g.notes),
                             fragment: part.to_owned(),
                             label: key,
                             content,
@@ -736,12 +772,19 @@ impl Document {
                             paragraphs.push(embed)
                         }
                     } else {
-                        unresolved = dest.is_none() && missing.contains(&span.start);
+                        unresolved = dest.is_none()
+                            && draft.map_or_else(
+                                || missing.contains(&span.start),
+                                |d| d.refs.contains_key(&offset),
+                            );
                         block.anchors.push((span, block.chars));
                         target = dest.filter(|&j| j < g.notes);
                         fragment = target
                             .filter(|_| !part.is_empty())
-                            .and_then(|j| section(g, j, part))
+                            .and_then(|j| match draft {
+                                Some(d) if j == id => section_in(&d.info, part),
+                                _ => section(g, j, part),
+                            })
                             .map(|r| r.start);
                     }
                     continue;
@@ -757,11 +800,17 @@ impl Document {
                     continue;
                 }
                 Event::TaskListMarker(done) => {
-                    if done {
-                        "☑  ".into()
-                    } else {
-                        "☐  ".into()
-                    }
+                    // Replace the list bullet, preserving nested indentation.
+                    block = Paragraph::default();
+                    let indent = "    ".repeat(lists.len().saturating_sub(1));
+                    block.task = Some(TaskMarker {
+                        offset: span.start + raw[span.clone()].find('[').unwrap_or_default(),
+                        character: indent.len(),
+                        done,
+                        // Never apply an embedded document's byte offset to its parent.
+                        editable: embeds.stack.len() == 1,
+                    });
+                    format!("{indent}\u{2003}  ").into()
                 }
                 Event::Text(s) | Event::Code(s) => s,
                 Event::HardBreak | Event::SoftBreak => {
@@ -783,10 +832,16 @@ impl Document {
                 _ => continue,
             };
             let mono = code || inline_code;
+            let completed = block
+                .task
+                .as_ref()
+                .is_some_and(|t| t.done && !span.contains(&t.offset));
             let color = if unresolved {
                 tokens().error
             } else if target.is_some() {
                 tokens().lavender
+            } else if completed {
+                tokens().secondary
             } else if strong || heading > 0 {
                 tokens().text
             } else if mono {
@@ -796,8 +851,8 @@ impl Document {
             };
             let size = match heading {
                 0 => 16.,
-                1 => 28.,
-                2 => 23.,
+                1 => 34.,
+                2 => 25.,
                 3 => 20.,
                 4 => 18.,
                 5 => 16.,
@@ -818,13 +873,15 @@ impl Document {
                 } else {
                     Color32::TRANSPARENT
                 },
-                strikethrough: if strike {
+                strikethrough: if strike || completed {
                     Stroke::new(1_f32, color)
                 } else {
                     Stroke::NONE
                 },
                 underline: if unresolved {
-                    Stroke::new(0.65_f32, tokens().error)
+                    Stroke::new(0.8_f32, tokens().error)
+                } else if target.is_some() {
+                    Stroke::new(0.8_f32, tokens().lavender.gamma_multiply(0.64))
                 } else {
                     Stroke::NONE
                 },
@@ -845,7 +902,7 @@ impl Document {
             }
         }
         block.flush(&mut paragraphs);
-        stack.pop();
+        embeds.stack.pop();
         Self {
             id,
             raw,
@@ -899,6 +956,12 @@ impl App {
             },
             visible: None,
             next: None,
+            toggle: None,
+            edit_revision: (self.writer.is_some()
+                && !self.drawing_other
+                && self.ws.view() == View::Note
+                && self.ws.current().page.path == n.path)
+                .then_some(Arc::as_ptr(&doc) as usize as u64),
         };
         if source {
             ui.scope(|ui| {
@@ -955,24 +1018,25 @@ impl App {
                 page.document(ui, &doc);
             });
         }
-        let (visible, next) = (page.visible, page.next);
+        let (visible, next, toggle) = (page.visible, page.next, page.toggle);
         self.reader.visible_heading = visible.or_else(|| n.info.headings.first().copied());
         self.reader.layout = layout;
         self.reader.doc = Some(doc);
+        if let Some(offset) = toggle {
+            self.toggle_read_task(i, offset);
+            ui.ctx().request_repaint();
+        }
         next
     }
-    pub(super) fn full_note(&mut self, ui: &mut Ui, i: usize) {
+    pub(super) fn reading_tools(&mut self, ui: &mut Ui, i: usize) {
         let path = self.g.nodes[i].path.clone();
         let mut presentation = self.ws.presentation.remove(&path).unwrap_or_default();
-        let original = presentation
-            .custom
-            .take()
-            .map(|custom| std::mem::replace(&mut self.prefs, custom));
-        let mut custom = original.is_some();
-        let g = Arc::clone(&self.g);
+        let mut custom = presentation.custom.is_some();
+        let g = self.g.clone();
         let info = &g.nodes[i].info;
-        ui.horizontal_wrapped(|ui| {
-            ui.menu_button("Reading tools", |ui| {
+        ui.menu_button(
+            RichText::new("Reading tools").color(tokens().secondary),
+            |ui| {
                 ui.checkbox(&mut custom, "Separate typography for this note");
                 ui.checkbox(&mut presentation.map, "Heading minimap");
                 ui.checkbox(
@@ -983,6 +1047,47 @@ impl App {
                     ui.ctx().copy_text(info.source.to_string());
                     ui.close();
                 }
+                if ui.button("Copy reference").clicked() {
+                    ui.ctx()
+                        .copy_text(format!("[[{}]]", path.trim_end_matches(".md")));
+                    ui.close();
+                }
+                ui.collapsing("Personal annotation", |ui| {
+                    ui.small("Private to this workspace. Stored outside Markdown.");
+                    let note = self.ws.annotations.entry(path.clone()).or_default();
+                    ui.add(
+                        TextEdit::multiline(note)
+                            .desired_width(258.)
+                            .desired_rows(3)
+                            .char_limit(4096),
+                    );
+                    if note.is_empty() {
+                        self.ws.annotations.remove(&path);
+                    }
+                });
+                ui.separator();
+                if self.enabled(Contribution::Words) {
+                    ui.small(format!(
+                        "{} min read  ·  {} words",
+                        info.words.div_ceil(self.reading_speed()).max(1),
+                        info.words
+                    ));
+                }
+                if info.modified != 0 {
+                    ui.small(format!("Updated {}", collections::date(info.modified)));
+                }
+                if !info.tags.is_empty() {
+                    ScrollArea::vertical().max_height(112.).show(ui, |ui| {
+                        ui.set_max_width(260.);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6., 4.);
+                            for tag in &info.tags {
+                                badge(ui, tag, tokens().lavender);
+                            }
+                        });
+                    });
+                }
+                ui.separator();
                 if ui.button("Focus · Esc to leave").clicked() {
                     self.zen = true;
                     ui.close();
@@ -992,7 +1097,31 @@ impl App {
                     self.reader.close_find();
                     ui.close();
                 }
-            });
+            },
+        );
+        if custom {
+            presentation
+                .custom
+                .get_or_insert_with(|| self.prefs.clone());
+        } else {
+            presentation.custom = None;
+        }
+        if custom || presentation.map || presentation.typewriter {
+            self.ws.presentation.insert(path, presentation);
+        }
+    }
+
+    pub(super) fn full_note(&mut self, ui: &mut Ui, i: usize) {
+        let path = self.g.nodes[i].path.clone();
+        let mut presentation = self.ws.presentation.remove(&path).unwrap_or_default();
+        let original = presentation
+            .custom
+            .take()
+            .map(|custom| std::mem::replace(&mut self.prefs, custom));
+        let custom = original.is_some();
+        let g = Arc::clone(&self.g);
+        let info = &g.nodes[i].info;
+        ui.horizontal_wrapped(|ui| {
             if presentation.typewriter {
                 for (name, forward) in [("Previous paragraph", false), ("Next paragraph", true)] {
                     if ui.small_button(name).clicked() {
@@ -1131,26 +1260,57 @@ impl App {
                     });
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.;
-                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
-                        let color = if n.root() {
-                            tokens().secondary
-                        } else {
-                            n.color()
-                        };
-                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        let prior = self
+                            .ws
+                            .current()
+                            .back
+                            .last()
+                            .and_then(|p| g.path_id(&p.path));
+                        let origin = prior
+                            .filter(|&j| j != i && n.incoming.contains(&j))
+                            .or_else(|| n.incoming.iter().copied().find(|&j| j != i));
                         let space = (ui.available_width() - 112.).max(30.);
                         ui.allocate_ui_with_layout(
                             vec2(space, 24.),
                             Layout::left_to_right(Align::Center),
                             |ui| {
-                                ui.add(
-                                    Label::new(
-                                        RichText::new(&n.domain)
-                                            .font(medium(13.))
-                                            .color(tokens().secondary),
-                                    )
-                                    .truncate(),
-                                );
+                                if let Some(j) = origin {
+                                    let title = &g.nodes[j].title;
+                                    let link = ui
+                                        .add(
+                                            Label::new(
+                                                RichText::new(format!("Linked from  {title}"))
+                                                    .font(medium(13.))
+                                                    .color(tokens().lavender),
+                                            )
+                                            .truncate()
+                                            .sense(Sense::click()),
+                                        )
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(&g.nodes[j].path);
+                                    if link.clicked() || link.middle_clicked() {
+                                        let mode = if link.middle_clicked() {
+                                            1
+                                        } else {
+                                            commands::open_mode(ui.ctx())
+                                        };
+                                        let offset = g
+                                            .occurrences
+                                            .get(&(j, i))
+                                            .and_then(|v| v.first())
+                                            .copied();
+                                        next = Some((j, offset, mode));
+                                    }
+                                } else {
+                                    ui.add(
+                                        Label::new(
+                                            RichText::new(&n.domain)
+                                                .font(medium(13.))
+                                                .color(tokens().secondary),
+                                        )
+                                        .truncate(),
+                                    );
+                                }
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1182,75 +1342,21 @@ impl App {
                     ui.add(
                         Label::new(
                             RichText::new(&n.title)
-                                .font(semibold(self.prefs.size * 1.75))
+                                .font(semibold(
+                                    (self.prefs.size * 2.24 * self.prefs.heading_scale)
+                                        .min((width * 0.09).max(self.prefs.size * 1.5)),
+                                ))
+                                .extra_letter_spacing(-0.65)
                                 .color(tokens().text),
                         )
                         .wrap()
                         .selectable(true),
                     );
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.;
-                        let meta = |s| RichText::new(s).size(12.).color(tokens().secondary);
-                        if self.enabled(Contribution::Words) {
-                            glyph(ui, Icon::Clock, tokens().muted);
-                            ui.label(meta(format!(
-                                "{} min read",
-                                n.info.words.div_ceil(self.reading_speed()).max(1)
-                            )));
-                            ui.label(meta(format!("·  {} words", n.info.words)));
-                        }
-                        if n.info.modified != 0 {
-                            ui.label(meta(format!(
-                                "·  Updated {}",
-                                collections::date(n.info.modified)
-                            )));
-                        }
-                    });
-                    if !n.info.tags.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6., 4.);
-                            for tag in n.info.tags.iter().take(4) {
-                                badge(ui, tag, tokens().lavender);
-                            }
-                            if n.info.tags.len() > 4 {
-                                ui.menu_button(format!("+{}", n.info.tags.len() - 4), |ui| {
-                                    ui.set_max_width(240.);
-                                    ScrollArea::vertical().max_height(200.).show(ui, |ui| {
-                                        for tag in n.info.tags.iter().skip(4) {
-                                            ui.label(tag);
-                                        }
-                                    });
-                                });
-                            }
-                        });
-                    }
-                    ui.add_space(12.);
-                    ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Copy Markdown").clicked() {
-                            ui.ctx().copy_text(n.info.source.to_string());
-                        }
-                        if ui.small_button("Copy reference").clicked() {
-                            ui.ctx()
-                                .copy_text(format!("[[{}]]", n.path.trim_end_matches(".md")));
-                        }
-                    });
-                    ui.collapsing("Personal annotation", |ui| {
-                        ui.small("Private to this workspace. Stored outside Markdown.");
-                        let note = self.ws.annotations.entry(n.path.clone()).or_default();
-                        ui.add(
-                            TextEdit::multiline(note)
-                                .desired_width(f32::INFINITY)
-                                .desired_rows(3)
-                                .char_limit(4096),
-                        );
-                        if note.is_empty() {
-                            self.ws.annotations.remove(&n.path);
-                        }
-                    });
+                    ui.add_space(10.);
                     if typewriter {
                         ui.add_space(ui.clip_rect().height() * 0.42);
                     }
-                    next = self.draw_note(ui, i);
+                    next = self.draw_note(ui, i).or(next);
                     ui.add_space(if typewriter {
                         ui.clip_rect().height() * 0.5
                     } else {

@@ -380,7 +380,10 @@ impl App {
     fn open_hit(&mut self, id: usize, offset: Option<usize>, mode: u8) {
         self.remember_query();
         self.close_search();
-        if self.route.waiting() {
+        if mode == 4 && id < self.g.notes {
+            self.open_note(id, offset, 0);
+            self.start_split();
+        } else if self.route.waiting() {
             self.finish_route(id);
         } else if id >= self.g.notes || (self.ws.view() == View::Graph && mode == 0) {
             if self.ws.view() != View::Graph {
@@ -468,6 +471,7 @@ impl App {
             && ctx.memory(|m| m.has_focus(field))
         {
             for (modifiers, action) in [
+                (Modifiers::ALT, 4),
                 (Modifiers::COMMAND, 1),
                 (Modifiers::SHIFT, 2),
                 (Modifiers::NONE, 0),
@@ -677,7 +681,7 @@ impl App {
                     .color(tokens().text),
             );
             badge(ui, &self.results.rows.len().to_string(), tokens().lavender);
-            ui.weak("Filtered by graph visibility");
+            ui.weak("Visible notes     ·     Alt+Enter to edit");
         });
         if self.results.rows.is_empty() {
             ui.add_space(16.);
@@ -689,7 +693,7 @@ impl App {
             }
             return;
         }
-        let height = 84.;
+        let height = 86.;
         let panel = ui.available_rect_before_wrap();
         ui.painter().rect(
             panel,
@@ -773,11 +777,15 @@ impl App {
                 });
                 row_fill(ui, &res, index == self.results.active);
                 draw_icon(ui, split.center(), Icon::Split, tokens().secondary);
-                let center = rect.min + vec2(22., 23.);
-                ui.painter()
-                    .circle_filled(center, 14., n.color().gamma_multiply(0.15));
-                draw_scaled(ui, center, Icon::File, n.color(), 0.9);
-                open.min.x += 41.;
+                let active = index == self.results.active;
+                if active {
+                    ui.painter().vline(
+                        open.left() + 1.,
+                        open.y_range().shrink(11.),
+                        Stroke::new(2_f32, tokens().accent),
+                    );
+                }
+                open.min.x += 16.;
                 if self.results.refinement.group {
                     draw(
                         ui,
@@ -789,9 +797,21 @@ impl App {
                         1,
                     );
                 } else {
-                    draw(ui, open, 5., &n.title, tokens().text, 15., 1);
+                    draw(
+                        ui,
+                        open,
+                        4.,
+                        &n.title,
+                        if active {
+                            tokens().lavender
+                        } else {
+                            tokens().text
+                        },
+                        17.,
+                        1,
+                    );
                 }
-                draw(ui, open, 26., &n.path, tokens().muted, 11.5, 1);
+                draw(ui, open, 27., &n.path, tokens().muted, 12.5, 1);
                 // Prefer a prose excerpt over a match in YAML or a heading.
                 let src = n.info.source.as_ref();
                 let body = frontmatter(src).map_or(0, |(_, b)| src.len() - b.len());

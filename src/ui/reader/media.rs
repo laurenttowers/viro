@@ -10,8 +10,8 @@ use std::{
 struct Cache {
     graph: Weak<Graph>,
     loading: bool,
-    deferred: std::collections::HashSet<usize>,
-    items: VecDeque<(usize, Option<TextureHandle>, u64)>,
+    deferred: std::collections::HashSet<String>,
+    items: VecDeque<(String, Option<TextureHandle>, u64)>,
 }
 impl Cache {
     fn reserve(&mut self, frame: u64, bytes: usize) -> bool {
@@ -185,24 +185,18 @@ pub(super) fn invalidate(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Arc<Mutex<Cache>>>(Id::new("viro-image-cache")));
 }
 pub(super) fn show(ui: &mut Ui, app: &App, id: usize) {
-    let key = Id::new("viro-image-cache");
-    let cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(key).clone());
-    let mut guard = cache.lock().unwrap();
-    let graph = Arc::downgrade(&app.g);
-    if !guard.graph.ptr_eq(&graph) {
-        guard.graph = graph.clone();
-        guard.items.clear();
-        guard.deferred.clear();
-    }
-    let frame = ui.ctx().cumulative_frame_nr();
-    let path = &app.g.nodes[id].path;
-    if let Some(i) = guard.items.iter().position(|(j, _, _)| *j == id) {
-        let (_, texture, _) = guard.items.remove(i).unwrap();
-        guard.items.push_back((id, texture.clone(), frame));
-        drop(guard);
-        if let Some(tex) = texture {
+    show_path(ui, app, &app.g.nodes[id].path)
+}
+pub(super) fn show_path(ui: &mut Ui, app: &App, path: &str) {
+    match texture(ui, app, path, ui.next_widget_position()) {
+        Some(Some(tex)) => {
             let size = tex.size_vec2();
-            let scale = (ui.available_width() / size.x).min(1.);
+            let scale = (ui
+                .available_width()
+                .min(ui.clip_rect().right() - ui.next_widget_position().x - 10.)
+                .max(1.)
+                / size.x)
+                .min(1.);
             let r = ui
                 .add(
                     Image::new(&tex)
@@ -216,69 +210,104 @@ pub(super) fn show(ui: &mut Ui, app: &App, id: usize) {
                         viewer_id(),
                         Viewer {
                             image: tex,
-                            title: path.clone(),
+                            title: path.to_owned(),
                             zoom: None,
                         },
                     )
                 });
                 ui.ctx().request_repaint();
             }
-        } else {
+        }
+        Some(None) => {
             ui.weak(format!("Unsupported or unavailable image · {path}"));
         }
-    } else {
-        let r = ui.weak(format!("Image · {path}"));
-        if !guard.loading && ui.clip_rect().expand(220.).intersects(r.rect) {
-            // Never evict another visible texture to make room for this placeholder.
-            if guard
-                .items
-                .iter()
-                .any(|(_, _, last)| frame.saturating_sub(*last) > 1)
-            {
-                guard.deferred.clear()
-            }
-            if guard.deferred.contains(&id) {
-                return;
-            }
-            if guard.items.len() >= 10
-                && guard
-                    .items
-                    .iter()
-                    .all(|(_, _, last)| frame.saturating_sub(*last) <= 1)
-            {
-                return;
-            }
-            guard.loading = true;
-            drop(guard);
-            let ctx = ui.ctx().clone();
-            let root = app.root.clone();
-            let path = PathBuf::from(path);
-            std::thread::spawn(move || {
-                // A decoder failure must also release the single-image loading slot.
-                let decoded = std::panic::catch_unwind(|| decode(&root, &path)).unwrap_or(None);
-                let mut guard = cache.lock().unwrap();
-                if guard.graph.ptr_eq(&graph) {
-                    let bytes = decoded.as_ref().map_or(0, |img| img.pixels.len() * 4);
-                    let available = guard.reserve(frame, bytes);
-                    if available {
-                        drop(guard);
-                        let texture = decoded
-                            .map(|img| ctx.load_texture("Viro image", img, TextureOptions::LINEAR));
-                        guard = cache.lock().unwrap();
-                        if guard.graph.ptr_eq(&graph) {
-                            guard.items.push_back((id, texture, frame))
-                        }
-                    } else {
-                        // Retry only when the visible set changes.
-                        guard.deferred.insert(id);
-                    }
-                }
-                guard.loading = false;
-                drop(guard);
-                ctx.request_repaint()
-            });
+        None => {
+            ui.weak(format!("Image · {path}"));
         }
     }
+}
+pub(in crate::ui) fn thumbnail(ui: &Ui, app: &App, path: &str, rect: Rect) -> bool {
+    if !ui.is_rect_visible(rect) {
+        return false;
+    }
+    let Some(Some(tex)) = texture(ui, app, path, rect.min) else {
+        return false;
+    };
+    let size = tex.size_vec2();
+    let crop = rect.size() / size;
+    let uv = Rect::from_center_size(pos2(0.5, 0.5), crop / crop.max_elem());
+    ui.painter_at(rect)
+        .image(tex.id(), rect, uv, Color32::WHITE);
+    true
+}
+fn texture(ui: &Ui, app: &App, path: &str, anchor: Pos2) -> Option<Option<TextureHandle>> {
+    let key = Id::new("viro-image-cache");
+    let cache = ui.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(key).clone());
+    let mut guard = cache.lock().unwrap();
+    let graph = Arc::downgrade(&app.g);
+    if !guard.graph.ptr_eq(&graph) {
+        guard.graph = graph.clone();
+        guard.items.clear();
+        guard.deferred.clear();
+    }
+    let frame = ui.ctx().cumulative_frame_nr();
+    if let Some(i) = guard.items.iter().position(|(j, _, _)| j == path) {
+        let (key, texture, _) = guard.items.remove(i)?;
+        guard.items.push_back((key, texture.clone(), frame));
+        return Some(texture);
+    }
+    if !guard.loading && ui.clip_rect().expand(220.).contains(anchor) {
+        // Never evict another visible texture to make room for this placeholder.
+        if guard
+            .items
+            .iter()
+            .any(|(_, _, last)| frame.saturating_sub(*last) > 1)
+        {
+            guard.deferred.clear()
+        }
+        if guard.deferred.contains(path) {
+            return None;
+        }
+        if guard.items.len() >= 10
+            && guard
+                .items
+                .iter()
+                .all(|(_, _, last)| frame.saturating_sub(*last) <= 1)
+        {
+            return None;
+        }
+        guard.loading = true;
+        drop(guard);
+        let ctx = ui.ctx().clone();
+        let root = app.root.clone();
+        let id = path.to_owned();
+        let path = PathBuf::from(path);
+        std::thread::spawn(move || {
+            // A decoder failure must also release the single-image loading slot.
+            let decoded = std::panic::catch_unwind(|| decode(&root, &path)).unwrap_or(None);
+            let mut guard = cache.lock().unwrap();
+            if guard.graph.ptr_eq(&graph) {
+                let bytes = decoded.as_ref().map_or(0, |img| img.pixels.len() * 4);
+                let available = guard.reserve(frame, bytes);
+                if available {
+                    drop(guard);
+                    let texture = decoded
+                        .map(|img| ctx.load_texture("Viro image", img, TextureOptions::LINEAR));
+                    guard = cache.lock().unwrap();
+                    if guard.graph.ptr_eq(&graph) {
+                        guard.items.push_back((id, texture, frame))
+                    }
+                } else {
+                    // Retry only when the visible set changes.
+                    guard.deferred.insert(id);
+                }
+            }
+            guard.loading = false;
+            drop(guard);
+            ctx.request_repaint()
+        });
+    }
+    None
 }
 #[test]
 fn traversal_is_rejected() {
@@ -323,7 +352,7 @@ mod tests {
     fn admission_preserves_visible_images() {
         let mut cache = Cache::default();
         for id in 0..10 {
-            cache.items.push_back((id, None, 12));
+            cache.items.push_back((id.to_string(), None, 12));
         }
         assert!(!cache.reserve(13, 4));
         assert_eq!(cache.items.len(), 10);

@@ -356,7 +356,7 @@ impl App {
         }
         let buckets = std::mem::take(&mut self.library.buckets);
         if mode == 4 {
-            ui.small("Read-only lanes · edit the property in your Markdown editor to move a card.");
+            ui.small("Open a note and edit its Markdown property to move it between lanes.");
             ScrollArea::horizontal().id_salt("lanes").show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (key, ids) in &buckets {
