@@ -19,6 +19,7 @@ pub struct Update {
 }
 #[derive(Default)]
 pub struct Feed {
+    edits: Option<mpsc::SyncSender<notify::Result<notify::Event>>>,
     latest: Arc<Mutex<Option<Update>>>,
     stopped: Arc<AtomicBool>,
     live: Arc<AtomicBool>,
@@ -32,6 +33,12 @@ impl Feed {
     pub fn take(&self) -> Option<Update> {
         self.latest.lock().unwrap().take()
     }
+    pub fn written(&self, path: PathBuf) -> bool {
+        self.edits.as_ref().is_some_and(|tx| {
+            tx.try_send(Ok(notify::Event::new(EventKind::Other).add_path(path)))
+                .is_ok()
+        })
+    }
     pub fn live(&self) -> bool {
         self.live.load(Ordering::Relaxed)
     }
@@ -43,16 +50,21 @@ impl Drop for Subscription {
         self.1.request_repaint()
     }
 }
-const QUIET: Duration = Duration::from_millis(500);
+const QUIET: Duration = Duration::from_millis(180);
 const MAX_BATCH: Duration = Duration::from_secs(2);
 pub fn start(root: PathBuf, ctx: Context) -> Feed {
-    let feed = Feed::default();
+    let (tx, rx) = mpsc::sync_channel(512);
+    let feed = Feed {
+        edits: Some(tx.clone()),
+        latest: Default::default(),
+        stopped: Default::default(),
+        live: Default::default(),
+    };
     let latest = feed.latest.clone();
     let stop = feed.stopped.clone();
     let status = Subscription(feed.live.clone(), ctx);
     std::thread::spawn(move || {
         let status = status;
-        let (tx, rx) = mpsc::sync_channel(512);
         let overflow = Arc::new(AtomicBool::new(false));
         let lost = overflow.clone();
         let mut watcher =

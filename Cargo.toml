@@ -2,7 +2,7 @@
 name = "viro"
 version = "0.1.0"
 edition = "2021"
-description = "Read-only Markdown knowledge browser and local MCP server for Windows"
+description = "Markdown editor, knowledge browser and local MCP server for Windows"
 license = "Apache-2.0"
 readme = "README.md"
 default-run = "viro"
@@ -26,6 +26,7 @@ mlua = { version = "0.11", features = ["luau", "vendored", "serialize"] }
 ureq = { version = "=3.1.4", default-features = false, features = ["rustls", "gzip"] }
 semver = { version = "1", features = ["serde"] }
 url = "2"
+unicode-segmentation = "1"
 sha2 = "0.10"
 
 [target.'cfg(windows)'.dependencies]

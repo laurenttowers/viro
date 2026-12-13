@@ -153,6 +153,8 @@ fn domain_colors_accept_hex_and_skip_bad_entries() {
 }
 #[derive(Default)]
 pub struct Graph {
+    /// Resolver inventory. Only the note prefix shares IDs with `nodes`.
+    pub files: std::sync::Arc<[String]>,
     pub nodes: Vec<Node>,
     pub edges: Vec<(usize, usize)>,
     pub occurrences: HashMap<(usize, usize), Vec<usize>>,
@@ -256,6 +258,7 @@ impl Graph {
             .sort_unstable_by_key(|&i| (&g.nodes[i].search, i));
         g.domains.sort();
         g.domains.dedup();
+        g.files = paths.into();
         g
     }
     pub fn report(&self) {
