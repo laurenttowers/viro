@@ -822,9 +822,40 @@ impl App {
         }
         let c = Modifiers::COMMAND;
         if Popup::is_any_open(ctx)
-            || (ctx.wants_keyboard_input() && !writing)
             || ctx.input(|i| i.events.iter().any(|e| matches!(e, Event::Ime(_))))
         {
+            return;
+        }
+        // egui schedules Tab traversal before commands consume the event.
+        // Do not let a reverse tab switch also focus the caption close button.
+        if let Some(modifiers) = ctx.input(|i| {
+            i.events.iter().find_map(|event| match event {
+                Event::Key {
+                    key: Key::Tab,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers.command && !modifiers.alt => Some(*modifiers),
+                _ => None,
+            })
+        }) {
+            ctx.memory_mut(|m| m.move_focus(FocusDirection::None));
+            let chord_mods = if modifiers.shift {
+                c | Modifiers::SHIFT
+            } else {
+                c
+            };
+            for action in [Action::Next, Action::Previous] {
+                if chord(self.ws.keys.binding(action)) == Some((chord_mods, Key::Tab))
+                    && ctx.input_mut(|i| i.consume_key(chord_mods, Key::Tab))
+                {
+                    ctx.memory_mut(|m| m.stop_text_input());
+                    self.execute(action, ctx);
+                    return;
+                }
+            }
+        }
+        if ctx.wants_keyboard_input() && !writing {
             return;
         }
         if ctx.input_mut(|i| i.consume_key(c | Modifiers::SHIFT, Key::F)) {
@@ -1332,6 +1363,41 @@ mod registry_tests {
         );
         assert_eq!(app.commands.mode, 0);
     }
+    #[test]
+    fn switching_tabs_does_not_focus_the_caption_or_swallow_quick_open() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        app.execute(Action::NewTab, &ctx);
+        let original = app.ws.active;
+        let mut frame = |key, modifiers| {
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    chrome::caption(ctx);
+                },
+            );
+            assert!(ctx.memory(|m| m.focused()).is_none());
+            (app.ws.active, app.commands.mode)
+        };
+        let (other, _) = frame(Key::Tab, Modifiers::COMMAND);
+        assert_ne!(other, original);
+        assert_eq!(
+            frame(Key::Tab, Modifiers::COMMAND | Modifiers::SHIFT).0,
+            original
+        );
+        assert_eq!(frame(Key::O, Modifiers::COMMAND).1, 2);
+    }
+
     #[test]
     fn custom_chord_respects_text_entry_and_runs_in_shell() {
         let ctx = Context::default();

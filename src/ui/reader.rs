@@ -957,7 +957,7 @@ impl App {
             visible: None,
             next: None,
             toggle: None,
-            edit_revision: (self.writer.is_some()
+            edit_revision: (self.author.writable()
                 && !self.drawing_other
                 && self.ws.view() == View::Note
                 && self.ws.current().page.path == n.path)

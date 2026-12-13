@@ -209,6 +209,9 @@ impl Desk {
         desk.store = Some(Arc::new(store));
         desk
     }
+    pub(super) fn writable(&self) -> bool {
+        self.store.is_some()
+    }
     pub(super) fn release(&mut self) {
         self.store = None
     }

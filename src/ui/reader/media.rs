@@ -247,7 +247,9 @@ fn texture(ui: &Ui, app: &App, path: &str, anchor: Pos2) -> Option<Option<Textur
     let graph = Arc::downgrade(&app.g);
     if !guard.graph.ptr_eq(&graph) {
         guard.graph = graph.clone();
-        guard.items.clear();
+        // The watcher invalidates the cache on media changes and space
+        // switches. A Markdown save alone must not unload visible images.
+        guard.items.retain(|(_, texture, _)| texture.is_some());
         guard.deferred.clear();
     }
     let frame = ui.ctx().cumulative_frame_nr();

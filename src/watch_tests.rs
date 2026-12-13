@@ -124,4 +124,11 @@ fn attachment_edits_skip_graph_rebuild() {
     let report = parse::refresh_index(&fixture.0, &mut files, &[], false).unwrap();
     assert!(report.media_changed);
     assert_eq!(report.changed, 0);
+    fs::write(fixture.0.join("note.md"), "![Photo](photo.png)").unwrap();
+    let report = parse::refresh_index(&fixture.0, &mut files, &[], false).unwrap();
+    assert!(!report.media_changed);
+    fs::remove_file(path).unwrap();
+    let report = parse::refresh_index(&fixture.0, &mut files, &[], false).unwrap();
+    assert!(report.media_changed);
+    assert_eq!(report.changed, 1);
 }

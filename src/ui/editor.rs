@@ -355,7 +355,26 @@ impl Editor {
                     .pos_from_cursor(cursor.primary)
                     .translate(result.galley_pos.to_vec2());
                 if self.reveal {
-                    ui.scroll_to_rect(caret.expand(5.), None);
+                    // A new query can land hundreds of sections away while a
+                    // previous scroll is in flight. Resolve the last hit now.
+                    ui.scroll_to_rect_animation(
+                        caret.expand(5.),
+                        (!focused).then_some(Align::Center),
+                        style::ScrollAnimation::none(),
+                    );
+                }
+                if !focused && !cursor.is_empty() {
+                    let anchor = result
+                        .galley
+                        .pos_from_cursor(cursor.secondary)
+                        .translate(result.galley_pos.to_vec2());
+                    if (anchor.center().y - caret.center().y).abs() < 1. {
+                        ui.painter().rect_filled(
+                            anchor.union(caret),
+                            2.,
+                            tokens().accent.gamma_multiply(0.27),
+                        );
+                    }
                 }
                 if result.response.has_focus() {
                     ui.painter().vline(

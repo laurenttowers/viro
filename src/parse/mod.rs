@@ -188,7 +188,11 @@ pub fn refresh_index_cancellable(
     }
     if complete {
         let old = files.len();
-        files.retain(|n, _| seen.contains_key(n));
+        files.retain(|n, file| {
+            let present = seen.contains_key(n);
+            report.media_changed |= !present && file.data.is_none();
+            present
+        });
         report.changed = old - files.len();
     }
     for (name, result) in delta {
