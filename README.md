@@ -1,6 +1,6 @@
 # Viro
 
-Viro is a standalone, read-only Markdown knowledge browser for Windows 11, built with Rust, eframe/egui and wgpu on DirectX 12. It needs no Obsidian installation, account, browser engine or remote service. The repository also ships `viro-mcp`, a local MCP server that exposes the same vault index to agents.
+Viro is a local Markdown editor and knowledge browser for Windows 11, built with Rust, eframe/egui and wgpu on DirectX 12. It needs no Obsidian installation, account, browser engine or remote service. The repository also ships `viro-mcp`, a local MCP server that exposes the same vault index to agents.
 
 ## Build and run
 
@@ -20,9 +20,27 @@ cargo build --release --locked
 | `--safe-mode` | Disable all local extension providers and Luau plugins for this session. |
 | `--check` | Index the vault and print note, link, attachment and unresolved counts without opening the UI or saving workspace data. |
 
+## Working with notes
+
+Open a folder and press **Ctrl+N**. Enter a name or a relative path such as `Field notes/Tide pools` in an existing folder. You can also use **New note here** on an Explorer folder. Viro creates an ordinary UTF-8 `.md` file immediately, then opens Split. Duplicate names, reserved Windows names and paths outside the space are rejected. Cancel before creating to leave the folder untouched.
+
+Choose **Read**, **Write** or **Split** above a note. Drag the divider to resize, or double-click to reset. Narrow windows stack the panes. Type `[[` and use the arrow keys and Enter to choose a target, keep an unresolved link or create the missing note. Esc dismisses suggestions. Click a rendered task to change its source. Source editing supports standard Markdown, including front matter and constructs that have no special rendering.
+
+The working text and preview are shared by path. Focus a pane to edit it. Search, graph, backlinks and collections use the last indexed files and refresh after a save. Try `tag:research task-todo:trace` in Search and press **Alt+Enter** to edit the result. **Connections** shows backlinks on the left and outgoing links on the right. Click to open or Shift+click a note to center it. **More → Reveal in Explorer** selects the file in Windows.
+
+### Saving and recovery
+
+**Ctrl+S** writes explicitly. Viro also saves after eight seconds without edits. A dot in the tab marks an unsaved note. Closing a tab leaves its draft available at the bottom of the window. Viro checkpoints changes after 450 ms of inactivity or about three seconds of continuous typing and protects pending drafts before quitting or switching folders. An abrupt exit can lose typing since the last completed checkpoint.
+
+If the file changes elsewhere, compare the versions. **Save a copy** keeps the original on disk and publishes the draft under a new name. Recheck a recovered draft before saving. For a permission error, restore write access and retry or choose another location inside the space. A file moved or deleted externally is never recreated by autosave.
+
+One editing window per folder can hold the authoring lock within the local Windows profile. Other windows can still browse. A save compares the original bytes and uses a flushed sibling file and Windows replacement with a backup. A conflicting last-instant rename can leave the displaced file in a reported `.bak` beside the note. Editing requires ordinary UTF-8 Markdown files in visible folders, without junctions or reparse points. The editor retains the UTF-8 BOM and preserves LF or CRLF without regenerating Markdown from the preview.
+
+See [Design direction](docs/Direction.md) and [Verification and limitations](docs/Verification.md).
+
 ## Features
 
-- **Reader**: headings, lists, tasks, tables, callouts, code, footnotes, internal links and local embeds. Code is never executed and external links are inert. **More → Open in Obsidian** is the only hand-off.
+- **Reader**: headings, lists, tasks, tables, callouts, code, footnotes, internal links and local embeds. Code is never executed and external links are inert. Use **More** for explicit hand-offs to Explorer or Obsidian.
 - **Graph**: Barnes–Hut force layout with instanced GPU rendering. Filter by domain, degree, tags, attachments, unresolved targets and orphans. Includes path finding, local graphs and lenses (domain clusters, communities, cross-domain bridges, timeline).
 - **Search**: terms, quoted phrases, `OR`, parentheses, exclusions, regular expressions and the `alias:`, `heading:`, `code:`, `file:`, `path:`, `tag:`, `content:`, `line:`, `block:`, `section:`, `task:`, `task-todo:`, `task-done:`, `match-case:` and `ignore-case:` operators, plus `[property:value]` queries.
 - **Workspace**: tabs, nested splits (up to eight panes), named layouts, bookmarks, a customizable Home dashboard, a Library and a Database (list, table, gallery, Kanban, calendar and timeline, with CSV/JSON export) and a Canvas.
@@ -37,6 +55,13 @@ cargo build --release --locked
 
 | Keys | Action |
 | --- | --- |
+| Ctrl+N / Ctrl+S | Create / save a note |
+| Ctrl+E / Ctrl+Shift+E | Toggle reading and writing / show Split |
+| Ctrl+Alt+G | Connections for the current note |
+| Ctrl+B / Ctrl+I / Ctrl+1 | Bold / italic / heading in source |
+| Ctrl+L / Ctrl+Shift+K | Internal / Markdown link in source |
+| Ctrl+Shift+7 / Tab / Shift+Tab | Task / indent / outdent in source |
+| Ctrl+Z / Ctrl+Y | Undo / redo in source |
 | Ctrl+P / Ctrl+O | Commands / quick switcher |
 | Ctrl+H / Ctrl+Shift+X | Home / extensions |
 | Ctrl+K / Ctrl+Shift+F | Vault search |
@@ -53,7 +78,7 @@ cargo build --release --locked
 
 ## Storage
 
-All state stays local under `%LOCALAPPDATA%\viro\`, scoped by a hash of the canonical vault path: `layout-<hash>.bin` holds graph positions and pins, `layout-<hash>.json` holds the workspace (schema 2). Workspaces saved by older versions still load, and fields this version no longer knows are ignored. Only one window can save a given vault and profile; other windows open read-only. Local state can contain private filenames and queries.
+Markdown stays in the chosen folder. Local workspace state and recovery files stay under `%LOCALAPPDATA%\viro\`, scoped by a hash of the canonical vault path: `layout-<hash>.bin` holds graph positions and pins, `layout-<hash>.json` holds the workspace (schema 2). Workspaces saved by older versions still load, and fields this version no longer knows are ignored. Only one window can save a given vault and profile; other windows open read-only. Local state can include private filenames, queries and complete draft text in `drafts-<hash>` folders. Protect it like the notes themselves. Neither MCP nor the plugin interface has a note-writing API.
 
 Graph and list colours come from each note's top-level folder. To pin a colour for a folder, add it to `%LOCALAPPDATA%\viro\domains.json`:
 
