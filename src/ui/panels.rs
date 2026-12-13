@@ -311,8 +311,9 @@ impl App {
             CentralPanel::default()
                 .frame(surface(tokens().bg, 16).outer_margin(GAP))
                 .show(ctx, |ui| {
+                    let reserve = chrome::reserve(ui);
                     ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 36.).max(40.);
+                        let w = (ui.available_width() - 36. - reserve).max(40.);
                         ui.allocate_ui_with_layout(
                             vec2(w, 34.),
                             Layout::top_down(Align::Min),
@@ -434,6 +435,9 @@ impl App {
             NAV_HEIGHT
         };
         let header = |this: &mut Self, ui: &mut Ui| {
+            // The brand row doubles as a title bar; its menu and buttons sit on top.
+            let row = ui.available_rect_before_wrap();
+            chrome::drag_zone(ui, row.with_max_y(row.top() + 30.), "sidebar");
             if wide {
                 ui.horizontal(|ui| {
                     ui.add_space(3.);
@@ -666,6 +670,7 @@ impl App {
         }
     }
     fn inspector(&mut self, ui: &mut Ui, i: usize) {
+        chrome::clear_caption(ui);
         let g = self.g.clone();
         let n = &g.nodes[i];
         self.contributions_ui(ui, extensions::Slot::Metadata);

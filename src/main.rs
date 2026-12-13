@@ -54,6 +54,8 @@ fn main() -> Result<(), String> {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1360., 870.])
             .with_min_inner_size([640., 360.])
+            // Viro draws its own caption buttons in the tab strip.
+            .with_decorations(false)
             .with_icon(eframe::egui::IconData {
                 rgba: mark::pixels(64),
                 width: 64,
@@ -66,6 +68,8 @@ fn main() -> Result<(), String> {
         options,
         Box::new(move |cc| {
             ui::gpu::init(cc.wgpu_render_state.as_ref().unwrap());
+            #[cfg(windows)]
+            ui::chrome::round_corners(cc);
             Ok(Box::new(ui::App::open(root, &cc.egui_ctx, profile, safe)))
         }),
     )

@@ -1,4 +1,5 @@
 pub(super) mod catalog;
+pub mod chrome;
 mod dashboard;
 mod dock;
 mod extensions;
@@ -474,7 +475,9 @@ impl eframe::App for App {
                 .frame(surface(tokens().bg, 0).outer_margin(GAP))
                 .show(ctx, |ui| self.desktop(ui));
         }
+        chrome::caption(ctx);
         self.palette(ctx);
+        chrome::resize_edges(ctx);
         let now = ctx.input(|i| i.time);
         if !self.platform.close_failed && now - self.saved_at > 5. {
             self.saved_at = now;

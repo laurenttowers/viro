@@ -20,6 +20,8 @@ fn tab_width(ui: &Ui, title: String) -> f32 {
 impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui) {
         if self.worker.is_none() {
+            let top_band = ui.max_rect().with_max_y(ui.max_rect().top() + 40.);
+            chrome::drag_zone(ui, top_band, "recovery");
             let top = (ui.available_height() * 0.35 - 60.).max(8.);
             ScrollArea::vertical()
                 .id_salt("vault-recovery")
@@ -359,13 +361,18 @@ impl App {
         }
         use TabAction::*;
         let mut action = None;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
+        let reserve = chrome::reserve(ui);
+        // Empty strip space is the window's title bar: tabs added later take the pointer first.
+        let (rect, strip_response) =
+            ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click_and_drag());
+        chrome::drag_window(ui.ctx(), &strip_response);
         let tint = tokens().bg.lerp_to_gamma(tokens().accent, 0.045);
         ui.painter()
             .rect_filled(rect.shrink(1.), tokens().radius, tint);
+        let inner = rect.shrink2(vec2(8., 5.));
         let mut strip = ui.new_child(
             UiBuilder::new()
-                .max_rect(rect.shrink2(vec2(8., 5.)))
+                .max_rect(inner.with_max_x((inner.right() - reserve).max(inner.left())))
                 .layout(Layout::right_to_left(Align::Center)),
         );
         let ui = &mut strip;
