@@ -1,0 +1,13 @@
+{
+  "id": "viro.groups",
+  "name": "Graph Color Groups",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Use a distinct, color-blind-friendly palette by folder.",
+  "category": "Graph",
+  "permissions": [
+    "ui.graph"
+  ],
+  "contributes": "groups"
+}

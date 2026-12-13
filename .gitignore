@@ -1,0 +1,8 @@
+/target
+/bin
+/.omc
+
+/tests/fixtures/*.md
+*.log
+*.tmp
+*.bak

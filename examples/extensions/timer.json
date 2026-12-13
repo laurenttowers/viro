@@ -1,0 +1,15 @@
+{
+  "id": "viro.timer",
+  "name": "Focus Timer",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Start or cancel a timed focus session.",
+  "category": "Productivity",
+  "permissions": [
+    "ui.command",
+    "ui.status",
+    "storage.private"
+  ],
+  "contributes": "timer"
+}

@@ -1,0 +1,14 @@
+{
+  "id": "viro.progress",
+  "name": "Reading Progress",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Track your position along the top edge of the note.",
+  "category": "Reader",
+  "permissions": [
+    "active-note.read",
+    "ui.reader"
+  ],
+  "contributes": "progress"
+}

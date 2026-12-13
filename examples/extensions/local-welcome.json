@@ -1,0 +1,15 @@
+{
+  "id": "studio.welcome",
+  "name": "Studio greeting",
+  "version": "1.0.0",
+  "author": "Local example",
+  "api_version": 1,
+  "description": "Replace the default Home greeting with a personalized message.",
+  "category": "Dashboard",
+  "permissions": [
+    "ui.dashboard",
+    "storage.private"
+  ],
+  "message": "Welcome back to your studio. Pick one idea to follow.",
+  "contributes": "welcome"
+}

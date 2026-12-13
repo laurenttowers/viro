@@ -1,0 +1,14 @@
+{
+  "id": "viro.statistics",
+  "name": "Knowledge Statistics",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Show indexed note, link and unresolved totals.",
+  "category": "Dashboard",
+  "permissions": [
+    "statistics.read",
+    "ui.dashboard"
+  ],
+  "contributes": "statistics"
+}

@@ -1,0 +1,1521 @@
+use super::*;
+use crate::parse::Index;
+use eframe::egui::text::LayoutJob;
+use percent_encoding::percent_decode_str;
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use std::ops::Range;
+
+mod code;
+mod find;
+mod inspector;
+mod media;
+pub(super) use media::viewer;
+pub(super) fn invalidate_media(ctx: &Context) {
+    media::invalidate(ctx);
+}
+mod render;
+use find::Find;
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub(super) struct Preferences {
+    pub size: f32,
+    pub face: ReadingFace,
+    pub tracking: f32,
+    pub weight: u8,
+    pub heading_scale: f32,
+    pub line: f32,
+    pub gap: f32,
+    pub width: f32,
+    pub full: bool,
+    pub numbers: bool,
+    pub wrap: bool,
+}
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            size: 16.,
+            face: ReadingFace::default(),
+            tracking: 0.,
+            weight: 0,
+            heading_scale: 1.,
+            line: 1.6,
+            gap: 12.,
+            width: 808.,
+            full: false,
+            numbers: false,
+            wrap: false,
+        }
+    }
+}
+#[derive(Default, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub(super) enum ReadingFace {
+    #[default]
+    System,
+    Georgia,
+    Cambria,
+    Arial,
+    Mono,
+}
+impl ReadingFace {
+    fn name(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Georgia => "Georgia",
+            Self::Cambria => "Cambria",
+            Self::Arial => "Arial",
+            Self::Mono => "Monospace",
+        }
+    }
+    fn family(self) -> FontFamily {
+        match self {
+            Self::System => FontFamily::Proportional,
+            Self::Mono => FontFamily::Monospace,
+            _ => FontFamily::Name(self.name().to_ascii_lowercase().into()),
+        }
+    }
+    pub(super) fn font(self, ui: &Ui, size: f32) -> FontId {
+        let custom = FontFamily::Name("reading".into());
+        if self == Self::System && ui.fonts(|f| f.families().contains(&custom)) {
+            return FontId::new(size, custom);
+        }
+        let family = self.family();
+        if !matches!(self, Self::System | Self::Mono)
+            && !ui.fonts(|f| f.families().contains(&family))
+        {
+            return FontId::proportional(size);
+        }
+        FontId::new(size, family)
+    }
+}
+impl Preferences {
+    pub(super) fn typography(&mut self, ui: &mut Ui) {
+        ComboBox::from_label("Reading font")
+            .selected_text(self.face.name())
+            .show_ui(ui, |ui| {
+                let fonts = ui.fonts(|f| f.families());
+                for face in [
+                    ReadingFace::System,
+                    ReadingFace::Georgia,
+                    ReadingFace::Cambria,
+                    ReadingFace::Arial,
+                    ReadingFace::Mono,
+                ] {
+                    if fonts.contains(&face.family()) {
+                        ui.selectable_value(&mut self.face, face, face.name());
+                    }
+                }
+            });
+    }
+    pub(super) fn valid(&self) -> bool {
+        (10.0..=36.).contains(&self.size)
+            && (1.0..=2.).contains(&self.line)
+            && (0.0..=40.).contains(&self.gap)
+            && (200.0..=3000.).contains(&self.width)
+            && self.weight <= 2
+            && (-0.5..=2.).contains(&self.tracking)
+            && (0.8..=1.5).contains(&self.heading_scale)
+    }
+
+    pub fn ui(&mut self, ui: &mut Ui) {
+        ui.add(Slider::new(&mut self.size, 11.0..=32.).text("Text size"));
+        ui.add(Slider::new(&mut self.line, 1.0..=2.).text("Line height"));
+        ui.add(Slider::new(&mut self.gap, 2.0..=30.).text("Paragraph spacing"));
+        ui.add(Slider::new(&mut self.width, 400.0..=1600.).text("Reading width"));
+        ui.checkbox(&mut self.full, "Full width");
+        ui.checkbox(&mut self.numbers, "Code line numbers");
+        ui.checkbox(&mut self.wrap, "Wrap code");
+        if ui.button("Reset reader").clicked() {
+            *self = Self::default()
+        }
+    }
+}
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub(super) struct Presentation {
+    custom: Option<Preferences>,
+    map: bool,
+    typewriter: bool,
+}
+impl Presentation {
+    pub fn valid(&self) -> bool {
+        self.custom.as_ref().is_none_or(Preferences::valid)
+    }
+}
+#[derive(Default)]
+pub(super) struct Reader {
+    layout: render::LayoutCache,
+    pub offset: f32,
+    pub restore: bool,
+    pub find_open: bool,
+    pub visible_heading: Option<usize>,
+    find: Find,
+    pub mark: Option<usize>,
+    pub scroll: bool,
+    pub expanded: bool,
+    pub links: bool,
+    pub source: bool,
+    source_match: bool,
+    pub doc: Option<Arc<Document>>,
+}
+
+impl Reader {
+    pub(super) fn showing_source(&self) -> bool {
+        self.source || self.source_match
+    }
+    pub(super) fn toggle_source(&mut self) {
+        self.source = !self.showing_source();
+        self.clear_source_match();
+    }
+    fn clear_source_match(&mut self) {
+        if self.source_match {
+            self.source_match = false;
+            self.restore = true;
+            self.mark = None;
+            self.scroll = false;
+        }
+    }
+    pub(super) fn close_find(&mut self) {
+        self.find_open = false;
+        self.clear_source_match();
+    }
+    pub(super) fn invalidate_style(&mut self, ctx: &Context) {
+        self.doc = None;
+        self.layout = Default::default();
+        ctx.data_mut(|d| d.remove::<Documents>(Id::new("viro-reader-documents")));
+    }
+}
+pub(super) struct Document {
+    id: usize,
+    raw: String,
+    paragraphs: Vec<Paragraph>,
+}
+#[derive(Clone)]
+struct Documents {
+    snapshot: std::sync::Weak<Graph>,
+    index: Arc<Index>,
+    pages: std::collections::VecDeque<Arc<Document>>,
+}
+impl Documents {
+    fn new(g: &Arc<Graph>) -> Self {
+        // A missing target must never shadow an indexed attachment or note.
+        let paths: Vec<_> = g
+            .nodes
+            .iter()
+            .map(|n| {
+                if n.kind == Kind::Ghost {
+                    String::new()
+                } else {
+                    n.path.clone()
+                }
+            })
+            .collect();
+        Self {
+            snapshot: Arc::downgrade(g),
+            index: Arc::new(Index::new(&paths)),
+            pages: Default::default(),
+        }
+    }
+    fn get(&mut self, g: &Arc<Graph>, id: usize) -> Arc<Document> {
+        if !self.snapshot.ptr_eq(&Arc::downgrade(g)) {
+            *self = Self::new(g);
+        }
+        let page = if let Some(i) = self.pages.iter().position(|d| d.id == id) {
+            self.pages.remove(i).unwrap()
+        } else {
+            let raw = &g.nodes[id].info.source;
+            Arc::new(Document::parse_range(
+                id,
+                raw.to_string(),
+                g,
+                &self.index,
+                0..raw.len(),
+                &mut vec![],
+                &mut 16,
+            ))
+        };
+        // Bound the number of cached pages and the combined source of nested embeds.
+        if page.source_bytes() <= 2 * 1024 * 1024 {
+            self.pages.push_front(page.clone());
+            self.pages.truncate(12);
+            let mut budget = 4 * 1024 * 1024usize;
+            self.pages.retain(|doc| {
+                let Some(left) = budget.checked_sub(doc.source_bytes()) else {
+                    return false;
+                };
+                budget = left;
+                true
+            });
+        }
+        page
+    }
+}
+fn cached_document(ui: &Ui, g: &Arc<Graph>, id: usize) -> Arc<Document> {
+    let key = Id::new("viro-reader-documents");
+    let mut docs = ui
+        .data(|d| d.get_temp::<Documents>(key))
+        .unwrap_or_else(|| Documents::new(g));
+    let page = docs.get(g, id);
+    ui.data_mut(|d| d.insert_temp(key, docs));
+    page
+}
+#[derive(Default)]
+struct Paragraph {
+    job: LayoutJob,
+    heading: Option<usize>,
+    fragments: Vec<Option<usize>>,
+    kind: Block,
+    span: Range<usize>,
+    links: Vec<(Range<usize>, usize)>,
+    chars: usize,
+    // Markdown byte ranges mapped to character indices in the rendered paragraph.
+    anchors: Vec<(Range<usize>, usize)>,
+}
+#[derive(Default)]
+enum Block {
+    #[default]
+    Text,
+    Cell(Vec<Paragraph>),
+    Rule,
+    Code {
+        language: String,
+        syntax: Box<[std::sync::OnceLock<LayoutJob>; 2]>,
+    },
+    Quote {
+        kind: String,
+        fold: Option<bool>,
+        body: Vec<Paragraph>,
+    },
+    Table {
+        align: Vec<pulldown_cmark::Alignment>,
+        rows: Vec<Vec<Paragraph>>,
+    },
+    Embed {
+        target: Option<usize>,
+        fragment: String,
+        label: String,
+        content: Option<Box<Document>>,
+    },
+}
+impl Paragraph {
+    fn trim_callout(&mut self, text: String) {
+        let start = self.job.text.rfind(&text).unwrap_or_default();
+        let end = start + text.len();
+        let skip = self.job.text[..start].chars().count();
+        self.job.sections.retain_mut(|s| {
+            let range = &mut s.byte_range;
+            *range = range.start.saturating_sub(start)..range.end.min(end).saturating_sub(start);
+            range.start < range.end
+        });
+        self.chars = text.chars().count();
+        for (r, _) in &mut self.links {
+            *r = r.start.saturating_sub(skip)..r.end.saturating_sub(skip).min(self.chars)
+        }
+        for (_, pos) in &mut self.anchors {
+            *pos = pos.saturating_sub(skip).min(self.chars)
+        }
+        self.job.text = text;
+    }
+    fn push(
+        &mut self,
+        text: &str,
+        format: TextFormat,
+        target: Option<usize>,
+        fragment: Option<usize>,
+    ) {
+        let start = self.chars;
+        self.chars += text.chars().count();
+        self.job.append(text, 0., format);
+        if let Some(id) = target {
+            self.fragments.push(fragment);
+            self.links.push((start..self.chars, id))
+        }
+    }
+    fn flush(&mut self, out: &mut Vec<Self>) {
+        if !self.job.text.is_empty() || !matches!(self.kind, Block::Text) {
+            out.push(std::mem::take(self))
+        }
+    }
+}
+fn heading(s: &str) -> &str {
+    s.lines()
+        .next()
+        .unwrap_or("")
+        .trim_start_matches('#')
+        .trim()
+        .trim_end_matches('#')
+        .trim()
+}
+fn section(g: &Graph, id: usize, fragment: &str) -> Option<Range<usize>> {
+    let info = &g.nodes[id].info;
+    let raw = &info.source;
+    if fragment.is_empty() {
+        return Some(0..raw.len());
+    }
+    if fragment.starts_with('^') {
+        let pos = *info.lines.iter().find(|&&p| {
+            raw[p..]
+                .lines()
+                .next()
+                .unwrap_or("")
+                .split_whitespace()
+                .next_back()
+                == Some(fragment)
+        })?;
+        let line = raw[pos..].lines().next()?;
+        let end = if line.trim() == fragment && raw[..pos].ends_with("\n\n") {
+            raw[..pos].trim_end().len()
+        } else {
+            pos + line.len()
+        };
+        let start = raw[..end].rfind("\n\n").map_or(0, |p| p + 2);
+        return Some(start..end);
+    }
+    let names: Vec<_> = fragment
+        .split('#')
+        .map(|s| s.trim().to_lowercase())
+        .collect();
+    let mut parents = Vec::new();
+    let at = info.headings.iter().position(|&p| {
+        let level = raw[p..].bytes().take_while(|&c| c == b'#').count();
+        while parents.last().is_some_and(|(d, _)| *d >= level) {
+            parents.pop();
+        }
+        parents.push((level, heading(&raw[p..]).to_lowercase()));
+        parents.len() >= names.len()
+            && parents
+                .iter()
+                .rev()
+                .map(|(_, s)| s)
+                .take(names.len())
+                .eq(names.iter().rev())
+    })?;
+    let start = info.headings[at];
+    let depth = |p: usize| raw[p..].bytes().take_while(|&b| b == b'#').count();
+    let end = info.headings[at + 1..]
+        .iter()
+        .find(|&&p| depth(p) <= depth(start))
+        .copied()
+        .unwrap_or(raw.len());
+    Some(start..end)
+}
+impl Document {
+    fn source_bytes(&self) -> usize {
+        fn nested(p: &Paragraph) -> usize {
+            match &p.kind {
+                Block::Embed {
+                    content: Some(doc), ..
+                } => doc.source_bytes(),
+                Block::Quote { body, .. } | Block::Cell(body) => body.iter().map(nested).sum(),
+                Block::Table { rows, .. } => rows.iter().flatten().map(nested).sum(),
+                _ => 0,
+            }
+        }
+        self.raw.len() + self.paragraphs.iter().map(nested).sum::<usize>()
+    }
+    fn anchor(&self, offset: usize) -> Option<(usize, usize)> {
+        self.paragraphs
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| p.anchor(&self.raw, offset).map(|x| (i, x)))
+    }
+    #[cfg(test)]
+    fn parse(id: usize, raw: String, g: &Graph) -> Self {
+        let paths: Vec<_> = g.nodes.iter().map(|n| n.path.clone()).collect();
+        let index = Index::new(&paths);
+        let len = raw.len();
+        Self::parse_range(id, raw, g, &index, 0..len, &mut vec![], &mut 16)
+    }
+    fn parse_range(
+        id: usize,
+        raw: String,
+        g: &Graph,
+        index: &Index,
+        range: Range<usize>,
+        stack: &mut Vec<usize>,
+        budget: &mut usize,
+    ) -> Self {
+        stack.push(id);
+        let body = &raw[range.clone()];
+        let body = search::frontmatter(body).map_or(body, |(_, s)| s);
+        let base = range.end - body.len();
+        let options = Options::ENABLE_WIKILINKS
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_FOOTNOTES
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TASKLISTS;
+        let mut paragraphs = vec![];
+        let mut block = Paragraph::default();
+        let mut heading = 0;
+        let mut strong = false;
+        let mut italic = false;
+        let mut strike = false;
+        let mut code = false;
+        let mut quotes = Vec::new();
+        let mut target = None;
+        let mut unresolved = false;
+        let missing: std::collections::HashSet<_> = g.nodes[id]
+            .outgoing
+            .iter()
+            .filter(|&&j| g.nodes[j].kind == Kind::Ghost)
+            .filter_map(|&j| g.occurrences.get(&(id, j)))
+            .flatten()
+            .copied()
+            .collect();
+        let mut fragment = None;
+        let mut lists = Vec::new();
+        let mut table = Paragraph::default();
+        let mut cell_parts = Vec::new();
+        let mut image = false;
+        for (event, range) in pulldown_cmark::utils::TextMergeWithOffset::new(
+            Parser::new_ext(body, options).into_offset_iter(),
+        ) {
+            let span = base + range.start..base + range.end;
+            if image {
+                if matches!(event, Event::End(TagEnd::Image)) {
+                    image = false;
+                }
+                continue;
+            }
+            let inline_code = matches!(event, Event::Code(_));
+            let text = match event {
+                Event::Start(Tag::Heading { level, .. }) => {
+                    block.flush(&mut paragraphs);
+                    heading = level as usize;
+                    block.heading = Some(span.start);
+                    block.span = span;
+                    continue;
+                }
+                Event::End(TagEnd::Heading(_)) => {
+                    if heading == 1
+                        && paragraphs.is_empty()
+                        && block.job.text.trim() == g.nodes[id].title
+                        && stack.len() == 1
+                    {
+                        block = Paragraph::default();
+                    }
+                    heading = 0;
+                    block.flush(&mut paragraphs);
+                    continue;
+                }
+                Event::Start(Tag::BlockQuote(_)) => {
+                    block.flush(&mut paragraphs);
+                    quotes.push((paragraphs.len(), span));
+                    continue;
+                }
+                Event::End(TagEnd::BlockQuote(_)) => {
+                    block.flush(&mut paragraphs);
+                    if let Some((start, range)) = quotes.pop() {
+                        let mut children = paragraphs.split_off(start);
+                        let mut header = Paragraph::default();
+                        let mut kind = String::new();
+                        let mut fold = None;
+                        if let Some((name, caption)) = children
+                            .first()
+                            .and_then(|p| p.job.text.strip_prefix("[!"))
+                            .and_then(|s| s.split_once(']'))
+                        {
+                            kind = name.to_lowercase();
+                            fold = match caption.chars().next() {
+                                Some('+') => Some(true),
+                                Some('-') => Some(false),
+                                _ => None,
+                            };
+                            let title = caption.trim_start_matches(['+', '-']).trim();
+                            let text = if title.is_empty() { name } else { title }.to_owned();
+                            header = children.remove(0);
+                            header.trim_callout(text);
+                        }
+                        header.span = range;
+                        header.kind = Block::Quote {
+                            kind,
+                            fold,
+                            body: children,
+                        };
+                        paragraphs.push(header)
+                    }
+                    continue;
+                }
+                Event::Start(Tag::Table(align)) => {
+                    block.flush(&mut paragraphs);
+                    table.span = span;
+                    table.kind = Block::Table {
+                        align,
+                        rows: Vec::new(),
+                    };
+                    continue;
+                }
+                Event::Start(Tag::TableHead | Tag::TableRow) => {
+                    if let Block::Table { rows, .. } = &mut table.kind {
+                        rows.push(Vec::new())
+                    }
+                    continue;
+                }
+                Event::End(TagEnd::TableCell) => {
+                    if let Block::Table { rows, .. } = &mut table.kind {
+                        if let Some(row) = rows.last_mut() {
+                            if cell_parts.is_empty() {
+                                row.push(std::mem::take(&mut block))
+                            } else {
+                                block.flush(&mut cell_parts);
+                                let mut cell = Paragraph::default();
+                                for part in &cell_parts {
+                                    cell.job.text.push_str(&part.job.text);
+                                }
+                                cell.kind = Block::Cell(std::mem::take(&mut cell_parts));
+                                row.push(cell)
+                            }
+                        }
+                    }
+                    continue;
+                }
+                Event::End(TagEnd::Table) => {
+                    table.flush(&mut paragraphs);
+                    continue;
+                }
+                Event::Start(Tag::FootnoteDefinition(name)) => format!("[{name}]   ").into(),
+                Event::FootnoteReference(name) => {
+                    let dest = format!("[^{name}]:");
+                    if let Some(pos) = raw.find(&dest) {
+                        block.anchors.push((span, block.chars));
+                        block.push(
+                            &format!("[{name}]"),
+                            TextFormat {
+                                font_id: FontId::proportional(12.),
+                                color: tokens().lavender,
+                                ..Default::default()
+                            },
+                            Some(id),
+                            Some(pos + dest.len()),
+                        );
+                    }
+                    continue;
+                }
+                Event::Start(Tag::Strong) => {
+                    strong = true;
+                    continue;
+                }
+                Event::End(TagEnd::Strong) => {
+                    strong = false;
+                    continue;
+                }
+                Event::Start(Tag::Emphasis) => {
+                    italic = true;
+                    continue;
+                }
+                Event::End(TagEnd::Emphasis) => {
+                    italic = false;
+                    continue;
+                }
+                Event::Start(Tag::Strikethrough) => {
+                    strike = true;
+                    continue;
+                }
+                Event::End(TagEnd::Strikethrough) => {
+                    strike = false;
+                    continue;
+                }
+                Event::Start(Tag::CodeBlock(kind)) => {
+                    block.flush(&mut paragraphs);
+                    block.span = span;
+                    block.kind = Block::Code {
+                        language: match kind {
+                            pulldown_cmark::CodeBlockKind::Fenced(s) => {
+                                s.split_whitespace().next().unwrap_or("").to_owned()
+                            }
+                            _ => String::new(),
+                        },
+                        syntax: Default::default(),
+                    };
+                    code = true;
+                    continue;
+                }
+                Event::End(TagEnd::CodeBlock) => {
+                    code = false;
+                    block.flush(&mut paragraphs);
+                    continue;
+                }
+                Event::Start(Tag::List(start)) => {
+                    block.flush(&mut paragraphs);
+                    lists.push(start);
+                    continue;
+                }
+                Event::End(TagEnd::List(_)) => {
+                    lists.pop();
+                    continue;
+                }
+                Event::Start(Tag::Item) => {
+                    block.flush(&mut paragraphs);
+                    let prefix = if let Some(Some(n)) = lists.last_mut() {
+                        let s = format!("{n}.  ");
+                        *n += 1;
+                        s
+                    } else {
+                        "•  ".into()
+                    };
+                    format!("{}{prefix}", "    ".repeat(lists.len().saturating_sub(1))).into()
+                }
+                Event::Start(Tag::Link {
+                    link_type,
+                    dest_url,
+                    ..
+                })
+                | Event::Start(Tag::Image {
+                    link_type,
+                    dest_url,
+                    ..
+                }) => {
+                    let wiki = matches!(link_type, LinkType::WikiLink { .. });
+                    let raw_key = if wiki {
+                        dest_url.trim_end_matches('\\')
+                    } else {
+                        dest_url.as_ref()
+                    };
+                    let (name, part) = raw_key.split_once('#').unwrap_or_else(|| {
+                        if wiki {
+                            if let Some(i) = raw_key.find('^') {
+                                return raw_key.split_at(i);
+                            }
+                        }
+                        (raw_key, "")
+                    });
+                    let decode = |s: &str| {
+                        if wiki {
+                            s.to_owned()
+                        } else {
+                            percent_decode_str(s).decode_utf8_lossy().into_owned()
+                        }
+                    };
+                    let key = decode(raw_key);
+                    let name = decode(name);
+                    let part = decode(part);
+                    let part = part.as_str();
+                    let dest = if name.is_empty() && !part.is_empty() {
+                        Some(id)
+                    } else {
+                        index.resolve(id, wiki, name.trim()).filter(|&j| {
+                            g.nodes[j].kind != Kind::Ghost && g.occurrences.contains_key(&(id, j))
+                        })
+                    };
+                    if raw[span.clone()].starts_with('!') {
+                        image = true;
+                        let mut embed = Paragraph {
+                            span,
+                            ..Default::default()
+                        };
+                        let content = dest
+                            .filter(|&j| {
+                                j < g.notes && *budget > 0 && stack.len() < 4 && !stack.contains(&j)
+                            })
+                            .and_then(|j| {
+                                let r = section(g, j, part)?;
+                                *budget -= 1;
+                                Some(Box::new(Self::parse_range(
+                                    j,
+                                    g.nodes[j].info.source.to_string(),
+                                    g,
+                                    index,
+                                    r,
+                                    stack,
+                                    budget,
+                                )))
+                            });
+                        embed.kind = Block::Embed {
+                            target: dest,
+                            fragment: part.to_owned(),
+                            label: key,
+                            content,
+                        };
+                        if let Block::Table { rows, .. } = &mut table.kind {
+                            if !rows.is_empty() {
+                                block.flush(&mut cell_parts);
+                                cell_parts.push(embed)
+                            }
+                        } else {
+                            block.flush(&mut paragraphs);
+                            paragraphs.push(embed)
+                        }
+                    } else {
+                        unresolved = dest.is_none() && missing.contains(&span.start);
+                        block.anchors.push((span, block.chars));
+                        target = dest.filter(|&j| j < g.notes);
+                        fragment = target
+                            .filter(|_| !part.is_empty())
+                            .and_then(|j| section(g, j, part))
+                            .map(|r| r.start);
+                    }
+                    continue;
+                }
+                Event::End(TagEnd::Link | TagEnd::Image) => {
+                    target = None;
+                    unresolved = false;
+                    fragment = None;
+                    continue;
+                }
+                Event::End(TagEnd::Paragraph | TagEnd::Item) => {
+                    block.flush(&mut paragraphs);
+                    continue;
+                }
+                Event::TaskListMarker(done) => {
+                    if done {
+                        "☑  ".into()
+                    } else {
+                        "☐  ".into()
+                    }
+                }
+                Event::Text(s) | Event::Code(s) => s,
+                Event::HardBreak | Event::SoftBreak => {
+                    if !quotes.is_empty() && block.job.text.starts_with("[!") {
+                        block.flush(&mut paragraphs);
+                        continue;
+                    }
+                    "\n".into()
+                }
+                Event::Rule => {
+                    block.flush(&mut paragraphs);
+                    paragraphs.push(Paragraph {
+                        kind: Block::Rule,
+                        span,
+                        ..Default::default()
+                    });
+                    continue;
+                }
+                _ => continue,
+            };
+            let mono = code || inline_code;
+            let color = if unresolved {
+                tokens().error
+            } else if target.is_some() {
+                tokens().lavender
+            } else if strong || heading > 0 {
+                tokens().text
+            } else if mono {
+                tokens().lavender
+            } else {
+                tokens().text
+            };
+            let size = match heading {
+                0 => 16.,
+                1 => 28.,
+                2 => 23.,
+                3 => 20.,
+                4 => 18.,
+                5 => 16.,
+                _ => 15.,
+            };
+            let mut format = TextFormat {
+                font_id: if mono {
+                    FontId::monospace(14.)
+                } else if strong || heading > 0 {
+                    semibold(size)
+                } else {
+                    FontId::proportional(size)
+                },
+                color,
+                italics: italic,
+                background: if mono {
+                    tokens().input
+                } else {
+                    Color32::TRANSPARENT
+                },
+                strikethrough: if strike {
+                    Stroke::new(1_f32, color)
+                } else {
+                    Stroke::NONE
+                },
+                underline: if unresolved {
+                    Stroke::new(0.65_f32, tokens().error)
+                } else {
+                    Stroke::NONE
+                },
+                ..Default::default()
+            };
+            block.anchors.push((span, block.chars));
+            if !mono && text.matches("==").count() >= 2 {
+                for (k, part) in text.split("==").enumerate() {
+                    format.background = if k % 2 == 1 {
+                        tokens().panel.lerp_to_gamma(tokens().warning, 0.3)
+                    } else {
+                        Color32::TRANSPARENT
+                    };
+                    block.push(part, format.clone(), target, fragment)
+                }
+            } else {
+                block.push(&text, format, target, fragment)
+            }
+        }
+        block.flush(&mut paragraphs);
+        stack.pop();
+        Self {
+            id,
+            raw,
+            paragraphs,
+        }
+    }
+}
+
+impl App {
+    pub(super) fn read_note(&mut self, ui: &mut Ui, i: usize) {
+        if let Some((id, offset, mode)) = self.draw_note(ui, i) {
+            self.open_note(id, offset, mode)
+        }
+    }
+    fn draw_note(&mut self, ui: &mut Ui, i: usize) -> Option<(usize, Option<usize>, u8)> {
+        let g = self.g.clone();
+        let n = &g.nodes[i];
+        let doc = self
+            .reader
+            .doc
+            .take()
+            .filter(|d| d.id == i)
+            .unwrap_or_else(|| cached_document(ui, &g, i));
+        let mark = self.reader.mark;
+        let scroll = std::mem::take(&mut self.reader.scroll);
+        let title = mark.is_some_and(|m| {
+            n.info.headings.first().is_some_and(|&h| {
+                let line = doc.raw[h..].lines().next().unwrap_or("");
+                (h..h + line.len()).contains(&m) && heading(line) == n.title
+            })
+        });
+        if scroll && title {
+            ui.scroll_to_cursor(Some(Align::Min))
+        }
+        if scroll {
+            self.reader.source_match =
+                !self.reader.source && !title && mark.is_some_and(|pos| doc.anchor(pos).is_none());
+        }
+        let source = self.reader.source || self.reader.source_match;
+        let mut layout = std::mem::take(&mut self.reader.layout);
+        layout.prepare(ui, &self.prefs, &doc, source);
+        let mut page = render::Page {
+            layout: &mut layout,
+            app: self,
+            mark,
+            scroll,
+            pattern: if self.reader.find_open {
+                self.reader.find.pattern.as_ref()
+            } else {
+                None
+            },
+            visible: None,
+            next: None,
+        };
+        if source {
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.;
+                for (line_no, &start) in n.info.lines.iter().enumerate() {
+                    let end = n
+                        .info
+                        .lines
+                        .get(line_no + 1)
+                        .copied()
+                        .unwrap_or(doc.raw.len());
+                    let hit = mark.is_some_and(|p| (start..end).contains(&p));
+                    if ui.next_widget_position().y <= ui.clip_rect().top() + 30.
+                        && n.info.headings.binary_search(&start).is_ok()
+                    {
+                        page.visible = Some(start)
+                    }
+                    if !(hit && scroll) && page.layout.skip(ui, line_no) {
+                        continue;
+                    }
+                    let line = &doc.raw[start..end];
+                    let mut job = LayoutJob::default();
+                    job.append(
+                        line.trim_end_matches('\n'),
+                        0.,
+                        TextFormat {
+                            font_id: FontId::monospace(self.prefs.size * 0.9),
+                            color: tokens().text,
+                            line_height: Some(self.prefs.size * 1.4),
+                            background: if hit {
+                                tokens().panel.lerp_to_gamma(tokens().warning, 0.3)
+                            } else {
+                                Color32::TRANSPARENT
+                            },
+                            ..Default::default()
+                        },
+                    );
+                    if let Some(re) = page.pattern {
+                        find::highlight(&mut job, re)
+                    }
+                    let r = ui.add(Label::new(job).wrap().selectable(true));
+                    if hit && scroll {
+                        r.scroll_to_me(Some(Align::Center))
+                    }
+                    page.layout.measure(line_no, r.rect.height());
+                }
+            });
+        } else {
+            if doc.paragraphs.is_empty() {
+                ui.weak("No rendered text. Select Source to see the Markdown.");
+            }
+            ui.scope(|ui| {
+                ui.spacing_mut().item_spacing.y = self.prefs.gap;
+                page.document(ui, &doc);
+            });
+        }
+        let (visible, next) = (page.visible, page.next);
+        self.reader.visible_heading = visible.or_else(|| n.info.headings.first().copied());
+        self.reader.layout = layout;
+        self.reader.doc = Some(doc);
+        next
+    }
+    pub(super) fn full_note(&mut self, ui: &mut Ui, i: usize) {
+        let path = self.g.nodes[i].path.clone();
+        let mut presentation = self.ws.presentation.remove(&path).unwrap_or_default();
+        let original = presentation
+            .custom
+            .take()
+            .map(|custom| std::mem::replace(&mut self.prefs, custom));
+        let mut custom = original.is_some();
+        let g = Arc::clone(&self.g);
+        let info = &g.nodes[i].info;
+        ui.horizontal_wrapped(|ui| {
+            ui.menu_button("Reading tools", |ui| {
+                ui.checkbox(&mut custom, "Separate typography for this note");
+                ui.checkbox(&mut presentation.map, "Heading minimap");
+                ui.checkbox(
+                    &mut presentation.typewriter,
+                    "Typewriter · center active paragraph",
+                );
+                if ui.button("Copy Markdown").clicked() {
+                    ui.ctx().copy_text(info.source.to_string());
+                    ui.close();
+                }
+                if ui.button("Focus · Esc to leave").clicked() {
+                    self.zen = true;
+                    ui.close();
+                }
+                if ui.button("Clear temporary highlight").clicked() {
+                    self.reader.mark = None;
+                    self.reader.close_find();
+                    ui.close();
+                }
+            });
+            if presentation.typewriter {
+                for (name, forward) in [("Previous paragraph", false), ("Next paragraph", true)] {
+                    if ui.small_button(name).clicked() {
+                        let current = self
+                            .reader
+                            .mark
+                            .or(self.reader.visible_heading)
+                            .unwrap_or(0);
+                        let mut starts = info.lines.iter().copied().filter(|&p| {
+                            info.source.get(p..).is_some_and(|s| !s.starts_with('\n'))
+                        });
+                        let target = if forward {
+                            starts.find(|&p| p > current)
+                        } else {
+                            starts.rev().find(|&p| p < current)
+                        };
+                        if let Some(p) = target {
+                            self.reader.mark = Some(p);
+                            self.reader.scroll = true;
+                            self.reader.restore = false;
+                        }
+                    }
+                }
+            }
+            self.contributions_ui(ui, extensions::Slot::Reader);
+        });
+        if presentation.map && !info.headings.is_empty() {
+            let (r, p) = ui.allocate_painter(vec2(ui.available_width(), 16.), Sense::click());
+            for &pos in info.headings.iter().take(1024) {
+                let x =
+                    r.rect.left() + r.rect.width() * pos as f32 / info.source.len().max(1) as f32;
+                p.vline(
+                    x,
+                    r.rect.y_range(),
+                    Stroke::new(
+                        2_f32,
+                        if Some(pos) == self.reader.visible_heading {
+                            tokens().accent
+                        } else {
+                            tokens().muted
+                        },
+                    ),
+                );
+            }
+            if let Some(pos) = r.interact_pointer_pos().filter(|_| r.clicked()) {
+                let offset = ((pos.x - r.rect.left()) / r.rect.width().max(1.)
+                    * info.source.len() as f32) as usize;
+                self.reader.mark = info
+                    .headings
+                    .iter()
+                    .min_by_key(|v| v.abs_diff(offset))
+                    .copied();
+                self.reader.scroll = true;
+                self.reader.restore = false;
+            }
+        }
+        self.read_page(ui, i, presentation.typewriter);
+        if custom {
+            presentation.custom = Some(self.prefs.clone());
+        }
+        if let Some(global) = original {
+            self.prefs = global
+        }
+        if custom || presentation.map || presentation.typewriter {
+            self.ws.presentation.insert(path, presentation);
+        }
+    }
+    fn read_page(&mut self, ui: &mut Ui, i: usize, typewriter: bool) {
+        let g = self.g.clone();
+        let n = &g.nodes[i];
+        if self.reader.find_open {
+            ui.add_space(4.);
+        }
+        let finding = self.reader.find_open;
+        if let Some(pos) = self
+            .reader
+            .find
+            .ui(ui, &mut self.reader.find_open, &n.info.source)
+        {
+            self.reader.mark = Some(pos);
+            self.reader.scroll = true;
+            self.reader.restore = false;
+        }
+        if finding && (!self.reader.find_open || self.reader.find.pattern.is_none()) {
+            self.reader.clear_source_match();
+        }
+        if self.reader.find_open {
+            ui.separator();
+        }
+        if self.reader.offset > 90. {
+            if let Some(line) = self
+                .reader
+                .visible_heading
+                .and_then(|pos| n.info.source.get(pos..))
+                .and_then(|s| s.lines().next())
+            {
+                ui.add(
+                    Label::new(
+                        RichText::new(format!(
+                            "{}   /   {}",
+                            n.title,
+                            line.trim_start_matches('#').trim()
+                        ))
+                        .color(tokens().muted)
+                        .size(12.),
+                    )
+                    .truncate(),
+                );
+            }
+        }
+        let temporary = self.reader.source_match;
+        let mut area =
+            ScrollArea::vertical().id_salt(("full", &n.path, self.reader.showing_source()));
+        if std::mem::take(&mut self.reader.restore) {
+            area = area.vertical_scroll_offset(self.reader.offset)
+        }
+        let mut next = None;
+        let out = area.show(ui, |ui| {
+            let available = ui.available_width();
+            let side = (available * 0.055).clamp(24., 48.);
+            let width = (available - 2. * side).max(80.);
+            let width = if self.prefs.full {
+                width
+            } else {
+                width.min(self.prefs.width)
+            };
+            ui.horizontal_top(|ui| {
+                ui.add_space(((available - width) * 0.5).max(0.));
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    ui.add_space(if ui.available_height() < 340. {
+                        12.
+                    } else {
+                        24.
+                    });
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.;
+                        let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+                        let color = if n.root() {
+                            tokens().secondary
+                        } else {
+                            n.color()
+                        };
+                        ui.painter().circle_filled(dot.center(), 3.5, color);
+                        let space = (ui.available_width() - 112.).max(30.);
+                        ui.allocate_ui_with_layout(
+                            vec2(space, 24.),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&n.domain)
+                                            .font(medium(13.))
+                                            .color(tokens().secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            },
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.menu_button(RichText::new("Aa").font(medium(13.)), |ui| {
+                                ui.set_min_width(236.);
+                                self.prefs.ui(ui)
+                            })
+                            .response
+                            .on_hover_text("Reading preferences");
+                            if icon_button(ui, Icon::Search, &self.ws.keys.hint(Action::Find))
+                                .clicked()
+                            {
+                                if self.reader.find_open {
+                                    self.reader.close_find();
+                                } else {
+                                    self.reader.find_open = true;
+                                }
+                            }
+                            let (icon, tip) = if self.reader.source || self.reader.source_match {
+                                (Icon::Eye, "Read formatted note")
+                            } else {
+                                (Icon::Code, "View Markdown source")
+                            };
+                            if icon_button(ui, icon, tip).clicked() {
+                                self.reader.toggle_source();
+                            }
+                        });
+                    });
+                    ui.add(
+                        Label::new(
+                            RichText::new(&n.title)
+                                .font(semibold(self.prefs.size * 1.75))
+                                .color(tokens().text),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.;
+                        let meta = |s| RichText::new(s).size(12.).color(tokens().secondary);
+                        if self.enabled(Contribution::Words) {
+                            glyph(ui, Icon::Clock, tokens().muted);
+                            ui.label(meta(format!(
+                                "{} min read",
+                                n.info.words.div_ceil(self.reading_speed()).max(1)
+                            )));
+                            ui.label(meta(format!("·  {} words", n.info.words)));
+                        }
+                        if n.info.modified != 0 {
+                            ui.label(meta(format!(
+                                "·  Updated {}",
+                                collections::date(n.info.modified)
+                            )));
+                        }
+                    });
+                    if !n.info.tags.is_empty() {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = vec2(6., 4.);
+                            for tag in n.info.tags.iter().take(4) {
+                                badge(ui, tag, tokens().lavender);
+                            }
+                            if n.info.tags.len() > 4 {
+                                ui.menu_button(format!("+{}", n.info.tags.len() - 4), |ui| {
+                                    ui.set_max_width(240.);
+                                    ScrollArea::vertical().max_height(200.).show(ui, |ui| {
+                                        for tag in n.info.tags.iter().skip(4) {
+                                            ui.label(tag);
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    }
+                    ui.add_space(12.);
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("Copy Markdown").clicked() {
+                            ui.ctx().copy_text(n.info.source.to_string());
+                        }
+                        if ui.small_button("Copy reference").clicked() {
+                            ui.ctx()
+                                .copy_text(format!("[[{}]]", n.path.trim_end_matches(".md")));
+                        }
+                    });
+                    ui.collapsing("Personal annotation", |ui| {
+                        ui.small("Private to this workspace. Stored outside Markdown.");
+                        let note = self.ws.annotations.entry(n.path.clone()).or_default();
+                        ui.add(
+                            TextEdit::multiline(note)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3)
+                                .char_limit(4096),
+                        );
+                        if note.is_empty() {
+                            self.ws.annotations.remove(&n.path);
+                        }
+                    });
+                    if typewriter {
+                        ui.add_space(ui.clip_rect().height() * 0.42);
+                    }
+                    next = self.draw_note(ui, i);
+                    ui.add_space(if typewriter {
+                        ui.clip_rect().height() * 0.5
+                    } else {
+                        60.
+                    });
+                });
+            });
+        });
+        // A source-only match must never replace the formatted reading position.
+        if !temporary && !self.reader.source_match {
+            self.reader.offset = out.state.offset.y;
+        }
+        if !temporary
+            && !self.reader.showing_source()
+            && !self.drawing_other
+            && self.ws.positions.get(&n.path).copied().unwrap_or_default() != self.reader.offset
+        {
+            self.ws.positions.insert(n.path.clone(), self.reader.offset);
+        }
+        if self.enabled(Contribution::Progress) {
+            let travel = out.content_size.y - out.inner_rect.height();
+            let progress = if travel > 0. {
+                (out.state.offset.y / travel).clamp(0., 1.)
+            } else {
+                1.
+            };
+            let start = out.inner_rect.left_top();
+            ui.painter().line_segment(
+                [start, start + vec2(out.inner_rect.width() * progress, 0.)],
+                Stroke::new(2_f32, tokens().accent),
+            );
+        }
+        if let Some((id, offset, mode)) = next {
+            self.open_note(id, offset, mode)
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::{File, Info};
+    #[test]
+    fn full_text_aliases_markdown_and_inert_destinations() {
+        let files = ["A.md", "B.md", "Some Note.md"]
+            .into_iter()
+            .map(|p| {
+                let refs = if p == "A.md" {
+                    crate::parse::scan("[[B]] [read](Some%20Note.md)").1
+                } else {
+                    vec![]
+                };
+                (
+                    p.to_owned(),
+                    File {
+                        stamp: (std::time::SystemTime::UNIX_EPOCH, 0),
+                        data: Some((Info::default(), refs)),
+                    },
+                )
+            })
+            .collect();
+        let g = Graph::build(&files);
+        let raw=format!("---\ntags: [x]\n---\n# A\n\n> [!tldr] Summary\n\n{}\n\né [[B#part|alias]] [read](Some%20Note.md) [outside](https://example.org) [uri](obsidian:open) `[[B]]` [[Missing]]","z".repeat(5000));
+        let doc = Document::parse(0, raw.clone(), &g);
+        assert!(doc.anchor(raw.find("tags:").unwrap()).is_none());
+        let a = doc.anchor(raw.find("[[B").unwrap()).unwrap();
+        let b = doc.anchor(raw.find("[read]").unwrap()).unwrap();
+        assert_eq!(a, (doc.paragraphs.len() - 1, 2));
+        assert_eq!(b, (doc.paragraphs.len() - 1, 8));
+        assert_eq!(doc.raw, raw);
+        assert_eq!(doc.paragraphs[0].job.text, "Summary");
+        let last = doc.paragraphs.last().unwrap();
+        assert_eq!(last.links, vec![(2..7, 1), (8..12, 2)]);
+        assert!(last.job.text.contains("[[B]]"));
+    }
+}
+
+#[cfg(test)]
+mod rich_tests {
+    use super::*;
+    fn graph(a: &str, b: &str) -> Graph {
+        let files = [("A.md", a), ("B.md", b)]
+            .into_iter()
+            .map(|(name, raw)| {
+                (
+                    name.into(),
+                    crate::parse::File {
+                        stamp: (std::time::SystemTime::UNIX_EPOCH, 0),
+                        data: Some(crate::parse::scan(raw)),
+                    },
+                )
+            })
+            .collect();
+        Graph::build(&files)
+    }
+    #[test]
+    fn qualified_heading_and_standalone_marker() {
+        let text = "# Win\n## Install\nA\n# Linux\n## Install\nB\n\n^id";
+        let g = graph("", text);
+        assert_eq!(
+            section(&g, 1, "Linux#Install").unwrap().start,
+            text.rfind("## Install").unwrap()
+        );
+        assert!(section(&g, 1, "Missing#Install").is_none());
+        assert!(text[section(&g, 1, "^id").unwrap()].ends_with("B"));
+        let raw = "[go](A%23B.md) [[A]]";
+        let files = [("Root.md", raw), ("A.md", ""), ("A#B.md", "")]
+            .into_iter()
+            .map(|(k, v)| {
+                (
+                    k.into(),
+                    crate::parse::File {
+                        stamp: (std::time::UNIX_EPOCH, 0),
+                        data: Some(crate::parse::scan(v)),
+                    },
+                )
+            })
+            .collect();
+        let g = Graph::build(&files);
+        let doc = Document::parse(g.path_id("Root.md").unwrap(), raw.into(), &g);
+        assert_eq!(doc.paragraphs[0].links[0].1, g.path_id("a#b.MD").unwrap());
+    }
+    #[test]
+    fn document_cache_reuses_immutable_notes_and_invalidates_on_reload() {
+        let first = Arc::new(graph("v1", ""));
+        let mut cache = Documents::new(&first);
+        let page = cache.get(&first, 0);
+        assert!(Arc::ptr_eq(&page, &cache.get(&first, 0)));
+        let second = Arc::new(graph("v2", ""));
+        assert_eq!(cache.get(&second, 0).raw, "v2");
+    }
+    #[test]
+    fn missing_references_are_distinct_from_external_links() {
+        let raw = "[[B]] [[Missing]] [external](https://example.org)";
+        let g = graph(raw, "");
+        let doc = Document::parse(0, raw.into(), &g);
+        let line = &doc.paragraphs[0];
+        assert_eq!(g.missing, 1);
+        assert_eq!(line.links, vec![(0..1, 1)]);
+        let missing = line
+            .job
+            .sections
+            .iter()
+            .find(|s| s.format.color == tokens().error)
+            .unwrap();
+        assert_eq!(&line.job.text[missing.byte_range.clone()], "Missing");
+    }
+    #[test]
+    fn reader_preserves_height_when_culling_and_reflows_on_resize() {
+        let ctx = Context::default();
+        let mut app = App::new(PathBuf::from("tests/fixtures/reflow"), &ctx);
+        let text="# A\n\n## A section\n\n> [!tip] Read\n> Linked [[B]]\n\n|Column|Value|\n|--|--|\n|A|12|\n\n```luau\nlocal a = game:GetService(\"Players\")\n```\n\nA long sentence to measure when the reader changes width.\n\n".repeat(20);
+        app.g = Arc::new(graph(&text, ""));
+        app.open_note(0, None, 0);
+        let mut frame = |width| {
+            let mut height = 0.;
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 420.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        height = ScrollArea::vertical()
+                            .show(ui, |ui| app.read_note(ui, 0))
+                            .content_size
+                            .y;
+                    });
+                },
+            );
+            height
+        };
+        let wide = frame(800.);
+        assert!((frame(800.) - wide).abs() < 2.);
+        let narrow = frame(320.);
+        assert!(narrow > wide);
+        assert!((frame(320.) - narrow).abs() < 2.);
+    }
+    #[test]
+    fn aligned_tables_keep_escaped_pipes_links_and_code() {
+        let a = "| Left | Right |\n|:--|--:|\n| a\\|b | [[B]] and \x60x\x60 |\n";
+        let g = graph(a, "");
+        let doc = Document::parse(0, a.into(), &g);
+        let Block::Table { align, rows } = &doc.paragraphs[0].kind else {
+            panic!("not a table")
+        };
+        assert_eq!(
+            align,
+            &[
+                pulldown_cmark::Alignment::Left,
+                pulldown_cmark::Alignment::Right
+            ]
+        );
+        assert_eq!(rows[1][0].job.text, "a|b");
+        assert_eq!(rows[1][1].links[0].1, 1);
+        assert_eq!(rows[1][1].job.text, "B and x");
+    }
+    #[test]
+    fn table_embeds_keep_surrounding_text_and_links() {
+        let a = "|Example|\n|---|\n|before ![[B]] after [[B]]|";
+        let g = graph(a, "child");
+        let doc = Document::parse(0, a.into(), &g);
+        let Block::Table { rows, .. } = &doc.paragraphs[0].kind else {
+            panic!()
+        };
+        let Block::Cell(parts) = &rows[1][0].kind else {
+            panic!()
+        };
+        assert_eq!(parts[0].job.text.trim(), "before");
+        assert!(matches!(parts[1].kind, Block::Embed { .. }));
+        assert_eq!(parts[2].job.text.trim(), "after B");
+        assert_eq!(parts[2].links[0].1, 1);
+    }
+    #[test]
+    fn callout_retains_nested_body_and_fold_state() {
+        let a =
+            "> [!warning]- Orin conflict\n> See [[B]]\n>\n> > [!custom]+ Details\n> > message\n";
+        let g = graph(a, "");
+        let doc = Document::parse(0, a.into(), &g);
+        let Block::Quote { kind, fold, body } = &doc.paragraphs[0].kind else {
+            panic!("not a callout")
+        };
+        assert_eq!(kind, "warning");
+        assert_eq!(*fold, Some(false));
+        assert_eq!(doc.paragraphs[0].job.text, "Orin conflict");
+        assert_eq!(body[0].links[0].1, 1);
+        assert!(matches!(&body[1].kind,Block::Quote{kind,fold:Some(true),..} if kind=="custom"));
+    }
+    #[test]
+    fn heading_block_and_recursive_embeds() {
+        let a = "![[B#Résumé]]\n\n[[B#^anchor|block]]";
+        let b = "## Résumé\n\nOne ^anchor\n\n![[A]]\n\n## Other\nHi";
+        let g = graph(a, b);
+        let section_b = section(&g, 1, "résumé").unwrap();
+        assert_eq!(&b[section_b], "## Résumé\n\nOne ^anchor\n\n![[A]]\n\n");
+        assert_eq!(&b[section(&g, 1, "^anchor").unwrap()], "One ^anchor");
+        let doc = Document::parse(0, a.into(), &g);
+        let Block::Embed {
+            content: Some(child),
+            ..
+        } = &doc.paragraphs[0].kind
+        else {
+            panic!("not an embedded section")
+        };
+        assert!(matches!(
+            child.paragraphs.last().unwrap().kind,
+            Block::Embed { content: None, .. }
+        ));
+        assert_eq!(doc.paragraphs.last().unwrap().fragments[0], b.find("One"));
+    }
+}
+
+#[test]
+fn leaving_source_only_match_restores_reading_mode() {
+    let mut reader = Reader {
+        source_match: true,
+        find_open: true,
+        mark: Some(4),
+        offset: 147.,
+        ..Default::default()
+    };
+    reader.close_find();
+    assert!(!reader.showing_source() && reader.restore);
+    assert_eq!(reader.offset, 147.);
+    assert_eq!(reader.mark, None);
+    reader.toggle_source();
+    reader.close_find();
+    assert!(reader.showing_source());
+}
