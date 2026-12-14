@@ -25,7 +25,7 @@ pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
 }
 
 /// A manual destination can be resolved but not spliced. Ambiguous HTML
-/// cannot be resolved reliably, so it must block even when lookup fails.
+/// requires review if the note could be affected, even when lookup fails.
 pub struct MoveLinks {
     pub links: Vec<LinkSpan>,
     pub manual: Vec<super::Reference>,
@@ -171,31 +171,18 @@ fn scan_html(
             .expect("HTML link attribute pattern")
     });
     static SUSPECT: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)\b(?:href|src)\s*=").expect("HTML link attribute")
+        regex::Regex::new(r"(?i)\b(?:[\w:-]*href|src|srcset|poster|data|formaction)\s*=")
+            .expect("HTML link attribute")
     });
     static END: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"(?i)</(pre|code|script|style|textarea|title)\s*>")
+        regex::Regex::new(r"(?i)</(script|style|textarea|title)\s*>")
             .expect("protected HTML closing tag")
     });
     let mut hidden = Vec::new();
-    let mut protected = None;
     for range in html {
         let block = &source[range.clone()];
         let mut pos = 0;
         while pos < block.len() {
-            if let Some((start, name)) = protected {
-                // Text such as "<!--" in a script must not hide its closing tag.
-                let Some(end) = END
-                    .captures_iter(&block[pos..])
-                    .find(|cap| cap[1].eq_ignore_ascii_case(name))
-                else {
-                    break;
-                };
-                pos += end.get(0).expect("closing tag").end();
-                hidden.push(start..range.start + pos);
-                protected = None;
-                continue;
-            }
             let tag = TAG.captures_at(block, pos);
             let full = tag.as_ref().and_then(|cap| cap.get(0));
             let gap = &block[pos..full.map_or(block.len(), |m| m.start())];
@@ -207,15 +194,13 @@ fn scan_html(
             };
             pos = full.end();
             let start = range.start + full.start();
-            hidden.push(start..range.start + pos);
-            let Some(name) = tag.get(1) else { continue };
-            if !full.as_str().starts_with("</")
-                && ["pre", "code", "script", "style", "textarea", "title"]
-                    .iter()
-                    .any(|n| name.as_str().eq_ignore_ascii_case(n))
-            {
-                protected = Some((start, name.as_str()));
-            }
+            let Some(name) = tag.get(1) else {
+                if !full.as_str()[4..].ends_with("-->") {
+                    report(start, "<!--", false);
+                }
+                hidden.push(start..range.start + pos);
+                continue;
+            };
             let mut tail = 0;
             for cap in ATTR.captures_iter(full.as_str()) {
                 let attr = cap.get(0).expect("attribute");
@@ -223,23 +208,44 @@ fn scan_html(
                     report(start + tail, full.as_str(), false);
                 }
                 tail = attr.end();
-                if cap[1].eq_ignore_ascii_case("href") || cap[1].eq_ignore_ascii_case("src") {
+                if SUSPECT
+                    .find(attr.as_str().trim_start())
+                    .is_some_and(|m| m.start() == 0)
+                {
                     let dest = cap
                         .iter()
                         .skip(2)
                         .flatten()
                         .next()
                         .expect("attribute value");
-                    report(start + dest.start(), dest.as_str(), true);
+                    // Lists such as srcset cannot be spliced as a single URL.
+                    let single =
+                        cap[1].eq_ignore_ascii_case("href") || cap[1].eq_ignore_ascii_case("src");
+                    report(start + dest.start(), dest.as_str(), single);
                 }
             }
             if SUSPECT.is_match(&full.as_str()[tail..]) {
                 report(start + tail, full.as_str(), false);
             }
+            // Raw text may contain comment openers and apparent tags. Only
+            // a matching close in this parser event can bound it safely.
+            if !full.as_str().starts_with("</")
+                && ["script", "style", "textarea", "title"]
+                    .iter()
+                    .any(|n| name.as_str().eq_ignore_ascii_case(n))
+            {
+                if let Some(end) = END
+                    .captures_iter(&block[pos..])
+                    .find(|cap| cap[1].eq_ignore_ascii_case(name.as_str()))
+                {
+                    pos += end.get(0).expect("closing tag").end();
+                } else {
+                    report(start, full.as_str(), false);
+                    pos = block.len();
+                }
+            }
+            hidden.push(start..range.start + pos);
         }
-    }
-    if let Some((start, _)) = protected {
-        hidden.push(start..source.len());
     }
     hidden
 }
@@ -474,7 +480,7 @@ mod tests {
             "<div>\n<!--\n<a href='comment.md'>\n-->\n",
             "<img alt=\" src='fake.md'\" SRC=old.md?download=1>\n",
             "<a\n href = 'old.md#foo'>ok</a>\n",
-            "<code><img src='code.md'>[[no]]</code>\n</div>\n\n[[yes]]",
+            "<code><img src='code.md'>[[live]]</code>\n</div>\n\n[[yes]]",
         );
         let (links, manual) = move_links(text);
         assert!(manual.is_empty());
@@ -483,8 +489,108 @@ mod tests {
                 .iter()
                 .map(|l| &text[l.span.clone()])
                 .collect::<Vec<_>>(),
-            ["old.md", "some%20note.md", "old.md", "old.md", "yes"]
+            [
+                "old.md",
+                "some%20note.md",
+                "old.md",
+                "old.md",
+                "code.md",
+                "live",
+                "yes"
+            ]
         );
+    }
+
+    #[test]
+    fn pre_and_code_contain_live_markup() {
+        for text in [
+            "<code>[x](Old.md)</code>",
+            "<pre>\n<a href=\"Old.md\">x</a>\n</pre>",
+        ] {
+            let scan = scan_move_links(text);
+            assert!(scan.ambiguous.is_empty());
+            assert_eq!(scan.links.len(), 1, "{text}");
+            assert_eq!(&text[scan.links[0].span.clone()], "Old.md");
+        }
+    }
+
+    #[test]
+    fn html_mentions_never_mask_links_in_later_parser_events() {
+        for name in ["code", "pre", "title", "textarea", "script", "style"] {
+            for (prefix, ambiguous) in [
+                (
+                    format!("Use the <{name}> element."),
+                    !matches!(name, "pre" | "code"),
+                ),
+                (format!("Use the `<{name}>` element."), false),
+                (format!("~~~html\n<{name}>\n~~~"), false),
+            ] {
+                let text = format!(
+                    "{prefix}\n\nSee [x](Old.md) and [[Old]] and <a href=\"Old.md\">y</a> \
+                     <img src='Old.md'>\n\n[ref]: Old.md"
+                );
+                let scan = scan_move_links(&text);
+                assert_eq!(
+                    scan.links
+                        .iter()
+                        .map(|l| &text[l.span.clone()])
+                        .collect::<Vec<_>>(),
+                    ["Old.md", "Old", "Old.md", "Old.md", "Old.md"],
+                    "{prefix}"
+                );
+                assert_eq!(!scan.ambiguous.is_empty(), ambiguous, "{prefix}");
+            }
+        }
+    }
+
+    #[test]
+    fn unterminated_raw_html_is_ambiguous_only_within_its_block() {
+        let scan = scan_move_links("<script>\nlet x = 1;\n\n[[Old]]");
+        assert!(scan.links.is_empty());
+        assert_eq!(scan.ambiguous.len(), 1);
+        assert_eq!(scan.ambiguous[0].offset, 0);
+
+        let text = "> <script>\r\n> [[inside]]\r\n\r\n[[Old]]";
+        let scan = scan_move_links(text);
+        assert_eq!(scan.ambiguous.len(), 1);
+        assert_eq!(scan.links.len(), 1);
+        assert_eq!(&text[scan.links[0].span.clone()], "Old");
+    }
+
+    #[test]
+    fn generated_prefixes_preserve_trailing_wikilink_or_require_review() {
+        let prefixes = [
+            "",
+            "é",
+            "Use <code>",
+            "<pre>",
+            "<sCrIpT>",
+            "<style>",
+            "<textarea>",
+            "<title>",
+            "<!--",
+            "<div>\n<script>",
+            "`<style>`",
+            "~~~\n<pre>\n~~~",
+            "> <script>",
+            "<script><!--</script>",
+            "<!-- <title> -->",
+        ];
+        for a in prefixes {
+            for b in prefixes {
+                for sep in ["\n\n", "\r\n\r\n"] {
+                    let text = format!("{a}{sep}{b}{sep}[[Old]]");
+                    let scan = scan_move_links(&text);
+                    assert!(
+                        !scan.ambiguous.is_empty()
+                            || scan.links.iter().any(|l| l.reference.wiki
+                                && l.reference.target == "Old"
+                                && l.span == (text.len() - 5..text.len() - 2)),
+                        "{text:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -258,6 +258,7 @@ impl App {
         recovery.lines = report.lines;
         if !report.retained {
             recovery.warning = None;
+            recovery.details.clear();
         }
         if !report.restored.is_empty() || report.movement.is_some() {
             self.feed = watch::start(self.root.clone(), ctx.clone());
@@ -520,8 +521,16 @@ mod tests {
         );
         app.edit_current(true);
         assert_eq!(app.author.open_text("New.md"), Some("new"));
+        app.author
+            .batch_recovery
+            .as_mut()
+            .unwrap()
+            .details
+            .push("Rollback failed earlier".into());
+        assert!(shows(&ctx, &mut app, "Rollback failed earlier"));
         click(&ctx, &mut app, "Roll back");
         app.finish_batch(&ctx);
+        assert!(!shows(&ctx, &mut app, "Rollback failed earlier"));
         assert_eq!(app.ws.current().page.path, "Old.md");
         assert_eq!(app.author.open_text("New.md"), None);
         assert_eq!(app.author.open_text("Old.md"), Some("old"));

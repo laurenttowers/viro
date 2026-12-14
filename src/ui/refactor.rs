@@ -2,7 +2,7 @@
 //! Byte spans refer to immutable LF-normalized note bodies until publication.
 use super::*;
 use crate::parse::{scan_move_links, Index, LinkSpan, MoveLinks};
-use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, CONTROLS};
 use std::{
     collections::BTreeMap,
     ops::Range,
@@ -171,6 +171,28 @@ fn ambiguous_stem(paths: &[String], name: &str) -> bool {
         .is_some()
 }
 
+// An unterminated tag can obscure a destination beyond the reported token.
+// Check the whole note, retaining the block for uncertain entities or escapes.
+fn may_reference_move(text: &str, old: &str, new: &str) -> bool {
+    let mentions = |s: &str| {
+        let folded = s.to_lowercase();
+        folded.contains(old) || folded.contains(new)
+    };
+    if mentions(text)
+        || text.as_bytes().windows(2).any(|pair| match pair[0] {
+            b'&' => pair[1] == b'#' || pair[1].is_ascii_alphabetic(),
+            b'\\' => pair[1].is_ascii_punctuation(),
+            _ => false,
+        })
+    {
+        return true;
+    }
+    // HTML URLs discard embedded tabs and line breaks before decoding.
+    let compact = text.replace(['\t', '\r', '\n'], "");
+    mentions(&compact)
+        || (compact.contains('%') && mentions(&percent_decode_str(&compact).decode_utf8_lossy()))
+}
+
 impl Plan {
     fn build(graph: &Graph, from: &str, to: &str, store: Option<&Store>) -> Self {
         let mut plan = Self::default();
@@ -220,13 +242,20 @@ impl Plan {
                 manual,
                 ambiguous,
             } = scan_move_links(&node.info.source);
+            let affected = !ambiguous.is_empty()
+                && (moved_folder || may_reference_move(&node.info.source, &old_stem, &new_stem));
             for r in ambiguous {
                 plan.manual += 1;
                 let line = node.info.lines.partition_point(|&off| off <= r.offset);
-                plan.blocked.push(format!(
+                let message = format!(
                     "{} · line {line} · HTML link requires manual review “{}”",
                     node.path, r.target
-                ));
+                );
+                if affected {
+                    plan.blocked.push(message);
+                } else {
+                    plan.warnings.push(message);
+                }
             }
             for r in manual {
                 let old = before.resolve(i, false, &r.target);
@@ -357,6 +386,7 @@ impl Plan {
 
     fn protected(&self, author: &author::Desk, graph: &Graph, from: &str, to: &str) -> Vec<String> {
         let mut index = None;
+        let source_stem = stem(from);
         let destination_stem = stem(to);
         author
             .protected_copies()
@@ -371,7 +401,8 @@ impl Plan {
                             manual,
                             ambiguous,
                         } = scan_move_links(text);
-                        !ambiguous.is_empty()
+                        (!ambiguous.is_empty()
+                            && may_reference_move(text, &source_stem, &destination_stem))
                             || links
                                 .into_iter()
                                 .map(|l| l.reference)
@@ -888,6 +919,8 @@ mod tests {
         fs::write(
             app.root.join("Manual.md"),
             concat!(
+                "Use the <code> element.\n\nUse the `<title>` element.\n\n~~~html\n<script>\n~~~\n\n",
+                "See [x](docs/Old.md) and [[Old]].\n\n",
                 "[label][r]\n\n[r]: <docs/Old.md#header> \"title\"\n\n",
                 "<a href=\"docs/Old.md\">label</a>\n<img SRC='docs/Old.md'>\n",
                 "<!-- <a href=\"docs/Old.md\"> -->\n"
@@ -911,7 +944,7 @@ mod tests {
         assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
         assert_eq!(plan.movement.as_ref().unwrap().to, to);
         assert_eq!(plan.manual, 0);
-        assert_eq!(plan.changes["Manual.md"].len(), 3);
+        assert_eq!(plan.changes["Manual.md"].len(), 5);
         app.commit_rename(
             &ctx,
             Preview {
@@ -925,6 +958,8 @@ mod tests {
         assert_eq!(
             fs::read_to_string(app.root.join("Manual.md")).unwrap(),
             concat!(
+                "Use the <code> element.\n\nUse the `<title>` element.\n\n~~~html\n<script>\n~~~\n\n",
+                "See [x](archive/deep/New.md) and [[archive/deep/New]].\n\n",
                 "[label][r]\n\n[r]: <archive/deep/New.md#header> \"title\"\n\n",
                 "<a href=\"archive/deep/New.md\">label</a>\n<img SRC='archive/deep/New.md'>\n",
                 "<!-- <a href=\"docs/Old.md\"> -->\n"
@@ -976,6 +1011,12 @@ mod tests {
         for html in [
             "<a href='docs/Old&#46;md'>link</a>",
             "<div>\n<img src='docs/Old.md'\n</div>",
+            "<script>\nconst a = 1;\n\n[[Old]]",
+            "<svg><use xlink:href='docs/Old.md'/></svg>",
+            "<img srcset='other.png 1x, docs/Old.md 2x'>",
+            "<video poster='docs/Old.md'></video>",
+            "<object data='docs/Old.md'></object>",
+            "<input formaction='docs/Old.md'>",
         ] {
             fs::write(app.root.join("Incoming.md"), format!(
                 "if a <b then <a href=\"docs/Old.md\">see</a>\n\nliteral <!-- here <img src='docs/Old.md'>\n\n{html}"
@@ -991,6 +1032,45 @@ mod tests {
                 .any(|s| s.contains("Incoming.md") && s.contains("manual review")));
             assert!(app.commit_rename(&ctx, p).is_err());
             assert!(app.root.join(FROM).exists());
+        }
+    }
+
+    #[test]
+    fn unrelated_html_ambiguity_warns_but_possible_move_targets_block() {
+        let ctx = Context::default();
+        let (_f, mut app) = space(&ctx);
+        let mut files = parse::Files::new();
+        for (html, block) in [
+            ("<div>\nSet href= on the anchor\n</div>", false),
+            ("<div>\nSet href= here & there\n</div>", false),
+            ("<div>\na.src = b\n</div>", false),
+            ("<img srcset='unrelated.png 1x'>", false),
+            ("<img srcset='docs/%4Fld.md 1x'>", true),
+            ("<object data='docs/&#79;ld.md'>", true),
+            ("<object data='docs/O\tld.md'>", true),
+            ("<object data='archive/NEW.md'>", true),
+            ("<script>\n\n[[Old]]", true),
+            ("<!-- unclosed\n\n[[Old]]", true),
+        ] {
+            fs::write(app.root.join("Incoming.md"), html).unwrap();
+            parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+            app.g = Arc::new(Graph::build(&files));
+            let p = preview(&app);
+            assert_eq!(!p.plan.blocked.is_empty(), block, "{html}");
+            let messages = if block {
+                &p.plan.blocked
+            } else {
+                &p.plan.warnings
+            };
+            assert!(
+                messages
+                    .iter()
+                    .any(|m| m.contains("Incoming.md") && m.contains("manual review")),
+                "{html}"
+            );
+            if block {
+                assert!(app.commit_rename(&ctx, p).is_err());
+            }
         }
     }
 
