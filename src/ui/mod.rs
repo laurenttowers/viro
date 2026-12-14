@@ -1,4 +1,5 @@
 mod author;
+mod batch;
 pub(super) mod catalog;
 pub mod chrome;
 mod dashboard;
@@ -75,6 +76,7 @@ struct SessionMirror {
 
 pub struct App {
     author: author::Desk,
+    batch: Option<batch::Job>,
     rename: Option<refactor::Review>,
     folio: folio::Folio,
     update: update::Updater,
@@ -251,6 +253,7 @@ impl App {
         });
         Self {
             author: author::Desk::open(&root, writer.is_some() && !restore_error),
+            batch: None,
             rename: None,
             folio: Default::default(),
             update,
@@ -618,14 +621,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         // Keep editing, workspace switches and partial watcher snapshots out
         // of the session until all writes (or rollback) have finished.
-        if self.rename.as_ref().is_some_and(refactor::Review::applying) {
-            if ctx.input(|i| i.viewport().close_requested()) {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-            }
-            let _scope = self.apply_appearance(ctx);
-            chrome::ground(ctx);
-            self.rename_dialog(ctx);
-            chrome::outline(ctx);
+        if self.batch_frame(ctx) {
             return;
         }
         let had_input = ctx.input(|i| {
@@ -790,7 +786,7 @@ impl eframe::App for App {
         chrome::caption(ctx);
         self.palette(ctx);
         self.author_dialogs(ctx);
-        self.rename_dialog(ctx);
+        self.batch_dialog(ctx);
         chrome::resize_edges(ctx);
         chrome::outline(ctx);
         if had_input || self.session_mirror() != before_mirror {

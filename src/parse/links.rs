@@ -12,52 +12,113 @@ pub fn editable_links(source: &str) -> Vec<LinkSpan> {
     move_links(source).0
 }
 
-/// Also report destinations whose original spelling isn't safe to splice
-/// (reference definitions and HTML attributes) for rename impact review.
+/// Return unspliceable destinations separately so a move can fail closed.
 pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
     use pulldown_cmark::{Event, Parser, Tag};
     use std::sync::LazyLock;
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?is)<!--.*?(?:-->|\z)|</?([a-z][\w:-]*)(?:\s(?:[^"'>]|"[^"]*"|'[^']*')*)?/?>"#,
+        )
+        .expect("HTML tag pattern")
+    });
     static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r#"(?i)\s(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#)
+        // Consume all values so text inside another quoted attribute is inert.
+        regex::Regex::new(r#"\s([^\s=<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
             .expect("HTML link attribute pattern")
     });
     let parser = Parser::new(source);
     let mut manual = Vec::new();
-    let mut report = |offset, dest: &str| {
-        let raw = dest.split('#').next().unwrap_or_default().trim();
+    let mut links = Vec::new();
+    let mut report = |offset, dest: &str, start: Option<usize>| {
+        let raw = dest.split(['#', '?']).next().unwrap_or_default().trim();
         if !raw.is_empty() && !raw.contains(':') && !raw.starts_with("//") {
-            manual.push(super::Reference {
+            let reference = super::Reference {
                 offset,
                 wiki: false,
                 target: percent_decode_str(raw).decode_utf8_lossy().into_owned(),
-            });
+            };
+            if let Some(start) = start.filter(|_| !raw.contains(['\r', '\n'])) {
+                let start = start + dest.len() - dest.trim_start().len();
+                links.push(LinkSpan {
+                    reference,
+                    span: start..start + raw.len(),
+                });
+            } else {
+                manual.push(reference);
+            }
         }
     };
+    let mut masked = std::borrow::Cow::Borrowed(source);
     for (_, def) in parser.reference_definitions().iter() {
-        report(def.span.start, &def.dest);
+        let text = &source[def.span.clone()];
+        let start = text
+            .match_indices("]:")
+            .find(|(i, _)| !escaped_at(text, *i))
+            .and_then(|(i, _)| {
+                let rest = text[i + 2..].trim_start();
+                let rest = rest.strip_prefix('<').unwrap_or(rest);
+                rest.starts_with(def.dest.as_ref())
+                    .then_some(def.span.end - rest.len())
+            });
+        report(def.span.start, &def.dest, start);
+        mask(&mut masked, def.span.clone());
     }
     // Mask code before scanning so comment markers inside multiline code
     // cannot absorb subsequent prose. Keep every original byte offset.
-    let mut masked = std::borrow::Cow::Borrowed(source);
+    let mut html = Vec::new();
     for (event, range) in parser.into_offset_iter() {
-        if let Event::Html(html) | Event::InlineHtml(html) = &event {
-            if !html.trim_start().starts_with("<!--") {
-                for cap in ATTR.captures_iter(html) {
-                    if let Some(dest) = cap.iter().skip(1).flatten().next() {
-                        report(range.start + dest.start(), dest.as_str());
-                    }
+        match event {
+            Event::Html(_) | Event::InlineHtml(_) => html.push(range),
+            Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => mask(&mut masked, range),
+            _ => {}
+        }
+    }
+    // Block HTML events can split a single comment or tag across many lines.
+    let mut hidden = Vec::new();
+    let mut code = None;
+    if !html.is_empty() {
+        for tag in TAG.captures_iter(&masked) {
+            let full = tag.get(0).unwrap();
+            let i = html.partition_point(|r| r.end <= full.start());
+            if !html.get(i).is_some_and(|r| r.contains(&full.start())) {
+                continue;
+            }
+            if let Some((start, name)) = code {
+                if full.as_str().starts_with("</")
+                    && tag
+                        .get(1)
+                        .is_some_and(|t| t.as_str().eq_ignore_ascii_case(name))
+                {
+                    hidden.push(start..full.end());
+                    code = None;
+                }
+                continue;
+            }
+            hidden.push(full.range());
+            let Some(name) = tag.get(1) else { continue };
+            if !full.as_str().starts_with("</")
+                && ["pre", "code", "script", "style"]
+                    .iter()
+                    .any(|n| name.as_str().eq_ignore_ascii_case(n))
+            {
+                code = Some((full.start(), name.as_str()));
+            }
+            for cap in ATTR.captures_iter(full.as_str()) {
+                if cap[1].eq_ignore_ascii_case("href") || cap[1].eq_ignore_ascii_case("src") {
+                    let dest = cap.iter().skip(2).flatten().next().unwrap();
+                    let offset = full.start() + dest.start();
+                    report(offset, dest.as_str(), Some(offset));
                 }
             }
         }
-        if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
-            let blank: String = source[range.clone()]
-                .bytes()
-                .map(|b| if b == b'\n' { '\n' } else { ' ' })
-                .collect();
-            masked.to_mut().replace_range(range, &blank);
-        }
     }
-    let mut links = Vec::new();
+    if let Some((start, _)) = code {
+        hidden.push(start..source.len());
+    }
+    for range in hidden {
+        mask(&mut masked, range);
+    }
     let mut comment = Some(false);
     let mut base = 0;
     for line in masked.split_inclusive('\n') {
@@ -74,8 +135,17 @@ pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
         );
         base += line.len();
     }
+    links.sort_unstable_by_key(|l| l.span.start);
     manual.sort_unstable_by_key(|r| r.offset);
     (links, manual)
+}
+
+fn mask(source: &mut std::borrow::Cow<'_, str>, range: Range<usize>) {
+    let blank: String = source[range.clone()]
+        .bytes()
+        .map(|b| if b == b'\n' { '\n' } else { ' ' })
+        .collect();
+    source.to_mut().replace_range(range, &blank);
 }
 
 pub fn line(
@@ -289,6 +359,28 @@ mod tests {
         for l in links {
             assert_eq!(text.as_bytes()[l.reference.offset], b'[');
         }
+    }
+
+    #[test]
+    fn definitions_and_html_preserve_wrappers_and_ignore_comments_and_code() {
+        let text = concat!(
+            "[foo]: old.md#here \"title\"\n\n",
+            "[bar]:\n  <some%20note.md>\n\n",
+            "`<img src='inline.md'>`\n\n~~~\n[x]: fenced.md\n~~~\n\n",
+            "<div>\n<!--\n<a href='comment.md'>\n-->\n",
+            "<img alt=\" src='fake.md'\" SRC=old.md?download=1>\n",
+            "<a\n href = 'old.md#foo'>ok</a>\n",
+            "<code><img src='code.md'>[[no]]</code>\n</div>\n\n[[yes]]",
+        );
+        let (links, manual) = move_links(text);
+        assert!(manual.is_empty());
+        assert_eq!(
+            links
+                .iter()
+                .map(|l| &text[l.span.clone()])
+                .collect::<Vec<_>>(),
+            ["old.md", "some%20note.md", "old.md", "old.md", "yes"]
+        );
     }
 
     #[test]

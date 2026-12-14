@@ -574,6 +574,7 @@ impl Copy {
 #[derive(Default)]
 pub(super) struct Desk {
     store: Option<Arc<Store>>,
+    pub(super) batch_recovery: Option<super::batch::Recovery>,
     writes: Option<WriteLane>,
     docs: BTreeMap<String, Copy>,
     create: Option<Create>,
@@ -724,12 +725,7 @@ impl Desk {
                 )
             };
         }
-        if let Some(warning) = recovered.batch_warning {
-            if !desk.warning.is_empty() {
-                desk.warning.push(' ');
-            }
-            desk.warning.push_str(&warning);
-        }
+        desk.batch_recovery = recovered.batch_warning.map(super::batch::Recovery::new);
         desk.store = Some(Arc::new(store));
         desk
     }
@@ -755,7 +751,12 @@ impl Desk {
         self.docs.values().any(|d| d.editor.composing())
     }
     pub(super) fn modal(&self) -> bool {
-        self.create.is_some() || !self.blocked.is_empty()
+        self.create.is_some()
+            || !self.blocked.is_empty()
+            || self
+                .batch_recovery
+                .as_ref()
+                .is_some_and(super::batch::Recovery::visible)
     }
     pub(super) fn tick(
         &mut self,

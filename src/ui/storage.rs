@@ -156,12 +156,9 @@ pub(super) enum BatchOutcome {
     },
 }
 
-#[derive(Serialize)]
-struct PlannedWrite<'a> {
-    path: &'a str,
-    original: Option<&'a str>,
-    replacement: &'a str,
-}
+mod batch_recovery;
+pub(super) use batch_recovery::Rollback;
+use batch_recovery::{Intent, PlannedWrite};
 
 const INTENT: &str = "batch.intent";
 
@@ -532,16 +529,16 @@ impl Store {
         self.load(name)
     }
 
-    /// The journal is evidence for manual recovery, never trusted input for
-    /// writing into the vault. Never replace an unresolved earlier intent.
-    fn check_intent(&self) -> io::Result<()> {
+    /// Never replace an unresolved earlier intent.
+    pub(super) fn check_intent(&self) -> io::Result<()> {
         check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
         let path = self.drafts.join(INTENT);
         match fs::symlink_metadata(&path) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e),
             Ok(_) => Err(Error::other(format!(
-                "A batch may have been interrupted. Check the original and replacement files listed in {}. Move this record aside after review to enable batches.", path.display()
+                "A batch may have been interrupted. Resolve the record at {} to enable batches.",
+                path.display()
             ))),
         }
     }
@@ -612,43 +609,25 @@ impl Store {
         let journal = || -> io::Result<()> {
             let mut files: Vec<_> = writes
                 .iter()
-                .map(|(path, base, next)| PlannedWrite {
-                    path,
-                    original: Some(&base.raw),
-                    replacement: &next.raw,
-                })
+                .filter(|(path, _, _)| movement.is_none_or(|m| m.from != *path))
+                .map(|(path, base, next)| PlannedWrite::edit(path, base, next))
                 .collect();
             if let Some((path, next)) = &create {
-                files.push(PlannedWrite {
-                    path,
-                    original: None,
-                    replacement: &next.raw,
-                });
+                files.push(PlannedWrite::create(path, next));
             }
-            #[derive(Serialize)]
-            struct MoveIntent<'a> {
-                from: &'a str,
-                to: &'a str,
-                original: &'a str,
+            if let Some(m) = movement {
+                let next = writes
+                    .last()
+                    .filter(|(path, _, _)| *path == m.from)
+                    .map_or(&m.expected_base, |(_, _, next)| next);
+                files.push(PlannedWrite::movement(m, next));
             }
-            #[derive(Serialize)]
-            struct Intent<'a> {
-                files: Vec<PlannedWrite<'a>>,
-                movement: Option<MoveIntent<'a>>,
-            }
-            let record = Intent {
-                files,
-                movement: movement.map(|m| MoveIntent {
-                    from: &m.from,
-                    to: &m.to,
-                    original: &m.expected_base.raw,
-                }),
-            };
+            let record = Intent::new(files);
             stage_with(
                 &intent,
                 |file| {
                     let mut writer = io::BufWriter::new(file);
-                    serde_json::to_writer_pretty(&mut writer, &record)?;
+                    serde_json::to_writer(&mut writer, &record)?;
                     writer.flush()
                 },
                 |tmp| publish_new(tmp, &intent),
@@ -864,16 +843,20 @@ fn stage(path: &Path, raw: &str, publish: impl FnOnce(&Path) -> io::Result<()>) 
     stage_with(path, |file| file.write_all(raw.as_bytes()), publish)
 }
 
+fn temporary_path(path: &Path) -> PathBuf {
+    use std::hash::{BuildHasher, RandomState};
+    path.with_file_name(format!(
+        ".viro-{:016x}.tmp",
+        RandomState::new().hash_one(path)
+    ))
+}
+
 fn stage_with(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
 ) -> io::Result<()> {
-    use std::hash::{BuildHasher, RandomState};
-    let tmp = path.with_file_name(format!(
-        ".viro-{:016x}.tmp",
-        RandomState::new().hash_one(path)
-    ));
+    let tmp = temporary_path(path);
     let mut file = File::create_new(&tmp)?;
     let written = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
@@ -1139,17 +1122,149 @@ mod tests {
         let path = store.drafts.join(INTENT);
         let record = fs::read_to_string(&path).unwrap();
         let journal: serde_json::Value = serde_json::from_str(&record).unwrap();
-        assert_eq!(journal["files"][0]["original"], "\u{feff}[[Old]]\r\nbody\n");
+        assert_eq!(journal["version"], 2);
         assert_eq!(
-            journal["files"][0]["replacement"],
-            store.load("Ref.md").unwrap().raw
+            journal["files"][0]["undo"]["Edit"]["original"],
+            "\u{feff}[[Old]]\r\nbody\n"
         );
-        assert_eq!(journal["movement"]["to"], "New.md");
+        assert!(!record.contains("[[New]]"));
+        assert_eq!(
+            journal["files"][0]["sha256"],
+            format!(
+                "{:x}",
+                Sha256::digest(store.load("Ref.md").unwrap().raw.as_bytes())
+            )
+        );
+        assert_eq!(journal["files"][1]["undo"]["Move"]["to"], "New.md");
         assert!(matches!(
             store.apply_batch(&[], Some(&movement), |_, _, _| {}),
             BatchOutcome::Aborted { .. }
         ));
         assert_eq!(fs::read_to_string(path).unwrap(), record);
+        let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert_eq!(report.restored, ["Ref.md"]);
+        assert_eq!(
+            store.load("Ref.md").unwrap().raw,
+            "\u{feff}[[Old]]\r\nbody\n"
+        );
+        assert!(matches!(
+            store.apply_batch(&[], Some(&movement), |_, _, _| {}),
+            BatchOutcome::Committed { .. }
+        ));
+    }
+
+    #[test]
+    fn recovery_handles_both_sides_of_move_preserving_external_changes_and_missing_notes() {
+        for moved in [false, true] {
+            let (_f, store) = setup();
+            let (edit, movement) = batch(&store);
+            let other = BatchEdit {
+                path: "Gone.md".into(),
+                expected_base: Some(store.create("Gone.md", "a").unwrap()),
+                edits: vec![span(0..1, "b")],
+            };
+            assert!(std::panic::catch_unwind(|| {
+                let _ = store.apply_batch(&[edit, other], Some(&movement), |_, _, path| {
+                    assert_ne!(path, "New.md", "simulate interruption before rename");
+                });
+            })
+            .is_err());
+            if moved {
+                fs::rename(store.root.join("Old.md"), store.root.join("New.md")).unwrap();
+            }
+            // Same normalized text as the batch but an external EOL change.
+            let changed = "\u{feff}[[New]]\nbody\n";
+            fs::write(store.root.join("Ref.md"), changed).unwrap();
+            fs::remove_file(store.root.join("Gone.md")).unwrap();
+            let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+            assert_eq!(report.restored, ["Old.md"]);
+            assert_eq!(report.movement.is_some(), moved);
+            assert_eq!(report.lines.len(), 3);
+            assert!(report.lines[1].contains("Missing"));
+            assert!(report.lines[2].contains("Skipped"));
+            assert_eq!(store.load("Ref.md").unwrap().raw, changed);
+            assert_eq!(store.load("Old.md").unwrap(), movement.expected_base);
+            assert!(!store.root.join("Gone.md").exists());
+            assert!(!store.root.join("New.md").exists());
+            assert!(store.check_intent().is_ok());
+        }
+    }
+
+    #[test]
+    fn recovery_never_overwrites_a_reused_source_or_unresolved_draft() {
+        let (_f, store) = setup();
+        let (edit, mut movement) = batch(&store);
+        movement.edits.clear();
+        assert!(std::panic::catch_unwind(|| {
+            let _ = store.apply_batch(&[edit], Some(&movement), |_, _, path| {
+                assert_ne!(path, "New.md");
+            });
+        })
+        .is_err());
+        fs::rename(store.root.join("Old.md"), store.root.join("New.md")).unwrap();
+        store.create("Old.md", "external").unwrap();
+        let base = store.load("Ref.md").unwrap();
+        store.checkpoint("Ref.md", &base, "draft").unwrap();
+        let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert!(report.retained && report.restored.is_empty());
+        assert_eq!(store.load("Old.md").unwrap().raw, "external");
+        assert_eq!(store.load("New.md").unwrap(), movement.expected_base);
+        assert_eq!(store.load("Ref.md").unwrap(), base);
+        assert!(store.check_intent().is_err());
+        store.clear("Ref.md").unwrap();
+        assert_eq!(
+            store
+                .rollback_batch(&BTreeSet::new(), |_, _| {})
+                .unwrap()
+                .restored,
+            ["Ref.md"]
+        );
+    }
+
+    #[test]
+    fn create_recovery_only_removes_matching_bytes() {
+        for text in ["new", "changed"] {
+            let (_f, store) = setup();
+            let create = BatchEdit {
+                path: "New.md".into(),
+                expected_base: None,
+                edits: vec![span(0..0, "new")],
+            };
+            assert!(std::panic::catch_unwind(|| {
+                let _ = store.apply_batch(&[create], None, |_, _, _| panic!("interrupted"));
+            })
+            .is_err());
+            store.create("New.md", text).unwrap();
+            let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+            assert!(!report.retained);
+            assert_eq!(store.root.join("New.md").exists(), text == "changed");
+        }
+    }
+
+    #[test]
+    fn old_and_invalid_records_require_discard_and_cannot_drive_writes() {
+        let (_f, store) = setup();
+        let (edit, movement) = batch(&store);
+        let path = store.drafts.join(INTENT);
+        for record in [
+            r#"{"files":[{"path":"Ref.md","original":"old","replacement":"current"}],"movement":null}"#,
+            r#"{"version":3,"files":[]}"#,
+            r#"{"version":2,"files":[{"path":"../other.md","sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","undo":"Create"}]}"#,
+        ] {
+            fs::write(&path, record).unwrap();
+            assert!(store.recover().unwrap().batch_warning.is_some());
+            assert!(store.rollback_batch(&BTreeSet::new(), |_, _| {}).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), record);
+            store.discard_intent().unwrap();
+            assert_eq!(
+                &store.load("Ref.md").unwrap(),
+                edit.expected_base.as_ref().unwrap()
+            );
+        }
+        assert!(matches!(
+            store.apply_batch(&[edit], Some(&movement), |_, _, _| {}),
+            BatchOutcome::Committed { .. }
+        ));
     }
 
     #[test]

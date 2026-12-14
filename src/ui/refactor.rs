@@ -6,10 +6,7 @@ use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        mpsc,
-    },
+    sync::mpsc,
     time::{Duration, Instant},
 };
 use storage::{BatchEdit, BatchMove, BatchOutcome, SpanEdit, Store};
@@ -79,6 +76,9 @@ fn lexical_target(source: &str, path: &str) -> Option<String> {
 const MARKDOWN: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'%')
+    .add(b'\'')
+    .add(b'&')
+    .add(b'=')
     .add(b'#')
     .add(b'(')
     .add(b')')
@@ -226,7 +226,7 @@ impl Plan {
                     plan.manual += 1;
                     let line = node.info.lines.partition_point(|&off| off <= r.offset);
                     let message = format!("{} · line {line} · Reference definition or HTML link requires manual review (unchanged) “{}”", node.path, r.target);
-                    if outgoing || (old.is_some() && old != Some(id)) {
+                    if outgoing || old.is_some() {
                         plan.blocked.push(message);
                     } else {
                         plan.warnings.push(message);
@@ -381,29 +381,18 @@ struct Preview {
     plan: Plan,
 }
 
-struct Running {
-    done: mpsc::Receiver<(Preview, BatchOutcome)>,
-    completed: Arc<AtomicUsize>,
-    total: usize,
-}
-
 pub(super) struct Review {
     from: String,
     to: String,
     changed: Instant,
     preview: Option<Preview>,
     pending: Option<mpsc::Receiver<Preview>>,
-    running: Option<Running>,
     revisions: Option<Vec<(String, u64)>>,
     drafts: Vec<String>,
     errors: Vec<String>,
 }
 
 impl Review {
-    pub(super) fn applying(&self) -> bool {
-        self.running.is_some()
-    }
-
     pub(super) fn new(path: &str) -> Self {
         Self {
             from: path.into(),
@@ -411,7 +400,6 @@ impl Review {
             changed: Instant::now(),
             preview: None,
             pending: None,
-            running: None,
             revisions: None,
             drafts: Vec::new(),
             errors: Vec::new(),
@@ -564,37 +552,6 @@ impl App {
         let Some(mut review) = self.rename.take() else {
             return;
         };
-        if let Some(job) = &review.running {
-            match job.done.try_recv() {
-                Ok((preview, result)) => {
-                    review.running = None;
-                    ctx.request_repaint();
-                    match self.finish_rename(ctx, preview, result) {
-                        Ok(()) => return,
-                        Err(errors) => review.errors = errors,
-                    }
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui_modal(ctx, Id::new("rename-note"), "Moving note", 440., |ui| {
-                        let done = job.completed.load(Ordering::Relaxed);
-                        ui.label(format!(
-                            "Applying changes · {done} of {} writes complete",
-                            job.total
-                        ));
-                        ui.add(ProgressBar::new(done as f32 / job.total as f32).animate(true));
-                    });
-                    ctx.request_repaint_after(Duration::from_millis(50));
-                    self.rename = Some(review);
-                    return;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    review.running = None;
-                    review.errors.push("The move worker stopped. Review disk changes and the batch record before retrying.".into());
-                    self.feed = watch::start(self.root.clone(), ctx.clone());
-                    ctx.request_repaint();
-                }
-            }
-        }
         let mut cancel = false;
         let mut apply = false;
         let modal = ui_modal(
@@ -618,18 +575,17 @@ impl App {
         }
         if apply {
             if let Some(preview) = review.preview.take() {
-                match self.commit_rename(ctx, preview) {
-                    Ok(job) => review.running = Some(job),
-                    Err(errors) => review.errors = errors,
+                if let Err(errors) = self.commit_rename(ctx, preview) {
+                    review.errors = errors;
                 }
             }
         }
         self.rename = Some(review);
     }
 
-    fn commit_rename(&self, ctx: &Context, preview: Preview) -> Result<Running, Vec<String>> {
+    fn commit_rename(&mut self, ctx: &Context, preview: Preview) -> Result<(), Vec<String>> {
         let plan = &preview.plan;
-        let (Some(store), Some(m)) = (self.author.batch_store(), plan.movement.as_ref()) else {
+        let Some(m) = plan.movement.as_ref() else {
             return Err(vec!["No writable move is available.".into()]);
         };
         if !Arc::ptr_eq(&preview.graph, &self.g) || !plan.blocked.is_empty() {
@@ -639,30 +595,27 @@ impl App {
         if !drafts.is_empty() {
             return Err(drafts);
         }
-        let store = store.clone();
-        let total = plan.edits.len() + usize::from(!m.edits.is_empty()) + 1;
-        let (tx, done) = mpsc::channel();
-        let completed = Arc::new(AtomicUsize::new(0));
-        let progress = completed.clone();
-        ctx.request_repaint();
-        let ctx = ctx.clone();
-        std::thread::Builder::new()
-            .name("viro-rename".into())
-            .spawn(move || {
+        self.start_batch(
+            ctx,
+            "Moving note",
+            move |store, progress| {
                 let plan = &preview.plan;
                 let outcome =
-                    store.apply_batch(&plan.edits, plan.movement.as_ref(), |count, _, _| {
-                        progress.store(count, Ordering::Relaxed);
+                    store.apply_batch(&plan.edits, plan.movement.as_ref(), |done, total, _| {
+                        progress.set(done, total);
                     });
-                let _ = tx.send((preview, outcome));
-                ctx.request_repaint();
-            })
-            .map_err(|e| vec![format!("Could not start the move. {e}")])?;
-        Ok(Running {
-            done,
-            completed,
-            total,
-        })
+                (preview, outcome)
+            },
+            |app, ctx, (preview, outcome)| match app.finish_rename(ctx, preview, outcome) {
+                Ok(()) => app.rename = None,
+                Err(errors) => {
+                    if let Some(review) = &mut app.rename {
+                        review.errors = errors;
+                    }
+                }
+            },
+        )
+        .map_err(|e| vec![e])
     }
 
     fn finish_rename(
@@ -727,6 +680,10 @@ impl App {
         }
         Ok(())
     }
+}
+
+pub(super) fn restore_path(ws: &mut Workspace, from: &str, to: &str) {
+    update_paths(ws, from, to, &BTreeMap::new());
 }
 
 fn update_paths(
@@ -890,7 +847,7 @@ mod tests {
     }
 
     #[test]
-    fn moves_rebase_relative_links_preserve_raw_breaks_and_report_manual_impacts() {
+    fn moves_rebase_relative_links_and_rewrite_definitions_and_html() {
         let ctx = Context::default();
         let (_f, mut app) = space(&ctx);
         fs::create_dir(app.root.join("archive/deep")).unwrap();
@@ -930,28 +887,26 @@ mod tests {
         );
         assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
         assert_eq!(plan.movement.as_ref().unwrap().to, to);
-        assert_eq!(plan.manual, 3);
+        assert_eq!(plan.manual, 0);
+        assert_eq!(plan.changes["Manual.md"].len(), 3);
+        app.commit_rename(
+            &ctx,
+            Preview {
+                graph: app.g.clone(),
+                to: entered.into(),
+                plan,
+            },
+        )
+        .unwrap();
+        app.finish_batch(&ctx);
         assert_eq!(
-            plan.warnings
-                .iter()
-                .filter(|w| w.starts_with("Manual.md"))
-                .count(),
-            3,
-            "{:?}",
-            plan.warnings
-        );
-        let job = app
-            .commit_rename(
-                &ctx,
-                Preview {
-                    graph: app.g.clone(),
-                    to: entered.into(),
-                    plan,
-                },
+            fs::read_to_string(app.root.join("Manual.md")).unwrap(),
+            concat!(
+                "[label][r]\n\n[r]: <archive/deep/New.md#header> \"title\"\n\n",
+                "<a href=\"archive/deep/New.md\">label</a>\n<img SRC='archive/deep/New.md'>\n",
+                "<!-- <a href=\"docs/Old.md\"> -->\n"
             )
-            .unwrap();
-        let (p, outcome) = job.done.recv_timeout(Duration::from_secs(10)).unwrap();
-        app.finish_rename(&ctx, p, outcome).unwrap();
+        );
         assert_eq!(
             fs::read_to_string(app.root.join("Sibling.md")).unwrap(),
             "[[./New]]"
@@ -965,13 +920,39 @@ mod tests {
     }
 
     #[test]
+    fn comments_do_not_block_moves_but_unspliceable_incoming_definitions_do() {
+        let (_f, mut app) = space(&Context::default());
+        fs::write(
+            app.root.join(FROM),
+            concat!(
+                "<!--\n<img src='../../outside.md'>\n-->\n\n",
+                "~~~\n[a]: ../../outside.md\n~~~\n"
+            ),
+        )
+        .unwrap();
+        let mut files = parse::Files::new();
+        parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        assert!(preview(&app).plan.blocked.is_empty());
+
+        fs::write(app.root.join("Incoming.md"), "[a]: docs/Old&#46;md\n").unwrap();
+        parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        let plan = preview(&app).plan;
+        assert_eq!(plan.blocked.len(), 1);
+        assert!(
+            plan.blocked[0].contains("Incoming.md") && plan.blocked[0].contains("manual review")
+        );
+    }
+
+    #[test]
     fn unsafe_unindexed_paths_block_apply_and_stale_graph_is_rejected() {
         let ctx = Context::default();
         let (_f, mut app) = space(&ctx);
         let stale = preview(&app);
         fs::write(
             app.root.join(FROM),
-            "[a](../../outside.pdf) [[../../escape]]\n\n[r]: relative.md\n",
+            "[a](../../outside.pdf) [[../../escape]]\n\n[r]: ../../relative.md\n",
         )
         .unwrap();
         let mut files = parse::Files::new();
@@ -1005,9 +986,10 @@ mod tests {
         let (_f2, mut app) = space(&ctx);
         let p = preview(&app);
         fs::write(app.root.join("Ref.md"), "external").unwrap();
-        let job = app.commit_rename(&ctx, p).unwrap();
-        let (preview, outcome) = job.done.recv_timeout(Duration::from_secs(10)).unwrap();
-        assert!(app.finish_rename(&ctx, preview, outcome).is_err());
+        app.rename = Some(Review::new(FROM));
+        app.commit_rename(&ctx, p).unwrap();
+        app.finish_batch(&ctx);
+        assert!(!app.rename.as_ref().unwrap().errors.is_empty());
         assert_eq!(
             fs::read_to_string(app.root.join("Ref.md")).unwrap(),
             "external"
@@ -1042,7 +1024,9 @@ mod tests {
                 },
                 |ctx| {
                     let _scope = app.apply_appearance(ctx);
-                    app.rename_dialog(ctx)
+                    if !app.batch_frame(ctx) {
+                        app.batch_dialog(ctx);
+                    }
                 },
             )
         };
@@ -1092,9 +1076,9 @@ mod tests {
                 ],
             );
         }
-        assert!(app.rename.as_ref().is_some_and(Review::applying));
+        assert!(app.batch.is_some());
         let start = Instant::now();
-        while app.rename.as_ref().is_some_and(Review::applying) {
+        while app.batch.is_some() {
             assert!(start.elapsed() < Duration::from_secs(10));
             frame(
                 &mut app,
