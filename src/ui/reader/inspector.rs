@@ -42,9 +42,9 @@ pub(in crate::ui) struct PropertyEdit {
     conflict: bool,
 }
 
-/// Typed property text that could not be saved. It stays in the app, never
-/// silently on the clipboard, until the user copies or discards it.
+/// Typed property text that could not be saved. Only Discard removes it.
 struct Unsaved {
+    id: Id,
     path: String,
     key: String,
     text: String,
@@ -58,6 +58,32 @@ struct Unsaved {
 pub(in crate::ui) struct PropertyText {
     edit: Option<PropertyEdit>,
     unsaved: Vec<Unsaved>,
+    next_recovery: u64,
+}
+
+/// egui synthesizes clicks for every Enter or Space press, including repeats.
+/// A simultaneous pointer click or fresh press still counts.
+fn recovery_clicked(button: Response) -> bool {
+    if !button.clicked() {
+        return false;
+    }
+    button.clicked_by(PointerButton::Primary)
+        || button.ctx.input(|i| {
+            if !i.key_pressed(Key::Enter) && !i.key_pressed(Key::Space) {
+                return true; // Accessibility click.
+            }
+            i.events.iter().any(|event| {
+                matches!(
+                    event,
+                    eframe::egui::Event::Key {
+                        key: Key::Enter | Key::Space,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    }
+                )
+            })
+        })
 }
 
 /// The root window's pass counter. The detached inspector draws in its own
@@ -508,8 +534,9 @@ impl App {
         if self.property_text.unsaved.is_empty() {
             return true;
         }
-        self.platform
-            .warning("Copy or discard the property text that wasn't saved first.");
+        self.platform.warning(
+            "Copy the property text you need and paste it elsewhere. Choose Discard to continue.",
+        );
         false
     }
 
@@ -534,8 +561,8 @@ impl App {
         }
     }
 
-    /// Property text that could not be saved, on screen until the user
-    /// copies or discards it.
+    /// Keep unsaved text available even after Copy. The clipboard backend
+    /// does not report whether the write succeeded.
     pub(in crate::ui) fn property_recovery(&mut self, ctx: &Context) {
         if self.property_text.unsaved.is_empty() {
             return;
@@ -551,33 +578,40 @@ impl App {
                     .max_height(ctx.content_rect().height() * 0.3)
                     .show(ui, |ui| {
                         for (k, u) in self.property_text.unsaved.iter().enumerate() {
-                            ui.horizontal(|ui| {
-                                glyph(ui, Icon::Warning, tokens().warning);
-                                if ui_button(ui, "Copy", ButtonVariant::Secondary)
-                                    .on_hover_text("Copy the text to the clipboard and dismiss it")
-                                    .clicked()
-                                {
-                                    chosen = Some((k, true));
-                                }
-                                if ui_button(ui, "Discard", ButtonVariant::Ghost).clicked() {
-                                    chosen = Some((k, false));
-                                }
-                                ui.add(
-                                    Label::new(format!(
-                                        "Unsaved {} in {} · “{}”",
-                                        u.key, u.path, u.text
-                                    ))
-                                    .truncate(),
-                                )
-                                .on_hover_text(&u.why);
+                            // A global scope keeps button IDs with this draft even
+                            // when a preceding row disappears or two texts match.
+                            ui.scope_builder(UiBuilder::new().id(u.id), |ui| {
+                                ui.horizontal(|ui| {
+                                    glyph(ui, Icon::Warning, tokens().warning);
+                                    let copy = ui_button(ui, "Copy", ButtonVariant::Secondary)
+                                        .on_hover_text(
+                                        "Copy to clipboard. Verify the paste before discarding.",
+                                    );
+                                    let discard = ui_button(ui, "Discard", ButtonVariant::Ghost);
+                                    if recovery_clicked(copy) {
+                                        chosen = Some((k, true));
+                                    }
+                                    if recovery_clicked(discard) {
+                                        chosen = Some((k, false));
+                                    }
+                                    ui.add(
+                                        Label::new(format!(
+                                            "Unsaved {} in {} · “{}”",
+                                            u.key, u.path, u.text
+                                        ))
+                                        .truncate(),
+                                    )
+                                    .on_hover_text(&u.why);
+                                });
                             });
                         }
                     });
             });
         if let Some((k, copy)) = chosen {
-            let u = self.property_text.unsaved.remove(k);
             if copy {
-                ctx.copy_text(u.text);
+                ctx.copy_text(self.property_text.unsaved[k].text.clone());
+            } else {
+                self.property_text.unsaved.remove(k);
             }
         }
     }
@@ -635,8 +669,7 @@ impl App {
     }
 
     /// Typed text that can't be saved here is kept with the reason, on screen
-    /// until the user copies or discards it; never silently dropped, and
-    /// never put on the clipboard unasked.
+    /// until explicitly discarded and never put on the clipboard unasked.
     fn strand_property_edit(&mut self, edit: PropertyEdit, why: &str) {
         if edit.buffer == edit.original {
             return;
@@ -645,7 +678,10 @@ impl App {
             "Your change to {} was not saved. {why} Your text is kept at the bottom of the window.",
             edit.key
         ));
+        let id = Id::new(("viro-property-recovery", self.property_text.next_recovery));
+        self.property_text.next_recovery += 1;
         self.property_text.unsaved.push(Unsaved {
+            id,
             path: edit.path,
             key: edit.key,
             text: edit.buffer,
@@ -1164,7 +1200,7 @@ mod property_tests {
         root: std::path::PathBuf,
         ctx: Context,
         app: App,
-        /// Everything the frames so far put on the clipboard.
+        /// Clipboard requests emitted by the frames so far.
         copied: Vec<String>,
     }
 
@@ -1263,19 +1299,51 @@ mod property_tests {
             self.frame(vec![Event::PointerMoved(pos), button(true)], true);
             self.frame(vec![button(false)], true);
         }
-        fn click_label(&mut self, label: &str) {
+        fn label_pos(&mut self, label: &str, index: usize) -> Pos2 {
             let out = self.frame(vec![], true);
-            let pos = out
-                .shapes
+            out.shapes
                 .iter()
-                .find_map(|s| match &s.shape {
+                .filter_map(|s| match &s.shape {
                     Shape::Text(t) if t.galley.text() == label => {
                         Some(t.pos + t.galley.size() * 0.5)
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("missing {label}"));
+                .nth(index)
+                .unwrap_or_else(|| panic!("missing {label} {index}"))
+        }
+        fn click_label(&mut self, label: &str) {
+            let pos = self.label_pos(label, 0);
             self.click(pos);
+        }
+        fn focus_label(&mut self, label: &str, index: usize) -> Id {
+            let pos = self.label_pos(label, index);
+            for _ in 0..12 {
+                self.key(Key::Tab);
+                self.frame(vec![], true);
+                let Some(id) = self.ctx.memory(|m| m.focused()) else {
+                    continue;
+                };
+                if self
+                    .ctx
+                    .read_response(id)
+                    .is_some_and(|r| r.sense == Sense::click() && r.rect.contains(pos))
+                {
+                    return id;
+                }
+            }
+            panic!("couldn't focus {label} {index}");
+        }
+        fn with_recovery() -> Self {
+            let mut s = Self::new();
+            for text in ["same", "same", "last"] {
+                s.start("todo");
+                s.edit().unwrap().buffer = text.into();
+                s.frame(vec![], false);
+            }
+            s.frame(vec![], true);
+            assert_eq!(s.app.property_text.unsaved.len(), 3);
+            s
         }
         /// Starts editing `status` as a click would, then focuses the field.
         fn start(&mut self, original: &str) {
@@ -1368,7 +1436,48 @@ mod property_tests {
     }
 
     #[test]
-    fn blank_canvas_click_keeps_conflicted_text_until_copy_or_discard() {
+    fn recovery_copy_requires_a_fresh_press_and_keeps_all_text() {
+        for key in [Key::Enter, Key::Space] {
+            let mut s = Shell::with_recovery();
+            s.focus_label("Copy", 0);
+            for _ in 0..4 {
+                s.frame(vec![key_event(key)], true);
+            }
+            assert_eq!(s.copied, ["same"]);
+            assert_eq!(s.app.property_text.unsaved.len(), 3);
+            s.frame(vec![release(key)], true);
+            s.key(key);
+            assert_eq!(s.copied, ["same", "same"]);
+            assert_eq!(s.app.property_text.unsaved.len(), 3);
+        }
+    }
+
+    #[test]
+    fn recovery_discard_never_transfers_focus_or_accepts_repeat() {
+        for key in [Key::Enter, Key::Space] {
+            let mut s = Shell::with_recovery();
+            let first = s.focus_label("Discard", 0);
+            let second = s.focus_label("Discard", 1);
+            assert_ne!(first, second);
+            s.ctx.memory_mut(|m| m.request_focus(first));
+            s.frame(vec![key_event(key)], true);
+            assert_eq!(s.app.property_text.unsaved.len(), 2);
+            for _ in 0..3 {
+                s.frame(vec![key_event(key)], true);
+            }
+            assert_eq!(s.app.property_text.unsaved.len(), 2);
+            assert_eq!(s.focus_label("Discard", 0), second);
+            // Even after deliberately moving focus, the key is still down.
+            s.frame(vec![key_event(key)], true);
+            assert_eq!(s.app.property_text.unsaved.len(), 2);
+            s.frame(vec![release(key)], true);
+            s.key(key);
+            s.assert_recovery("last");
+        }
+    }
+
+    #[test]
+    fn blank_canvas_click_keeps_conflicted_text_until_explicit_discard() {
         for action in ["Copy", "Discard"] {
             let mut s = Shell::new();
             s.app.show_graph(false);
@@ -1390,12 +1499,24 @@ mod property_tests {
             s.assert_recovery(&typed);
             assert!(!s.app.drafts_ready_to_leave(&s.ctx));
             s.click_label(action);
-            assert!(s.app.property_text.unsaved.is_empty());
             if action == "Copy" {
+                assert_eq!(s.app.property_text.unsaved[0].text, typed);
+                let out = s
+                    .ctx
+                    .run(RawInput::default(), |ctx| s.app.handle_close_request(ctx));
+                assert!(out.viewport_output[&ViewportId::ROOT]
+                    .commands
+                    .iter()
+                    .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
+                s.app.pending_root = Some(s._fixture.0.join("next"));
+                assert!(!s.app.drafts_ready_to_leave(&s.ctx));
+                assert!(s.app.pending_root.is_none());
+                s.click_label("Discard");
                 assert_eq!(s.copied, [typed]);
             } else {
                 assert!(s.copied.is_empty());
             }
+            assert!(s.app.property_text.unsaved.is_empty());
             assert_eq!(s.draft(), Some(SOURCE.replace("todo", "blocked").as_str()));
             assert_eq!(s.disk(), SOURCE);
         }
