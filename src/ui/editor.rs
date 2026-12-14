@@ -111,6 +111,15 @@ fn is_input_event(event: &Event) -> bool {
 }
 
 impl Editor {
+    pub(super) fn caret_index(&self) -> usize {
+        self.sel.primary.index
+    }
+
+    /// Byte offset in the committed LF buffer, excluding any IME preedit.
+    pub(super) fn caret_byte(&self, text: &str) -> usize {
+        byte(text, self.caret_index())
+    }
+
     pub(super) fn select_match(&mut self, text: &str, found: std::ops::Range<usize>) -> bool {
         if found.start > found.end
             || found.end > text.len()

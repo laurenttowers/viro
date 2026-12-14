@@ -1482,15 +1482,49 @@ impl App {
             }
             if let (Some(rect), Some(i)) = (preview, id) {
                 let mut child = pane(ui, rect, "live");
-                if !other && mode == Mode::Split {
-                    child.label(
-                        RichText::new("Live preview")
-                            .font(semibold(14.))
-                            .color(tokens().secondary),
-                    );
+                let split = !other && mode == Mode::Split;
+                if split {
+                    child.horizontal_wrapped(|ui| {
+                        if ui.available_width() >= 365. {
+                            ui.label(
+                                RichText::new("Live preview")
+                                    .font(semibold(14.))
+                                    .color(tokens().secondary),
+                            );
+                        }
+                        if ui_button_sized(ui, "Show this passage", ButtonVariant::Secondary, CONTROL_SM)
+                            .on_hover_text("Reveal the source caret in the preview. Right-click a passage to edit its source.")
+                            .clicked()
+                        {
+                            d.preview.show_passage(d.revision, d.editor.caret_byte(&d.text));
+                        }
+                        if ui_chip_button(ui, "Follow source", d.preview.follow_source)
+                            .on_hover_text("Reveal the next passage when the caret moves between blocks")
+                            .clicked()
+                        {
+                            d.preview.follow_source = !d.preview.follow_source;
+                        }
+                    });
                     child.add_space(8.);
                 }
-                action = d.preview.show(&mut child, self, i, d.revision, &d.text);
+                action = d.preview.show(
+                    &mut child,
+                    self,
+                    i,
+                    d.revision,
+                    &d.text,
+                    split.then_some(&d.editor),
+                );
+                if let Some(PreviewAction::JumpSource { revision, offset }) = action {
+                    if split
+                        && revision == d.revision
+                        && !d.editor.composing()
+                        && d.editor.select_match(&d.text, offset..offset)
+                    {
+                        d.focus = true;
+                        ui.ctx().request_repaint();
+                    }
+                }
                 if let Some(PreviewAction::Toggle(offset)) = action {
                     if !other && d.editor.toggle_task(&mut d.text, offset) {
                         d.focus = mode != Mode::Read;
@@ -2197,6 +2231,91 @@ mod tests {
 
         // Opening search covers the active note, so all 3 drafts are listed again.
         assert_eq!(desk.hidden_drafts(&alpha_place, true).len(), 3);
+    }
+
+    #[test]
+    fn split_passage_menu_focuses_exact_utf8_source_anchor() {
+        use eframe::egui::Event as InputEvent;
+        let (dir, store) = store();
+        let ctx = Context::default();
+        let mut app = App::new(dir.0.join("space"), &ctx);
+        let path = "Note.md";
+        let body = "# Énergie 🦀\n\nTarget passage";
+        let base = store.create(path, body).unwrap();
+        let files = [(
+            path.into(),
+            crate::parse::File {
+                stamp: (std::time::UNIX_EPOCH, 0),
+                data: Some(crate::parse::scan(body)),
+            },
+        )]
+        .into_iter()
+        .collect();
+        app.g = Arc::new(Graph::build(&files));
+        app.author.store = Some(store);
+        app.author.docs.insert(path.into(), Copy::new(base));
+        let draw = |app: &mut App, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1080., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        app.note_desk(ui, path, Some(0), false);
+                    });
+                },
+            )
+        };
+        let position = |frame: &FullOutput, label: &str| {
+            frame.shapes.iter().find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+        };
+        let click = |app: &mut App, pos, button| {
+            for pressed in [true, false] {
+                draw(
+                    app,
+                    vec![
+                        InputEvent::PointerMoved(pos),
+                        InputEvent::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+        };
+        let start = Instant::now();
+        let target = loop {
+            let frame = draw(&mut app, vec![]);
+            if let Some(pos) = position(&frame, "Target passage") {
+                assert!(position(&frame, "Show this passage").is_some());
+                assert!(position(&frame, "Follow source").is_some());
+                break pos;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "preview did not settle"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        click(&mut app, target, PointerButton::Secondary);
+        let menu = position(&draw(&mut app, vec![]), "Edit source here").unwrap();
+        click(&mut app, menu, PointerButton::Primary);
+        draw(&mut app, vec![]);
+        let d = app.author.docs.get_mut(path).unwrap();
+        assert!(d.editor.focused(&ctx));
+        assert_eq!(d.text, body);
+        let offset = body.find("Target").unwrap();
+        assert_eq!(d.editor.caret_byte(body), offset);
+        let invalid = body.find('🦀').unwrap() + 1;
+        assert!(!d.editor.select_match(body, invalid..invalid));
+        assert_eq!(d.editor.caret_byte(body), offset);
     }
 
     #[test]

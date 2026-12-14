@@ -71,6 +71,15 @@ pub(super) struct Page<'a> {
     pub edit_revision: Option<u64>,
 }
 impl Paragraph {
+    // Plain paragraphs have inline anchors but no enclosing Markdown span.
+    pub(super) fn source_start(&self) -> Option<usize> {
+        if self.span.is_empty() {
+            self.anchors.first().map(|(span, _)| span.start)
+        } else {
+            Some(self.span.start)
+        }
+    }
+
     pub(super) fn anchor(&self, raw: &str, offset: usize) -> Option<usize> {
         if !raw.is_char_boundary(offset) {
             return None;
@@ -525,6 +534,18 @@ impl Page<'_> {
         ui.data_mut(|d| d.insert_temp(key, (open, numbers, wrap)));
     }
     pub fn document(&mut self, ui: &mut Ui, doc: &Document) {
+        self.document_with_source(ui, doc, false);
+    }
+
+    pub(super) fn document_with_source(
+        &mut self,
+        ui: &mut Ui,
+        doc: &Document,
+        split: bool,
+    ) -> Option<usize> {
+        let mut jump = None;
+        let revision = self.edit_revision.filter(|_| split);
+        let secondary = revision.is_some() && ui.input(|i| i.pointer.secondary_clicked());
         let reveal = reveal_path(doc, self.mark.filter(|_| self.scroll));
         let mut hidden = None;
         for (k, p) in doc.paragraphs.iter().enumerate() {
@@ -586,7 +607,29 @@ impl Page<'_> {
             }
             let r = ui.push_id(k, |ui| self.block(ui, doc, p));
             self.layout.measure(k, r.response.rect.height());
+            // Observe the outer block without overlaying a click target on selectable
+            // labels, task boxes or links. Embedded notes use the parent's embed span.
+            if let Some(revision) = revision {
+                let Some(offset) = p.source_start().filter(|&m| doc.raw.is_char_boundary(m)) else {
+                    continue;
+                };
+                let id = ui.id().with(("edit-source", doc.id, revision, offset));
+                let clicked =
+                    secondary && ui.is_enabled() && ui.rect_contains_pointer(r.response.rect);
+                if clicked || Popup::is_id_open(ui.ctx(), id) {
+                    Popup::context_menu(&r.response)
+                        .id(id)
+                        .open_memory(clicked.then_some(SetOpenCommand::Bool(true)))
+                        .show(|ui| {
+                            if ui.button("Edit source here").clicked() {
+                                jump = Some(offset);
+                                ui.close();
+                            }
+                        });
+                }
+            }
         }
+        jump
     }
     pub fn blocks(&mut self, ui: &mut Ui, doc: &Document, blocks: &[Paragraph]) {
         for (k, p) in blocks.iter().enumerate() {
@@ -609,7 +652,10 @@ impl Page<'_> {
                 Align::Min,
             ),
             Block::Rule => {
-                ui.separator();
+                let rule = ui.separator();
+                if self.scroll && mark.is_some() {
+                    rule.scroll_to_me(Some(Align::Center));
+                }
             }
             Block::Quote { kind, fold, body } => self.quote(ui, doc, p, kind, *fold, body),
             Block::Code { .. } => self.code(ui, (doc, p), mark),
