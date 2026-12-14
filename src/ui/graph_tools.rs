@@ -150,7 +150,7 @@ impl App {
                     );
                     ui.checkbox(&mut style.arrows, "Directional arrows");
                     ui.checkbox(&mut style.simplify_motion, "Simplify dense links in motion").on_hover_text(
-                        "Preview a sample of links when moving a large graph. Focused links stay visible. Resting views always draw all visible links."
+                        "Preview a sample of links when moving a large network. Focused links stay visible. Resting views always draw all visible links."
                     );
                     ui.checkbox(&mut style.tags, "Tag nodes")
                         .on_hover_text("Shows tag associations separately from Markdown links");
@@ -299,7 +299,7 @@ impl App {
             ui.close();
         }
         ui.separator();
-        if ui.button("Fit graph").clicked() {
+        if ui.button("Fit network").clicked() {
             self.fit = true;
             ui.close();
         }

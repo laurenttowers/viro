@@ -2879,6 +2879,7 @@ dependencies = [
  "regex",
  "resvg",
  "rfd",
+ "ring",
  "semver",
  "serde",
  "serde_json",

@@ -14,8 +14,8 @@ fn main() -> Result<(), String> {
     let mut profile = cache::Profile::default();
     let mut safe = false;
     while let Some(a) = args.next() {
-        if a == "--vault" {
-            vault = Some(args.next().ok_or("Missing vault path")?.into())
+        if a == "--space" || a == "--vault" {
+            vault = Some(args.next().ok_or("Missing space path")?.into())
         } else if a == "--safe-mode" {
             safe = true;
         } else if a == "--profile" {
@@ -29,12 +29,12 @@ fn main() -> Result<(), String> {
             check = true
         } else {
             return Err(
-                "Usage: viro [--vault PATH] [--check] [--safe-mode] [--profile NAME]".into(),
+                "Usage: viro [--space PATH] [--check] [--safe-mode] [--profile NAME]".into(),
             );
         }
     }
 
-    // Without --vault, the catalog's startup or most recent vault wins; the
+    // Without --space, the catalog's startup or most recent space wins; the
     // working directory is only a fallback.
     let explicit_vault = vault.is_some();
     let mut root =
@@ -42,7 +42,10 @@ fn main() -> Result<(), String> {
     let preferred = ui::catalog::startup(&mut root, explicit_vault);
     if check {
         let mut files = parse::Files::new();
-        parse::refresh(&root, &mut files, &[])?;
+        let report = parse::refresh_index(&root, &mut files, &[], false)?;
+        for warning in &report.warnings {
+            eprintln!("warning: {warning}");
+        }
         graph::Graph::build(&files).report();
         return Ok(());
     }
@@ -73,7 +76,20 @@ fn main() -> Result<(), String> {
             Ok(Box::new(ui::App::open(root, &cc.egui_ctx, profile, safe)))
         }),
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // "Restart now" after a self-update: the window has closed and released the
+    // workspace lease, so the new binary can open the vault for writing.
+    let restart = ui::update::RESTART
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take();
+    if let Some((exe, args)) = restart {
+        std::process::Command::new(exe)
+            .args(args)
+            .spawn()
+            .map_err(|e| format!("Could not restart Viro: {e}"))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

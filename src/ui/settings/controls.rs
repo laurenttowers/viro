@@ -39,7 +39,7 @@ const ALL: &[(Setting, usize, &str, &str)] = &[
         Motion,
         APPEARANCE,
         "Reduce motion",
-        "Disable animated transitions and graph flights",
+        "Disable animated transitions and network flights",
     ),
     (
         Spacing,
@@ -158,7 +158,7 @@ const ALL: &[(Setting, usize, &str, &str)] = &[
     (
         Arrows,
         GRAPH,
-        "Graph arrows",
+        "Network arrows",
         "Show link direction on edges",
     ),
     (

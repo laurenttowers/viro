@@ -10,9 +10,9 @@ const LINKS: [(usize, Icon, &str, usize); 9] = [
     (0, Icon::Library, "Library", 2),
     (2, Icon::Bookmark, "Bookmarks", 3),
     (3, Icon::Tag, "Tags", 5),
-    (4, Icon::Graph, "Graph", 6),
-    (5, Icon::Database, "Database", 7),
-    (6, Icon::Canvas, "Canvas", 8),
+    (4, Icon::Graph, "Network", 6),
+    (5, Icon::Database, "Collections", 7),
+    (6, Icon::Canvas, "Board", 8),
     (12, Icon::Code, "Extensions", 11),
 ];
 /// Every sidebar section a workspace can restore.
@@ -194,7 +194,7 @@ impl App {
         if self.platform.confirm_reload {
             let confirm = Modal::new(Id::new("reload-workspace")).show(ctx, |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 380.));
-                ui.heading("Reload saved workspace?");
+                ui.heading("Reload saved layout?");
                 ui.label("This discards layout and session changes made in this read-only window.");
                 ui.horizontal_wrapped(|ui| {
                     if ui.button("Cancel").clicked() {
@@ -223,7 +223,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             glyph(ui, Icon::Warning, tokens().warning);
                             ui.label(format!("Read-only session · {}", self.storage_error));
-                            if ui.button("Reload saved workspace…").clicked() {
+                            if ui.button("Reload saved layout…").clicked() {
                                 self.platform.confirm_reload = true;
                             }
                         });
@@ -447,14 +447,14 @@ impl App {
                             .font(semibold(19.))
                             .color(tokens().text),
                     );
-                    icon_menu(ui, Icon::ChevronDown, "Vault and workspace", |ui| {
+                    icon_menu(ui, Icon::ChevronDown, "Space and layout", |ui| {
                         ui.set_max_width(280.);
                         ui.label(this.root.display().to_string());
                         for (action, label) in [
                             (Action::NewNote, "New note"),
                             (Action::Open, "Open note"),
                             (Action::Palette, "Commands"),
-                            (Action::Layouts, "Save or restore workspace"),
+                            (Action::Layouts, "Save or restore layout"),
                             (Action::Rebuild, "Rebuild index"),
                         ] {
                             if ui.button(label).clicked() {
@@ -496,7 +496,7 @@ impl App {
                     if wide {
                         ui.horizontal(|ui| {
                             ui.add_space(6.);
-                            caption(ui, "WORKSPACE")
+                            caption(ui, "SPACE")
                         });
                         ui.add_space(2.)
                     }
@@ -606,7 +606,7 @@ impl App {
                             2 => this.bookmarks(ui),
                             3 => this.tags(ui),
                             4 => {
-                                context_heading(ui, "GRAPH CONTROLS", |_| {});
+                                context_heading(ui, "NETWORK CONTROLS", |_| {});
                                 ScrollArea::vertical().show(ui, |ui| this.graph_controls(ui));
                             }
                             5 if !this.ws.views.is_empty() => {
@@ -696,7 +696,7 @@ impl App {
             "Properties",
             "Related notes",
             "Unlinked mentions",
-            "Local graph",
+            "Map",
             "Conflict",
         ];
         let eligible = |index| match index {
@@ -795,7 +795,7 @@ impl App {
                         });
                     }
                     7 => {
-                        if ui.button("Open local graph beside").clicked() {
+                        if ui.button("Open map beside").clicked() {
                             self.visit(
                                 Place {
                                     view: View::Graph,
@@ -892,9 +892,9 @@ fn legacy_sidebar_lists_map_onto_the_remaining_links() {
         labels,
         [
             "Extensions",
-            "Canvas",
-            "Database",
-            "Graph",
+            "Board",
+            "Collections",
+            "Network",
             "Tags",
             "Bookmarks",
             "Library",

@@ -46,13 +46,13 @@ const CATEGORIES: [(&str, Icon, &str); 7] = [
         "size height paragraph text font weight width wrap code reading",
     ),
     ("Navigation", Icon::Layers, "sidebar inspector layout icons order toolbar"),
-    ("Graph", Icon::Graph, "groups physics node filters arrows lens"),
+    ("Network", Icon::Graph, "graph groups physics node filters arrows lens map"),
     ("Search", Icon::Search, "history delay"),
     ("Shortcuts", Icon::Code, "bindings keys commands keyboard"),
     (
-        "Vault",
+        "Space",
         Icon::Folder,
-        "folder profile index rebuild storage backup export import reset path",
+        "vault folder profile index rebuild storage backup export import reset path update version release",
     ),
 ];
 fn row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui)) {
@@ -273,8 +273,8 @@ impl App {
         });
         ui.add_space(6.);
         ui.small(match category {
-            APPEARANCE | NAVIGATION => "Workspace layout · Live preview",
-            _ => "Current vault profile · Changes apply immediately",
+            APPEARANCE | NAVIGATION => "Layout · Live preview",
+            _ => "Current space profile · Changes apply immediately",
         });
         if category != GRAPH {
             self.individual_settings(ui, Some(category), "");
@@ -304,7 +304,7 @@ impl App {
                         .color(tokens().text));
                     ui.add_space(p.gap);
                     let sample = "Every link connects two ideas. Follow a reference to read its source, \
-                                  or explore the local graph to see how the surrounding notes fit together.";
+                                  or explore the local map to see how the surrounding notes fit together.";
                     ui.label(RichText::new(sample).font(p.face.font(ui, p.size))
                         .extra_letter_spacing(p.tracking)
                         .line_height(Some(p.size * p.line))
@@ -339,7 +339,7 @@ impl App {
                         self.ws.searches.clear()
                     }
                 });
-                ui.label("Search runs locally and respects the active graph filters.");
+                ui.label("Search runs locally and respects the active network filters.");
             }
             SHORTCUTS => self.bindings(ui),
             _ => self.vault_settings(ui),
@@ -381,7 +381,7 @@ impl App {
     fn vault_settings(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         ui.heading(format!("Profile · {}", self.platform.profile.name()));
-        ui.label("Each profile has separate layouts, history, extensions and settings for this vault. Enter a name to create or reopen one.");
+        ui.label("Each profile has separate layouts, history, extensions and settings for this space. Enter a name to create or reopen one.");
         ui.horizontal_wrapped(|ui| {
             ui.add(
                 TextEdit::singleline(&mut self.platform.profile_name)
@@ -435,7 +435,7 @@ impl App {
                 let path = p.display().to_string();
                 ui.horizontal_wrapped(|ui| {
                     ui.small(&path)
-                        .on_hover_text("Workspace, settings and history");
+                        .on_hover_text("Layout, settings and history");
                     if ui.small_button("Copy path").clicked() {
                         ctx.copy_text(path.clone())
                     }
@@ -458,13 +458,16 @@ impl App {
                 self.import_settings(ui)
             }
             ui.menu_button("Reset preferences…", |ui| {
-                ui.label("Restore appearance, reader, navigation, keyboard, search, graph and notification defaults. Keep saved layouts, Home, themes, annotations and extension data.");
+                ui.label("Restore appearance, reader, navigation, keyboard, search, network and notification defaults. Keep saved layouts, Home, themes, annotations and extension data.");
                 if ui.button("Reset preferences").clicked() {
                     self.reset_preferences(&ctx);
                     ui.close();
                 }
             });
         });
+        ui.add_space(10.);
+        caption(ui, "UPDATES");
+        self.update.settings_ui(ui);
     }
 }
 fn version(ui: &mut Ui) {

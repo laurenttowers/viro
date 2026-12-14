@@ -592,7 +592,7 @@ impl App {
                 center,
                 Align2::CENTER_CENTER,
                 if empty {
-                    "No notes in this vault"
+                    "No notes in this space"
                 } else {
                     "No visible notes"
                 },
@@ -613,7 +613,7 @@ impl App {
                         self.pick_vault(ui.ctx());
                         return;
                     }
-                } else if reset.button("Clear graph filters").clicked() {
+                } else if reset.button("Clear network filters").clicked() {
                     self.filters = Default::default();
                     self.ws.graph.style.progress = 1.;
                     self.graph_runtime.playing = false;

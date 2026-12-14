@@ -464,9 +464,9 @@ impl App {
                 let random = self.available(Action::Random);
                 for (name, action, icon) in [
                     ("Open note", Action::Open, Icon::File),
-                    ("Find in vault", Action::Search, Icon::Search),
+                    ("Find in space", Action::Search, Icon::Search),
                     ("Recent notes", Action::Recent, Icon::History),
-                    ("Explore graph", Action::Global, Icon::Graph),
+                    ("Explore network", Action::Global, Icon::Graph),
                     ("Random note", Action::Random, Icon::Fit),
                 ] {
                     if (action != Action::Random || random)

@@ -77,6 +77,10 @@ pub fn catalog(root: &Path) -> Option<PathBuf> {
 pub fn global_catalog() -> Option<PathBuf> {
     Some(app_directory(None)?.join("viro-vaults.json"))
 }
+/// Self-update preferences, shared by every vault.
+pub fn updates() -> Option<PathBuf> {
+    Some(app_directory(None)?.join("updates.json"))
+}
 fn location(root: &Path, profile: &Profile) -> Option<PathBuf> {
     let vault = root.canonicalize().ok()?;
     let dir = app_directory(Some(&vault))?;
@@ -120,7 +124,7 @@ pub fn read(root: &Path, profile: &Profile) -> Option<Saved> {
 // OS locks are released even if the previous process exited abnormally.
 pub fn lease(root: &Path, profile: &Profile) -> std::io::Result<(fs::File, PathBuf)> {
     let path = workspace(root, profile)
-        .ok_or_else(|| std::io::Error::other("Local workspace unavailable"))?;
+        .ok_or_else(|| std::io::Error::other("Local layout unavailable"))?;
     acquire(path)
 }
 pub(crate) fn acquire(path: PathBuf) -> std::io::Result<(fs::File, PathBuf)> {
@@ -132,7 +136,7 @@ pub(crate) fn acquire(path: PathBuf) -> std::io::Result<(fs::File, PathBuf)> {
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(|e| {
         std::io::Error::other(format!(
-            "Cannot acquire workspace writer (another window may be open): {e}"
+            "Cannot acquire layout writer (another window may be open): {e}"
         ))
     })?;
     Ok((lock, path))
@@ -190,7 +194,7 @@ pub fn workspace(root: &Path, profile: &Profile) -> Option<PathBuf> {
 }
 pub fn store(root: &Path, profile: &Profile, bytes: &[u8]) -> std::io::Result<()> {
     let path = workspace(root, profile)
-        .ok_or_else(|| std::io::Error::other("Local workspace unavailable"))?;
+        .ok_or_else(|| std::io::Error::other("Local layout unavailable"))?;
     replace(&path, |out| out.write_all(bytes))
 }
 

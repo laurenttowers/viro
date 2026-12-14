@@ -28,6 +28,8 @@ semver = { version = "1", features = ["serde"] }
 url = "2"
 unicode-segmentation = "1"
 sha2 = "0.10"
+# Already in the tree through rustls; verifies release signatures.
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem"] }

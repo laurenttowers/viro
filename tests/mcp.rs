@@ -17,7 +17,9 @@ fn stdio_links_refresh_and_boundaries() {
  fs::write(dir.join(name),body).unwrap();
  }
     let mut child = Command::new(env!("CARGO_BIN_EXE_viro-mcp"))
-        .arg("--vault")
+        // Re-read contents on every call so the restored-timestamp edit below is seen.
+        .env("VIRO_MCP_VERIFY_SECONDS", "0")
+        .arg("--space")
         .arg(dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -53,6 +55,9 @@ fn stdio_links_refresh_and_boundaries() {
         let response = call("get_note", json!({"note":"a"}));
         let note = &response["result"]["structuredContent"];
         assert_eq!(note["tags"], json!(["demo"]));
+        assert!(note["obsidian_uri"].as_str().is_some_and(|uri| uri
+            .starts_with("obsidian://open?")
+            && uri.ends_with("&file=one%2FA")));
         assert_eq!(note["not_in_orin_count"], 1);
         assert_eq!(note["incoming_count"], 1);
         assert_eq!(note["outgoing_count"], 3);
@@ -100,10 +105,11 @@ fn stdio_links_refresh_and_boundaries() {
             .unwrap()
             .set_modified(stamp)
             .unwrap();
-        fs::write(dir.join("invalid.md"), [0xff, 0xfe]).unwrap();
+        // Not UTF-8: indexed as Windows-1252 rather than dropped with a warning.
+        fs::write(dir.join("invalid.md"), [0x93, b'q', 0x94]).unwrap();
         let result = call("get_note", json!({"note":"one/A.md"}));
         let data = &result["result"]["structuredContent"];
-        assert_eq!(data["index_warnings"], 1);
+        assert!(data.get("index_warnings").is_none());
         assert_eq!(data["incoming_count"], 1);
         fs::write(dir.join("invalid.md"), "repaired").unwrap();
         assert_eq!(

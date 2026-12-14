@@ -1,0 +1,114 @@
+name: Release
+
+# Push a tag such as v0.2.0 (matching Cargo.toml) on a commit that is on main.
+# Installed copies of Viro update themselves from the latest release's
+# viro.exe, viro-mcp.exe, SHA256SUMS.txt and SHA256SUMS.txt.sig, so keep
+# those asset names. See docs/RELEASING.md for the one-time setup.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Runs build scripts and proc-macros from every dependency, so it gets a
+  # read-only token, no cache and no secrets.
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: Check the tag is on main and matches Cargo.toml
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Tag $env:GITHUB_REF_NAME is not on main" }
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'viro' | Select-Object -ExpandProperty version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/viro.exe, target/release/viro-mcp.exe dist/
+          Compress-Archive -Path dist/viro.exe, dist/viro-mcp.exe, LICENSE, README.md `
+            -DestinationPath "dist/viro-$env:GITHUB_REF_NAME-windows-x64.zip"
+          $files = Get-ChildItem dist -File
+          $sums = $files | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          [IO.File]::WriteAllLines("$PWD/dist/SHA256SUMS.txt", [string[]]$sums)
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Signs and publishes on a fresh runner that never ran dependency code.
+  # The `release` environment holds the signing key; give it required
+  # reviewers so every release is approved by hand.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: src/ui/update.rs
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Sign SHA256SUMS.txt
+        env:
+          VIRO_RELEASE_KEY: ${{ secrets.VIRO_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          key="$RUNNER_TEMP/release-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$VIRO_RELEASE_KEY" > "$key"
+          # Refuse a key the shipped updater would not accept.
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          grep -q "const RELEASE_KEY: &str = \"$public\"" src/ui/update.rs ||
+            { echo "VIRO_RELEASE_KEY does not match RELEASE_KEY in src/ui/update.rs"; exit 1; }
+          # The signature covers the version, so an old build cannot be
+          # republished under a newer tag.
+          { printf 'viro-release\n%s\n' "${GITHUB_REF_NAME#v}"; cat dist/SHA256SUMS.txt; } > "$RUNNER_TEMP/message"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in "$RUNNER_TEMP/message" -out "$RUNNER_TEMP/sig"
+          od -An -tx1 "$RUNNER_TEMP/sig" | tr -d ' \n' > dist/SHA256SUMS.txt.sig
+          echo >> dist/SHA256SUMS.txt.sig
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public.pem" -rawin \
+            -in "$RUNNER_TEMP/message" -sigfile "$RUNNER_TEMP/sig"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      # A draft is invisible to the updater until every asset is uploaded.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "Viro $GITHUB_REF_NAME" --generate-notes --verify-tag --draft
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

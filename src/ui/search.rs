@@ -607,7 +607,7 @@ impl App {
                     "Refine"
                 },
                 |ui| {
-                    ui.label("Folder paths from the vault root, separated by ;");
+                    ui.label("Folder paths from the space root, separated by ;");
                     changed |= ui
                         .add(
                             TextEdit::singleline(&mut self.platform.refine.folders)
@@ -681,11 +681,11 @@ impl App {
                     .color(tokens().text),
             );
             badge(ui, &self.results.rows.len().to_string(), tokens().lavender);
-            ui.weak("Visible notes     ·     Alt+Enter to edit");
+            ui.weak("Network visibility     ·     Alt+Enter to edit");
         });
         if self.results.rows.is_empty() {
             ui.add_space(16.);
-            ui.label("No matches. Try fewer terms or review the graph filters.");
+            ui.label("No matches. Try fewer terms or review the network filters.");
             if ui.button("Clear search").clicked() {
                 self.query.clear();
                 self.search();

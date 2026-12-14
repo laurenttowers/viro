@@ -149,7 +149,7 @@ impl App {
     pub(super) fn graph_filters(&mut self, ui: &mut Ui) {
         let filters = &mut self.filters;
         if filters.local {
-            if slider(ui, "Local depth", Slider::new(&mut filters.depth, 1..=3)) {
+            if slider(ui, "Map depth", Slider::new(&mut filters.depth, 1..=3)) {
                 self.dirty = true;
                 self.fit = true;
             }
@@ -278,9 +278,9 @@ impl App {
         row.spacing_mut().item_spacing.x = 2.;
         let can_focus = self.filters.local || self.selected.is_some();
         let scope = if self.filters.local {
-            "Show global graph"
+            "Show network"
         } else {
-            "Show local graph"
+            "Show map"
         };
         let playback = if self.frozen {
             "Resume simulation"
@@ -317,7 +317,7 @@ impl App {
             if icon_button(&mut row, Icon::Plus, "Zoom in   +").clicked() {
                 self.zoom_graph(self.zoom * 1.25);
             }
-            if icon_button(&mut row, Icon::Fit, "Fit graph   F").clicked() {
+            if icon_button(&mut row, Icon::Fit, "Fit network   F").clicked() {
                 self.fit = true;
             }
             if icon_button(
@@ -343,13 +343,13 @@ impl App {
                 })
                 .inner;
             if toggle
-                .on_disabled_hover_text("Select a node for a local graph")
+                .on_disabled_hover_text("Select a node for a map")
                 .clicked()
             {
                 self.graph_scope();
             }
         }
-        let more = icon_button(&mut row, Icon::More, "Graph options");
+        let more = icon_button(&mut row, Icon::More, "Network options");
         Popup::menu(&more).show(|ui| {
             if compact {
                 for (title, zoom) in [
@@ -360,7 +360,7 @@ impl App {
                         self.zoom_graph(zoom);
                     }
                 }
-                if ui.button("Fit graph").clicked() {
+                if ui.button("Fit network").clicked() {
                     self.fit = true;
                 }
                 if ui.button(playback).clicked() {
@@ -371,13 +371,13 @@ impl App {
                 }
                 ui.separator();
             }
-            if ui.button("Graph controls").clicked() {
+            if ui.button("Network controls").clicked() {
                 self.execute(Action::GraphSettings, ui.ctx());
                 self.nav_popup = true;
             }
             if ui
                 .button("Reset node positions")
-                .on_hover_text("Also on right-click in empty graph space")
+                .on_hover_text("Also on right-click in empty network space")
                 .clicked()
             {
                 self.reset_positions();

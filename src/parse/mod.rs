@@ -35,19 +35,38 @@ pub struct Refresh {
     pub media_changed: bool,
 }
 
-pub fn refresh(
-    root: &Path,
-    files: &mut Files,
-    changed: &[std::path::PathBuf],
-) -> Result<usize, String> {
-    let report = refresh_index(root, files, changed, false)?;
-    if let Some(warning) = report.warnings.first() {
-        return Err(format!(
-            "Incomplete index ({} errors): {warning}",
-            report.warnings.len()
-        ));
+/// Decodes a note: UTF-8 (with or without a BOM), UTF-16 with a BOM, or
+/// otherwise Windows-1252, the usual encoding of older Windows notes. A note
+/// is never dropped for its encoding.
+pub fn decode(bytes: Vec<u8>) -> String {
+    let utf16 = |bytes: &[u8], word: fn([u8; 2]) -> u16| {
+        let units: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|&c| word(c)).collect();
+        String::from_utf16_lossy(&units)
+    };
+    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
+        return utf16(rest, u16::from_le_bytes);
     }
-    Ok(report.changed)
+    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
+        return utf16(rest, u16::from_be_bytes);
+    }
+    match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            // Windows-1252 differs from Latin-1 only in 0x80..=0x9F.
+            const HIGH: [char; 32] = [
+                '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8D}',
+                'Ž', '\u{8F}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›',
+                'œ', '\u{9D}', 'ž', 'Ÿ',
+            ];
+            e.into_bytes()
+                .into_iter()
+                .map(|b| match b {
+                    0x80..=0x9F => HIGH[usize::from(b - 0x80)],
+                    _ => char::from(b),
+                })
+                .collect()
+        }
+    }
 }
 
 pub fn excluded_directory(name: &std::ffi::OsStr) -> bool {
@@ -79,7 +98,7 @@ pub fn refresh_index_cancellable(
 ) -> Result<Refresh, String> {
     let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
     if !root.is_dir() {
-        return Err("Vault directory unavailable".into());
+        return Err("Space directory unavailable".into());
     }
     let changed: std::collections::HashSet<_> = changed
         .iter()
@@ -88,7 +107,16 @@ pub fn refresh_index_cancellable(
         .collect();
     let mut report = Refresh::default();
     let mut seen = HashMap::new();
+    // Entries under a folder or file that could not be read are kept as they
+    // were, rather than treated as deleted. An error without a path keeps all.
     let mut complete = true;
+    let mut unknown: Vec<String> = Vec::new();
+    let relative_name = |p: &Path| {
+        p.strip_prefix(root)
+            .ok()
+            .and_then(|r| r.to_str())
+            .map(|r| r.replace('\\', "/"))
+    };
     for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
         e.depth() == 0
             || !e.file_type().is_dir()
@@ -99,10 +127,20 @@ pub fn refresh_index_cancellable(
         }
         let e = match entry {
             Ok(e) => e,
-            Err(e) if e.depth() == 0 => return Err("Cannot enumerate vault".into()),
-            Err(_) => {
-                complete = false;
-                report.warnings.push("Cannot enumerate an entry".into());
+            Err(e) if e.depth() == 0 => return Err("Cannot enumerate space".into()),
+            Err(e) => {
+                match e.path().and_then(relative_name) {
+                    Some(name) => {
+                        report.warnings.push(format!("Cannot read {name}: {e}"));
+                        unknown.push(name);
+                    }
+                    None => {
+                        complete = false;
+                        report
+                            .warnings
+                            .push(format!("Cannot enumerate an entry: {e}"));
+                    }
+                }
                 continue;
             }
         };
@@ -126,10 +164,10 @@ pub fn refresh_index_cancellable(
                 seen.insert(name, stamp);
             }
             None => {
-                complete = false;
                 report
                     .warnings
                     .push(format!("Metadata unavailable: {name}"));
+                unknown.push(name);
             }
         }
     }
@@ -146,8 +184,8 @@ pub fn refresh_index_cancellable(
                 return None;
             }
             let data = if markdown {
-                let bytes = match std::fs::read_to_string(root.join(n)) {
-                    Ok(text) => text,
+                let bytes = match std::fs::read(root.join(n)) {
+                    Ok(raw) => decode(raw),
                     Err(e) => return Some((n, Err(format!("{n}: {e}")))),
                 };
                 if !dirty {
@@ -187,9 +225,15 @@ pub fn refresh_index_cancellable(
         return Err("Indexing canceled".into());
     }
     if complete {
+        let under = |n: &str| {
+            unknown.iter().any(|p| {
+                n.strip_prefix(p.as_str())
+                    .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+            })
+        };
         let old = files.len();
         files.retain(|n, file| {
-            let present = seen.contains_key(n);
+            let present = seen.contains_key(n) || under(n);
             report.media_changed |= !present && file.data.is_none();
             present
         });

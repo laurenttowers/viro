@@ -230,7 +230,17 @@ impl Store {
     pub fn load(&self, name: &str) -> io::Result<Snapshot> {
         let target = self.target(name)?;
         check_entry(fs::symlink_metadata(&target.path)?, false)?;
-        Ok(Snapshot::decode(fs::read_to_string(&target.path)?))
+        let raw = fs::read_to_string(&target.path).map_err(|e| {
+            if e.kind() == ErrorKind::InvalidData {
+                Error::new(
+                    ErrorKind::InvalidData,
+                    "This note uses a legacy encoding. Save a UTF-8 copy to edit it.",
+                )
+            } else {
+                e
+            }
+        })?;
+        Ok(Snapshot::decode(raw))
     }
 
     pub fn create(&self, name: &str, text: &str) -> io::Result<Snapshot> {
@@ -566,9 +576,27 @@ mod tests {
                 "{name}"
             );
         }
-        fs::write(store.root.join("legacy.md"), [0xff, 0xfe]).unwrap();
+        let path = store.root.join("legacy.md");
+        for (bytes, expected) in [
+            (vec![0xff, 0xfe, b'A', 0], "A"),
+            (vec![0x93, b'A', 0x94], "“A”"),
+        ] {
+            fs::write(&path, &bytes).unwrap();
+            let mut files = crate::parse::Files::new();
+            crate::parse::refresh_index(&store.root, &mut files, &[], false).unwrap();
+            assert_eq!(
+                files["legacy.md"].data.as_ref().unwrap().0.source.as_ref(),
+                expected
+            );
+            assert_eq!(
+                store.load("legacy.md").unwrap_err().kind(),
+                ErrorKind::InvalidData
+            );
+            assert_eq!(fs::read(&path).unwrap(), bytes);
+        }
+        fs::write(store.root.join("empty-bom.md"), [0xff, 0xfe]).unwrap();
         assert_eq!(
-            store.load("legacy.md").unwrap_err().kind(),
+            store.load("empty-bom.md").unwrap_err().kind(),
             ErrorKind::InvalidData
         );
     }

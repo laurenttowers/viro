@@ -152,7 +152,7 @@ impl Platform {
             Ok(name)
         })();
         match result {
-            Ok(name) => self.notify(&format!("Saved {name} · Settings → Vault"), false),
+            Ok(name) => self.notify(&format!("Saved {name} · Settings → Space"), false),
             Err(_) => self.notify("Export failed. Check storage access.", true),
         }
     }

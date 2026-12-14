@@ -2,10 +2,10 @@
 
 Copy `examples/plugins/vault-pulse` or `examples/plugins/quick-focus` into either directory. Keep the folder name.
 
-* `<vault>/.viro/plugins/<id>/` applies to this vault and wins ID collisions.
-* `%LOCALAPPDATA%/viro/plugins/<id>/` is available to all vaults. Community installs go here.
+* `<space>/.viro/plugins/<id>/` applies to this space and wins ID collisions.
+* `%LOCALAPPDATA%/viro/plugins/<id>/` is available to all spaces. Community installs go here.
 
-In **Extensions → Installed**, review the permissions and select **Enable**. Grants belong to this profile, vault and source. Viro binds approval to the declared permissions and a SHA-256 digest of the exact manifest, script and optional style bytes. Changes to these files, legacy permissions-only grants and registry updates require explicit approval. Use **Review package** to inspect the code before enabling. Quick Focus shares its session count wherever the same global folder is enabled. Use a vault copy for separate counters. In the palette, run **Vault Pulse: open overview**, or click **Open Vault Pulse** in Installed. Drag the resulting tab like any other view.
+In **Extensions → Installed**, review the permissions and select **Enable**. Grants belong to this profile, space and source. Viro binds approval to the declared permissions and a SHA-256 digest of the exact manifest, script and optional style bytes. Changes to these files, legacy permissions-only grants and registry updates require explicit approval. Use **Review package** to inspect the code before enabling. Quick Focus shares its session count wherever the same global folder is enabled. Use a space copy for separate counters. In the palette, run **Vault Pulse: open overview**, or click **Open Vault Pulse** in Installed. Drag the resulting tab like any other view.
 
 Use **Reload** to retry a failed plugin. Viro watches manifests, scripts and styles. It drops registrations and calls the optional `onunload()` before replacing an active VM. Runtime errors quarantine that plugin and appear in Installed. Settings → Extensions → Safe mode and the **Disable all plugins** palette command stop local plugins without running unload callbacks. Launch with `--safe-mode` to enforce this for the whole session. Open plugin tabs show an unavailable message. Uninstall renames the folder to a sibling `.backup-…` folder, preserving private data. Discovery keeps the two most recent backups per plugin.
 
@@ -72,10 +72,10 @@ Each VM runs in Luau sandbox mode with a 16 MiB allocation ceiling, a 15 ms inte
 | `ui.notify` | `viro.ui.notify(message, is_error)`. The host ignores the severity flag, prefixes the plugin name, suppresses consecutive duplicates and shows up to three messages per ten seconds. |
 | `ui.theme` | Enables validated style overrides while running. |
 | `events.subscribe` | `viro.events.on(name, fn)` registers one handler per event. `graph_ready` passes an empty string, `view_change` the view name, `note_open` the relative path and `search` the query. Note and search payloads are empty without the corresponding read or search permission. |
-| `vault.read` | `viro.vault.active_note()` returns a path or nil. `list_notes()` returns up to 2,000 paths. `read_note(path)` reads up to 256 KiB from an indexed Markdown file inside the canonical vault. `stats()` returns notes, links, attachments and missing counts. |
+| `vault.read` | `viro.vault.active_note()` returns a path or nil. `list_notes()` returns up to 2,000 paths. `read_note(path)` reads up to 256 KiB from an indexed Markdown file inside the canonical space. `stats()` returns notes, links, attachments and missing counts. |
 | `graph.read` | `viro.graph.neighbors(path)`, `backlinks(path)`, `orphans()` return paths. `tags()` returns distinct tags from the first 10,000 tag occurrences. Each list contains at most 1,000 items. |
 | `search.run` | `viro.search.run(query)` runs Viro query syntax against the index, returning up to 200 records with path and title in index order. The scan stops after a 10 ms budget, so results can be partial. |
-| `navigation.open` | `viro.navigation.open_note(path)`, `open_view(name)` and note links. Use your local view ID, `plugin-id:view-id`, or home, graph, library, database or canvas. The retired names health and learning still work and open Home and the graph. Only your own plugin views are available. Navigation is limited to one request per 500 ms and blocked in Extensions and Settings. |
+| `navigation.open` | `viro.navigation.open_note(path)`, `open_view(name)` and note links. Use your local view ID, `plugin-id:view-id`, or home, network, library, collections or board. The legacy names graph, database, canvas, health and learning still work. Only your own plugin views are available. Navigation is limited to one request per 500 ms and blocked in Extensions and Settings. |
 | `storage.private` | `viro.storage.get(key)`, `set(key, value)` and `all()`. Use finite JSON-compatible values and acyclic string-keyed tables or dense arrays. Viro batches changes for 500 ms, writes in the background and flushes on unload. |
 | Always available | `viro.settings.get(key)` returns the validated user value or manifest default for this plugin. |
 
@@ -90,7 +90,7 @@ Return a single table from `render(ctx)`. The context contains `name`, the slot 
 
 ## Community registry and GitHub releases
 
-Opening Viro or Community makes no network request. Set an HTTPS URL in Community and click **Refresh**. The URL starts empty. Use a public host. Redirects must stay on that host. Filtering is local. Viro caches the last successful response and ETag per URL for offline refresh. Registries can list up to 20,000 entries within 8 MiB after decompression. Invalid and duplicate entries are skipped and counted.
+Opening Community makes no network request (Viro itself contacts GitHub only if you turn on update checks). Set an HTTPS URL in Community and click **Refresh**. The URL starts empty. Use a public host. Redirects must stay on that host. Filtering is local. Viro caches the last successful response and ETag per URL for offline refresh. Registries can list up to 20,000 entries within 8 MiB after decompression. Invalid and duplicate entries are skipped and counted.
 
 ```json
 [
@@ -98,7 +98,7 @@ Opening Viro or Community makes no network request. Set an HTTPS URL in Communit
 ]
 ```
 
-Use an owner/repository pair with only ASCII letters, digits, underscores, periods or hyphens per component. Double dots are forbidden. The optional branch defaults to main. To pin release assets, add a `sha256` object to the entry with `manifest.json` and `main.lua` keys and optionally `styles.json`. Each value must be the 64-character hexadecimal SHA-256 of the corresponding release file. Refresh the pins when publishing a new release. A mismatch stops installation before staging. Put `manifest.json` and `versions.json` at the branch root. Each version maps to its minimum Viro version.
+Use an owner/repository pair with only ASCII letters, digits, underscores, periods or hyphens per component. Double dots are forbidden. The optional branch defaults to main. To pin release assets, add a `sha256` object to the entry with `manifest.json` and `main.lua` keys and optionally `styles.json`. Each value must be the 64-character hexadecimal SHA-256 of the corresponding release file. Add `"version"` with the exact release the pins describe: Viro then installs and offers that release, not the newest one in `versions.json`, so the pins never meet a different version. Update `version` and the pins together when publishing a new release. A pinned plugin installed from the registry updates only after **Refresh**, because the pins saved at install time describe the installed release. A mismatch stops installation before staging. Put `manifest.json` and `versions.json` at the branch root. Each version maps to its minimum Viro version.
 
 ```json
 {"1.0.0":"0.1.0","1.1.0":"0.2.0"}

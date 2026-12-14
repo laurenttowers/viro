@@ -51,7 +51,7 @@ fn cancelled_rescan_does_not_commit_a_partial_inventory() {
     let file = root.0.join("Primary.md");
     fs::write(&file, "original").unwrap();
     let mut files = parse::Files::new();
-    parse::refresh(&root.0, &mut files, &[]).unwrap();
+    parse::refresh_index(&root.0, &mut files, &[], false).unwrap();
     fs::write(file, "updated").unwrap();
     let stop = AtomicBool::new(true);
     assert!(parse::refresh_index_cancellable(&root.0, &mut files, &[], true, &stop).is_err());
@@ -119,7 +119,12 @@ fn attachment_edits_skip_graph_rebuild() {
     let mut files = parse::Files::new();
     let path = fixture.0.join("photo.png");
     fs::write(&path, "test").unwrap();
-    assert_eq!(parse::refresh(&fixture.0, &mut files, &[]).unwrap(), 1);
+    assert_eq!(
+        parse::refresh_index(&fixture.0, &mut files, &[], false)
+            .unwrap()
+            .changed,
+        1
+    );
     fs::write(&path, "changed").unwrap();
     let report = parse::refresh_index(&fixture.0, &mut files, &[], false).unwrap();
     assert!(report.media_changed);

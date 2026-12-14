@@ -359,7 +359,7 @@ impl App {
                             .on_hover_text("Drag or type a number. Zero removes the limit.");
                     });
                 });
-                ui.small("Enter 0 for unlimited hops. Graph filters still apply.");
+                ui.small("Enter 0 for unlimited hops. Network filters still apply.");
             });
         // A restored graph configuration or Reset can change the policy with the popup closed.
         if previous_alternative != self.route.alternative || *policy != self.route.policy {

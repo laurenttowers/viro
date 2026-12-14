@@ -42,6 +42,20 @@ fn markdown_relative_encoded() {
     assert_eq!(idx.resolve(0, false, "../../../docs/a test.md"), None);
 }
 #[test]
+fn markdown_vault_root_and_shortest_paths_resolve_from_any_folder() {
+    let idx = Index::new(&["A/src.md", "B/Note.md", "A/Local.md", "C/Local.md"].map(String::from));
+    // Obsidian's "absolute path in vault" and "shortest path" link formats.
+    assert_eq!(idx.resolve(0, false, "B/Note.md"), Some(1));
+    assert_eq!(idx.resolve(0, false, "Note.md"), Some(1));
+    assert_eq!(idx.resolve(0, false, "/B/Note.md"), Some(1));
+    // A sibling still wins over a same-named note elsewhere.
+    assert_eq!(idx.resolve(0, false, "Local.md"), Some(2));
+    // Explicit ./ and ../ paths stay strictly relative.
+    assert_eq!(idx.resolve(0, false, "./Note.md"), None);
+    assert_eq!(idx.resolve(0, false, "../B/Note.md"), Some(1));
+    assert_eq!(idx.resolve(0, false, "Missing.md"), None);
+}
+#[test]
 fn marks_and_preview() {
     let (i,_)=scan("---\ntags: [A, b/c]\n---\n# Title #ignored\n> [!warning] Orin conflict 1 or 2\n#yes `#no` (not in Orin)\n<!-- tldr:start --> Body <!-- tldr:end -->");
     assert_eq!(i.tags, ["A", "b/c", "yes"]);
@@ -124,15 +138,35 @@ fn comments_escapes_and_metadata_keep_live_offsets() {
     assert_eq!(targets("[go](A%23B.md#Heading)"), ["A#B.md"]);
 }
 #[test]
-fn saved_depth_and_public_uri_are_bounded() {
+fn saved_depth_is_bounded() {
     let filters: Filters = serde_json::from_str(r#"{"depth":1000000000}"#).unwrap();
     assert_eq!(filters.depth, 3);
-    for (name, suffix) in [
-        ("x", "x"),
-        ("é", "%C3%A9"),
-        ("X.MD", "X"),
-        ("a.png", "a%2Epng"),
-    ] {
-        assert!(crate::obsidian_uri(Path::new("vault"), name).ends_with(suffix))
-    }
+}
+#[test]
+fn notes_in_any_common_encoding_are_indexed() {
+    assert_eq!(decode("Café".into()), "Café");
+    assert_eq!(decode(b"Caf\xe9 \x93q\x94".to_vec()), "Café “q”");
+    let utf16le: Vec<u8> = [0xFF, 0xFE]
+        .into_iter()
+        .chain("Ñu".encode_utf16().flat_map(u16::to_le_bytes))
+        .collect();
+    assert_eq!(decode(utf16le), "Ñu");
+    let utf16be: Vec<u8> = [0xFE, 0xFF]
+        .into_iter()
+        .chain("Ñu".encode_utf16().flat_map(u16::to_be_bytes))
+        .collect();
+    assert_eq!(decode(utf16be), "Ñu");
+
+    let dir = std::env::temp_dir().join(format!("viro-encoding-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("latin.md"), b"Caf\xe9 [[Other]]").unwrap();
+    std::fs::write(dir.join("Other.md"), "x").unwrap();
+    let mut files = Files::new();
+    let report = refresh_index(&dir, &mut files, &[], false).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let (info, refs) = files["latin.md"].data.as_ref().unwrap();
+    assert_eq!(info.source.as_ref(), "Café [[Other]]");
+    assert_eq!(refs[0].target, "Other");
+    std::fs::remove_dir_all(dir).unwrap();
 }

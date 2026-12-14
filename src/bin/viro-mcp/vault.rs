@@ -1,5 +1,8 @@
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::{
+    path::PathBuf,
+    time::{Duration, Instant},
+};
 use viro::{
     graph::{filters::score, Graph, Kind, Node},
     obsidian_uri,
@@ -10,6 +13,19 @@ pub struct Vault {
     root: PathBuf,
     files: Files,
     graph: Graph,
+    /// When file contents were last compared, not just timestamps.
+    verified: Option<Instant>,
+    verify_every: Duration,
+}
+/// Timestamps catch normal edits; contents are re-read now and then to catch
+/// tools that restore a file's modification time. `VIRO_MCP_VERIFY_SECONDS`
+/// overrides the interval; 0 re-reads on every call.
+fn verify_every() -> Duration {
+    let seconds = std::env::var("VIRO_MCP_VERIFY_SECONDS")
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(300);
+    Duration::from_secs(seconds)
 }
 
 fn summary(n: &Node) -> Value {
@@ -23,13 +39,23 @@ impl Vault {
             root,
             files: Files::new(),
             graph: Graph::default(),
+            verified: None,
+            verify_every: verify_every(),
         }
     }
 
     // Only the launch argument selects a folder. Tool inputs are matched against
     // indexed keys, never opened as filesystem paths.
     pub fn refresh(&mut self) -> Result<usize, String> {
-        let report = refresh_index(&self.root, &mut self.files, &[], true)?;
+        // Each tool call refreshes, so a full content read on every call
+        // costs about a second on a 20k-note vault.
+        let verify = self
+            .verified
+            .is_none_or(|t| t.elapsed() >= self.verify_every);
+        let report = refresh_index(&self.root, &mut self.files, &[], verify)?;
+        if verify {
+            self.verified = Some(Instant::now());
+        }
         if report.changed > 0 {
             self.graph = Graph::build(&self.files);
         }
@@ -87,7 +113,7 @@ impl Vault {
             return Err(if choices.is_empty() {
                 json!({"error":"Note not found. Use search_notes for title or path suggestions."})
             } else {
-                json!({"error":"Ambiguous note. Retry with a complete vault-relative path including .md.",
+                json!({"error":"Ambiguous note. Retry with a complete space-relative path including .md.",
                 "candidates":choices.iter().map(|(_,n)|&n.path).collect::<Vec<_>>()})
             });
         };

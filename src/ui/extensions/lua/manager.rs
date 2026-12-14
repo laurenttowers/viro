@@ -84,7 +84,7 @@ impl App {
                             m.version,
                             m.author,
                             if p.scope.starts_with("0:") {
-                                "Vault"
+                                "Space"
                             } else {
                                 "Global"
                             }
@@ -95,7 +95,7 @@ impl App {
                     let grants = &mut self.ws.extensions.grants;
 
                     if p.scope.starts_with("0:") {
-                        ui.colored_label(tokens().warning, RichText::new("Vault").strong());
+                        ui.colored_label(tokens().warning, RichText::new("Space").strong());
                     }
                     if p.shadow {
                         ui.colored_label(tokens().warning, "Shadows a global plugin with this ID");
@@ -289,7 +289,21 @@ impl App {
                     ))
                 }
                 if ui.button("Check updates").clicked() {
-                    req = Some(Request::Check(sources.iter().copied().cloned().collect()))
+                    // Prefer the loaded registry's entry: its pins and version
+                    // are newer than the ones saved at install time.
+                    req = Some(Request::Check(
+                        sources
+                            .iter()
+                            .map(|s| {
+                                remote
+                                    .entries
+                                    .iter()
+                                    .find(|r| r.id == s.id && r.repo == s.repo)
+                                    .unwrap_or(s)
+                                    .clone()
+                            })
+                            .collect(),
+                    ))
                 }
             });
 
@@ -305,6 +319,7 @@ impl App {
                         None,
                         None,
                         root.clone(),
+                        None,
                         None,
                         None,
                     ))
@@ -370,18 +385,28 @@ impl App {
                             )
                             .clicked()
                         {
+                            // Pins and their version always travel together. Saved
+                            // pins only describe the installed release, so they
+                            // block an update until the registry is refreshed.
+                            let (sha256, pinned) = match remote
+                                .entries
+                                .iter()
+                                .find(|entry| entry.id == e.id && entry.repo == e.repo)
+                            {
+                                Some(entry) => (entry.sha256.clone(), entry.version.clone()),
+                                None => (
+                                    e.sha256.clone(),
+                                    e.version.clone().or_else(|| current.cloned()),
+                                ),
+                            };
                             req = Some(Request::Install(
                                 e.repo.clone(),
                                 e.branch.clone(),
                                 Some(e.id.clone()),
                                 root.clone(),
                                 current.cloned(),
-                                remote
-                                    .entries
-                                    .iter()
-                                    .find(|entry| entry.id == e.id && entry.repo == e.repo)
-                                    .and_then(|entry| entry.sha256.clone())
-                                    .or_else(|| e.sha256.clone()),
+                                sha256,
+                                pinned,
                             ))
                         }
                     })
@@ -389,7 +414,7 @@ impl App {
             }
         });
         if let Some(r) = req {
-            if let Request::Install(_, _, Some(id), _, Some(_), _) = &r {
+            if let Request::Install(_, _, Some(id), _, Some(_), _, _) = &r {
                 self.lua.plugins.remove(id);
                 self.lua.theme.set(None);
                 self.lua.initialized = false;

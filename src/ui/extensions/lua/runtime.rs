@@ -200,7 +200,7 @@ fn note_path(s: &Snapshot, path: &str) -> Result<PathBuf> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
     {
-        return Err("outside vault".into());
+        return Err("outside space".into());
     }
     Ok(file)
 }
@@ -502,8 +502,8 @@ impl Vm {
                 let name = bounded(name)?;
                 let target = match name.as_str() {
                     "extensions" | "settings" => return Err(E::runtime("protected view")),
-                    "home" | "graph" | "library" | "database" | "canvas" | "health"
-                    | "learning" => name,
+                    "home" | "network" | "graph" | "library" | "collections" | "database"
+                    | "board" | "canvas" | "health" | "learning" => name,
                     _ if h.views.contains_key(&name) => format!("{}:{name}", h.package.manifest.id),
                     _ if name.split_once(':').is_some_and(|(id, k)| {
                         id == h.package.manifest.id && h.views.contains_key(k)

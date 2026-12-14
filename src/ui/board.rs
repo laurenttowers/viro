@@ -88,7 +88,7 @@ impl Board {
     fn import(&mut self, bytes: &[u8], g: &Graph) -> Result<(), String> {
         let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = std::collections::HashMap::new();
-        for node in json["nodes"].as_array().ok_or("No Canvas nodes")? {
+        for node in json["nodes"].as_array().ok_or("No valid nodes in file")? {
             let Some(id) = node["id"].as_str() else {
                 continue;
             };
@@ -339,7 +339,7 @@ impl App {
                     ui.spacing_mut().item_spacing.x = 2.;
                     let add = ui
                         .button("Add")
-                        .on_hover_text("Add note, group or Canvas file");
+                        .on_hover_text("Add note, group or .canvas file");
                     Popup::menu(&add)
                         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                         .show(|ui| {
@@ -425,7 +425,7 @@ impl App {
         });
         if import {
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Canvas", &["canvas"])
+                .add_filter("JSON Canvas", &["canvas"])
                 .pick_file()
             {
                 let result = p
@@ -439,7 +439,7 @@ impl App {
                             && p.metadata().is_ok_and(|m| m.len() < 16_000_000)
                     })
                     .ok_or_else(|| {
-                        "Select a local .canvas file in this vault (under 16 MB)".to_string()
+                        "Select a local .canvas file in this space (under 16 MB)".to_string()
                     })
                     .and_then(|p| std::fs::read(p).map_err(|e| e.to_string()))
                     .and_then(|bytes| b.import(&bytes, &g));
@@ -487,7 +487,7 @@ impl App {
             p.text(
                 rect.center() - vec2(0., 14.),
                 Align2::CENTER_CENTER,
-                "Start a canvas",
+                "Start a board",
                 semibold(18.),
                 tokens().text,
             );
@@ -571,7 +571,7 @@ impl App {
                         b.edges.retain(|&(a, d)| a != i && d != i);
                         ui.close()
                     }
-                    if ui.button("Remove from canvas").clicked() {
+                    if ui.button("Remove from board").clicked() {
                         remove = Some(i);
                         ui.close()
                     }

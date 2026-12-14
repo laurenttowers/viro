@@ -612,7 +612,7 @@ impl Page<'_> {
                                     );
                                 });
                                 ui.weak(
-                                    "Check the link in the source note or refresh the vault index.",
+                                    "Check the link in the source note or refresh the space index.",
                                 );
                             });
                     }

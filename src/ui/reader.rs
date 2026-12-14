@@ -1053,7 +1053,7 @@ impl App {
                     ui.close();
                 }
                 ui.collapsing("Personal annotation", |ui| {
-                    ui.small("Private to this workspace. Stored outside Markdown.");
+                    ui.small("Private to this space. Stored outside Markdown.");
                     let note = self.ws.annotations.entry(path.clone()).or_default();
                     ui.add(
                         TextEdit::multiline(note)

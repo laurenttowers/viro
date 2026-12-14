@@ -84,6 +84,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
         let mut healthy = registered;
         while !stop.load(Ordering::Relaxed) {
             let mut update = Update::default();
+            let mut partial = false;
             match parse::refresh_index_cancellable(&root, &mut files, &changed, verify, &stop) {
                 Ok(report) => {
                     if stop.load(Ordering::Relaxed) {
@@ -95,6 +96,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                     }
                     update.media_changed = report.media_changed;
                     if let Some(w) = report.warnings.first() {
+                        partial = true;
                         update.error =
                             format!("Incomplete index ({} warnings): {w}", report.warnings.len())
                     }
@@ -104,14 +106,19 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
-            let retry = !update.error.is_empty();
+            // A failed pass retries quickly. Warnings (an unreadable file or
+            // folder) are usually lasting, so those retry slowly; a change to
+            // the file still triggers a pass at once.
+            let retry = !update.error.is_empty() && !partial;
             if !healthy {
                 if !update.error.is_empty() {
                     update.error.push_str(" · ");
                 }
                 update.error.push_str("Watch unavailable. Retry indexing.");
             }
-            status.0.store(healthy && !retry, Ordering::Relaxed);
+            status
+                .0
+                .store(healthy && !retry && !partial, Ordering::Relaxed);
             {
                 let mut slot = latest.lock().unwrap();
                 if let Some(previous) = slot.take() {
@@ -138,7 +145,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                     break;
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d)
-                    || (retry && start.elapsed() >= backoff)
+                    || ((retry || partial) && start.elapsed() >= backoff)
                 {
                     break;
                 }
@@ -167,8 +174,9 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                             paths.insert(path);
                             deadline.get_or_insert_with(|| Instant::now() + MAX_BATCH);
                         }
+                        // A large batch (a git checkout) is flushed early; the
+                        // paths are marked changed, so timestamps suffice.
                         if paths.len() >= 4096 {
-                            verify = true;
                             break;
                         }
                     }
@@ -182,8 +190,9 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                     Err(_) => {}
                 }
             }
-            backoff = if retry && paths.is_empty() {
-                (backoff * 2).min(Duration::from_secs(30))
+            backoff = if (retry || partial) && paths.is_empty() {
+                let cap = if retry { 30 } else { 600 };
+                (backoff * 2).min(Duration::from_secs(cap))
             } else {
                 QUIET
             };

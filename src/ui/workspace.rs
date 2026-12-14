@@ -81,8 +81,16 @@ impl Place {
                 .unwrap_or_default()
                 .trim_end_matches(".md")
                 .to_owned()
-        } else if self.view == View::Graph && self.local {
-            "Local graph".into()
+        } else if self.view == View::Graph {
+            if self.local {
+                "Map".into()
+            } else {
+                "Network".into()
+            }
+        } else if self.view == View::Database {
+            "Collections".into()
+        } else if self.view == View::Canvas {
+            "Board".into()
         } else {
             format!("{:?}", self.view)
         }
@@ -102,10 +110,14 @@ fn recovery_keeps_old_layouts_and_rejects_future_data() {
         r#"{"schema_version":2}"#,
         r#"{"appearance":{"spacing":99}}"#,
         r#"{"dashboard":{"columns":0}}"#,
-        r#"{"keys":{"overrides":{"home":"Ctrl+O"}}}"#,
     ] {
         assert!(Workspace::decode(raw.as_bytes()).is_err(), "{raw}");
     }
+    // A shortcut that now collides with a default is dropped, not fatal.
+    let (w, repaired) =
+        Workspace::decode_repaired(br#"{"keys":{"overrides":{"home":"Ctrl+O"}}}"#).unwrap();
+    assert!(w.keys.valid());
+    assert_eq!(repaired, ["conflicting keyboard shortcuts"]);
 }
 #[test]
 fn legacy_workspace_with_removed_views_widgets_and_settings_still_decodes() {
@@ -302,27 +314,72 @@ impl std::ops::DerefMut for Workspace {
     }
 }
 impl Workspace {
+    #[cfg(test)]
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
+        Self::decode_repaired(bytes).map(|(w, _)| w)
+    }
+    /// Decodes a saved workspace, resetting the settings that no longer pass
+    /// this build's checks instead of rejecting the whole file, so an update
+    /// that adds a default shortcut or tightens a range keeps the user's tabs,
+    /// bookmarks and Canvas. Returns what was reset. Only a newer schema or a
+    /// broken current layout still fails.
+    pub fn decode_repaired(bytes: &[u8]) -> Result<(Self, Vec<&'static str>), String> {
         let mut w: Self = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if w.schema_version.is_some_and(|v| !matches!(v, 1 | 2))
             || (w.schema_version == Some(2)
                 && w.tabs.iter().any(|t| t.id == dock::TabId::default()))
-            || w.scale.is_some_and(|v| !(0.75..=2.).contains(&v))
-            || w.delay.is_some_and(|v| !(0.0..=1.5).contains(&v))
-            || !w.prefs.valid()
-            || w.presentation.values().any(|p| !p.valid())
-            || !w.extensions.valid()
-            || !w.keys.valid()
-            || !std::iter::once(&w.layout)
-                .chain(w.layouts.values())
-                .chain(w.previous_session.iter())
-                .chain(w.previous_layout.iter())
-                .all(LayoutState::valid)
+            || !w.layout.valid()
         {
-            return Err("Invalid or unsupported workspace".into());
+            return Err("Invalid or unsupported layout".into());
+        }
+        let mut repaired = Vec::new();
+        if let Some(v) = w.scale {
+            let fixed = if v.is_finite() { v.clamp(0.75, 2.) } else { 1. };
+            if fixed != v {
+                w.scale = Some(fixed);
+                repaired.push("interface scale");
+            }
+        }
+        if let Some(v) = w.delay {
+            let fixed = if v.is_finite() {
+                v.clamp(0., 1.5)
+            } else {
+                0.15
+            };
+            if fixed != v {
+                w.delay = Some(fixed);
+                repaired.push("tooltip delay");
+            }
+        }
+        if !w.prefs.valid() {
+            w.prefs = Default::default();
+            repaired.push("reading preferences");
+        }
+        let before = w.presentation.len();
+        w.presentation.retain(|_, p| p.valid());
+        if w.presentation.len() != before {
+            repaired.push("per-note presentation");
+        }
+        if !w.extensions.valid() {
+            w.extensions = Default::default();
+            repaired.push("JSON extensions and plugin settings");
+        }
+        if w.keys.repair() {
+            repaired.push("conflicting keyboard shortcuts");
+        }
+        let before = w.layouts.len();
+        w.layouts.retain(|_, l| l.valid());
+        if w.layouts.len() != before {
+            repaired.push("named layouts");
+        }
+        if w.previous_session.as_ref().is_some_and(|l| !l.valid()) {
+            w.previous_session = None;
+        }
+        if w.previous_layout.as_ref().is_some_and(|l| !l.valid()) {
+            w.previous_layout = None;
         }
         w.fix();
-        Ok(w)
+        Ok((w, repaired))
     }
     pub fn current(&self) -> &Tab {
         &self.tabs[self.active]
@@ -442,7 +499,7 @@ type Template = (&'static str, View, Option<View>, bool, bool);
 const TEMPLATES: [Template; 6] = [
     ("Reading", View::Note, None, false, true),
     ("Research", View::Note, Some(View::Graph), true, false),
-    ("Graph exploration", View::Graph, None, true, true),
+    ("Network exploration", View::Graph, None, true, true),
     (
         "Programming reference",
         View::Note,
@@ -551,7 +608,7 @@ impl App {
                         Ok(data) if data.valid() => next = Some(data.layout),
                         _ => self
                             .platform
-                            .notify("Invalid layout. The current workspace was preserved.", true),
+                            .notify("Invalid layout. The current layout was preserved.", true),
                     }
                 }
             }
@@ -798,6 +855,21 @@ fn every_template_restores_and_falls_back_without_a_recent_note() {
         assert_eq!((restored.left, restored.right), (left, right));
         assert!(restored.dock.valid());
     }
+}
+
+#[test]
+fn out_of_range_settings_are_reset_instead_of_losing_the_workspace() {
+    let mut raw: serde_json::Value =
+        serde_json::from_slice(include_bytes!("../../tests/fixtures/schema1-split.json")).unwrap();
+    raw["scale"] = 9.0.into();
+    raw["delay"] = (-3.0).into();
+    let (w, repaired) = Workspace::decode_repaired(raw.to_string().as_bytes()).unwrap();
+    assert_eq!(w.scale, Some(2.));
+    assert_eq!(w.delay, Some(0.));
+    assert_eq!(repaired, ["interface scale", "tooltip delay"]);
+    assert_eq!(w.tabs.len(), 2, "tabs survive the repair");
+    raw["schema_version"] = 99.into();
+    assert!(Workspace::decode_repaired(raw.to_string().as_bytes()).is_err());
 }
 
 #[cfg(test)]

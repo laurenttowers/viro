@@ -44,6 +44,11 @@ pub(super) struct Entry {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<Pins>,
+    /// The exact release `sha256` describes. With both set, Viro installs that
+    /// release rather than the newest one in the author's `versions.json`, so
+    /// the pins can never be checked against a different version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
     #[serde(default)]
     pub digest: String,
     #[serde(skip)]
@@ -101,24 +106,44 @@ impl Entry {
 pub(super) fn parse(raw: &str) -> Result<Vec<Entry>> {
     Ok(catalog::parse(raw.as_bytes())?.0.entries)
 }
-pub(super) fn newest(raw: &str) -> Result<Version> {
+/// The releases in a `versions.json` that this build of Viro can run.
+fn compatible(raw: &str) -> Result<Vec<Version>> {
     let host = Version::parse(env!("CARGO_PKG_VERSION"))?;
     let versions: BTreeMap<Version, Version> = serde_json::from_str(raw)?;
-    versions
+    Ok(versions
         .into_iter()
         .filter(|(_, min)| !min.cmp_precedence(&host).is_gt())
         .map(|(v, _)| v)
+        .collect())
+}
+pub(super) fn newest(raw: &str) -> Result<Version> {
+    compatible(raw)?
+        .into_iter()
         .max_by(Version::cmp_precedence)
         .ok_or_else(|| "no compatible release".into())
 }
-fn latest(client: &Client, repository: &str, branch: &str) -> Result<Version> {
+/// Picks the release to install: the pinned one when the registry pins an
+/// exact version (it must still be listed as compatible), else the newest.
+pub(super) fn choose(raw: &str, pinned: Option<&Version>) -> Result<Version> {
+    match pinned {
+        Some(v) => compatible(raw)?
+            .into_iter()
+            .find(|c| c.cmp_precedence(v).is_eq())
+            .ok_or_else(|| format!("pinned release {v} is missing or needs a newer Viro").into()),
+        None => newest(raw),
+    }
+}
+fn versions(client: &Client, repository: &str, branch: &str) -> Result<String> {
     if !repo(repository) || !segment(branch) {
         return Err("invalid repository or branch".into());
     }
-    newest(&client.required(
+    client.required(
         &format!("https://raw.githubusercontent.com/{repository}/{branch}/versions.json"),
         DATA,
-    )?)
+    )
+}
+fn latest(client: &Client, repository: &str, branch: &str) -> Result<Version> {
+    newest(&versions(client, repository, branch)?)
 }
 pub(super) enum Request {
     Refresh(String, PathBuf),
@@ -130,6 +155,8 @@ pub(super) enum Request {
         PathBuf,
         Option<Version>,
         Option<Pins>,
+        // The exact release the pins describe.
+        Option<Version>,
     ),
 }
 #[derive(Default)]
@@ -167,15 +194,16 @@ impl Request {
                                         .iter()
                                         .take_while(|_| !cancel.load(Ordering::Acquire))
                                         .map(|e| {
-                                            (
-                                                e.id.clone(),
-                                                latest(
+                                            // A pinned registry entry names its release.
+                                            let found = match (&e.sha256, &e.version) {
+                                                (Some(_), Some(v)) => Ok(v.clone()),
+                                                _ => latest(
                                                     client,
                                                     &e.repo,
                                                     e.branch.as_deref().unwrap_or("main"),
-                                                )
-                                                .map_err(|e| e.to_string()),
-                                            )
+                                                ),
+                                            };
+                                            (e.id.clone(), found.map_err(|e| e.to_string()))
                                         })
                                         .collect::<Vec<_>>()
                                 })?,
@@ -189,13 +217,19 @@ impl Request {
                 })?;
                 Ok(Reply::Versions(versions))
             }
-            Self::Install(repository, branch, expected, root, previous, sha256) => {
-                let version = latest(&client, &repository, branch.as_deref().unwrap_or("main"))?;
+            Self::Install(repository, branch, expected, root, previous, sha256, pinned) => {
+                let raw = versions(&client, &repository, branch.as_deref().unwrap_or("main"))?;
+                // Pins describe one release; never check them against another.
+                let version = choose(&raw, sha256.as_ref().and(pinned.as_ref()))?;
                 if previous
                     .as_ref()
                     .is_some_and(|v| !version.cmp_precedence(v).is_gt())
                 {
-                    return Err("already up to date".into());
+                    return Err(if sha256.is_some() {
+                        "no newer pinned release; refresh the Community registry".into()
+                    } else {
+                        "already up to date".into()
+                    });
                 }
                 // The default branch can describe a newer, incompatible release.
                 // Pin identity there, then validate compatibility against the selected asset.
@@ -233,6 +267,7 @@ impl Request {
                     repo: repository,
                     branch,
                     sha256,
+                    version: Some(version.clone()),
                     digest: String::new(),
                     haystack: String::new(),
                 };
@@ -394,6 +429,7 @@ fn staged_install_preserves_data_and_rejects_broken_updates() {
             repo: "owner/repo".into(),
             branch: None,
             sha256: None,
+            version: None,
             digest: String::new(),
             haystack: String::new(),
         },
@@ -471,7 +507,7 @@ impl Community {
         }
         self.message.clear();
         self.updating = match &req {
-            Request::Install(_, _, id, _, Some(_), _) => id.clone(),
+            Request::Install(_, _, id, _, Some(_), _, _) => id.clone(),
             _ => None,
         };
         match NetJob::new(move |cancel| {

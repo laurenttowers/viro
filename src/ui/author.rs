@@ -982,7 +982,7 @@ mod tests {
         let base = store
             .create("Sample.md", "#research\n- [ ] Trace a line")
             .unwrap();
-        crate::parse::refresh(&root, &mut files, &[]).unwrap();
+        crate::parse::refresh_index(&root, &mut files, &[], false).unwrap();
         let matches = |g: &Graph| {
             search::color_matches(g, "tag:research task-todo:trace")
                 .unwrap()
@@ -997,7 +997,7 @@ mod tests {
                 "#research\n- [x] Trace a line\n[[Origin]]",
             )
             .unwrap();
-        crate::parse::refresh(&root, &mut files, &[root.join("Sample.md")]).unwrap();
+        crate::parse::refresh_index(&root, &mut files, &[root.join("Sample.md")], false).unwrap();
         let g = Graph::build(&files);
         assert!(!matches(&g));
         assert_eq!(g.nodes[0].incoming, vec![1]);

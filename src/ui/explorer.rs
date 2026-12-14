@@ -107,14 +107,14 @@ impl App {
             "Open",
             "Open in new tab",
             "Open beside",
-            "Local graph",
+            "Map",
             "Find connection",
             "Bookmark",
             "Copy title",
             "Copy relative path",
             "Copy wikilink",
             "Reveal in Explorer",
-            "Add to canvas",
+            "Add to board",
         ]
         .iter()
         .enumerate()
@@ -533,11 +533,12 @@ impl App {
                         ui.close();
                     }
                     if self.ws.view() == View::Graph
-                        && nav_row(ui, Icon::Graph, "Save graph settings", "", false, 28.).clicked()
+                        && nav_row(ui, Icon::Graph, "Save network settings", "", false, 28.)
+                            .clicked()
                     {
                         self.capture();
                         self.ws.bookmarks.push(Bookmark {
-                            name: "Graph".into(),
+                            name: "Network".into(),
                             page: self.ws.current().page.clone(),
                             graph: Some((self.ws.graph.clone(), self.filters.clone())),
                             ..Default::default()

@@ -24,6 +24,7 @@ mod graph_controls;
 mod graph_tools;
 mod settings;
 mod shell;
+pub(crate) mod update;
 mod workspace;
 use workspace::*;
 mod canvas;
@@ -46,6 +47,7 @@ use std::{path::PathBuf, sync::Arc};
 pub struct App {
     author: author::Desk,
     folio: folio::Folio,
+    update: update::Updater,
     lua: extensions::lua::Engine,
     platform: platform::Platform,
     pending_root: Option<PathBuf>,
@@ -119,6 +121,22 @@ impl App {
         Self::open(root, ctx, Default::default(), false)
     }
     pub fn open(root: PathBuf, ctx: &Context, profile: cache::Profile, safe: bool) -> Self {
+        let update = if cfg!(test) {
+            Default::default()
+        } else {
+            update::Updater::start(ctx)
+        };
+        Self::open_with(root, ctx, profile, safe, update)
+    }
+    /// Opens a vault, keeping the update state of the window it replaces.
+    fn open_with(
+        root: PathBuf,
+        ctx: &Context,
+        profile: cache::Profile,
+        safe: bool,
+        mut update: update::Updater,
+    ) -> Self {
+        update.relaunch_with(&root, profile.name(), safe);
         theme::install(ctx);
         let (writer, last_saved, storage_error) = if cfg!(test) {
             (None, None, String::new())
@@ -134,16 +152,28 @@ impl App {
                 }
             }
         };
-        let parsed = last_saved.as_deref().map(Workspace::decode).transpose();
+        let parsed = last_saved
+            .as_deref()
+            .map(Workspace::decode_repaired)
+            .transpose();
         let restore_error = parsed.is_err();
         let last_saved = last_saved.unwrap_or_default();
-        let mut ws = parsed.unwrap_or_default().unwrap_or_default();
+        let (mut ws, repaired) = parsed.unwrap_or_default().unwrap_or_default();
         if last_saved.is_empty() && !cfg!(test) {
             ws.tabs[0].page.view = View::Library;
             ws.section = 0;
             ws.right = false;
         }
         let mut platform = platform::Platform::new(&ws.extensions, profile, safe);
+        if !repaired.is_empty() {
+            platform.notify(
+                &format!(
+                    "Reset settings this version can't use: {}",
+                    repaired.join(", ")
+                ),
+                true,
+            );
+        }
         if !cfg!(test) {
             platform.catalog = catalog::Editor::open(&root, writer.is_some() && !restore_error);
         }
@@ -184,6 +214,7 @@ impl App {
         Self {
             author: author::Desk::open(&root, writer.is_some() && !restore_error),
             folio: Default::default(),
+            update,
             lua: Default::default(),
             platform,
             pending_root: None,
@@ -377,12 +408,12 @@ impl Drop for App {
     fn drop(&mut self) {
         if self.writer.is_some() && !self.restore_error {
             if self.save_session().is_err() {
-                eprintln!("Viro could not save the workspace");
+                eprintln!("Viro could not save the layout");
             }
             if self.worker.is_some()
                 && cache::save(&self.root, &self.platform.profile, self.saved()).is_err()
             {
-                eprintln!("Viro could not save graph positions");
+                eprintln!("Viro could not save network positions");
             }
         }
     }
@@ -408,9 +439,10 @@ impl eframe::App for App {
                 ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 440.));
                 ui.heading("Changes could not be saved");
                 ui.colored_label(tokens().warning, &self.save_error);
-                ui.label("The previous workspace is intact. Check storage before retrying.");
+                ui.label("The previous layout is intact. Check storage before retrying.");
                 if ui.button("Keep working").clicked() {
                     self.platform.close_failed = false;
+                    *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 }
                 if ui.button("Retry and close").clicked() {
                     self.platform.close_failed = false;
@@ -434,8 +466,8 @@ impl eframe::App for App {
             switch_ready = false;
             let confirm = Modal::new(Id::new("catalog-switch")).show(ctx, |ui| {
                 ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 420.));
-                ui.heading("Save changes to the vault catalog?");
-                ui.label("Switching workspaces will discard unsaved catalog edits.");
+                ui.heading("Save changes to the space catalog?");
+                ui.label("Switching spaces will discard unsaved catalog edits.");
                 if ui.button("Save and continue").clicked() {
                     match self.platform.catalog.save() {
                         Ok(()) => switch_ready = true,
@@ -469,7 +501,10 @@ impl eframe::App for App {
                         reader::invalidate_media(ctx);
                         ctx.memory_mut(|m| m.data.clear());
                         self.author.release();
-                        *self = Self::open(root, ctx, profile, self.platform.host.forced_safe)
+                        // Keep the update state across vault and profile switches.
+                        let update = std::mem::take(&mut self.update);
+                        let safe = self.platform.host.forced_safe;
+                        *self = Self::open_with(root, ctx, profile, safe, update);
                     }
                 }
             }
@@ -482,6 +517,7 @@ impl eframe::App for App {
             self.platform.notify("Focus session complete", false);
         }
         self.platform.overlays(ctx, &self.ws);
+        self.update.bar(ctx);
         self.poll_search(ctx);
         self.poll_records_export(ctx);
         if self.route.poll(ctx) {

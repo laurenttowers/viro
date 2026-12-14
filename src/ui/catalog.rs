@@ -178,7 +178,7 @@ impl Editor {
             }) {
                 return Err("This folder is already in the catalog.");
             }
-            return Err("check profile names and vault labels");
+            return Err("check profile names and space labels");
         }
         let _writer = cache::acquire(self.file.clone())
             .map_err(|_| "another window is saving the catalog")?;
@@ -198,8 +198,8 @@ impl Editor {
 impl App {
     pub(super) fn vault_catalog(&mut self, ui: &mut Ui) {
         ui.separator();
-        ui.heading("Vaults");
-        ui.small("Global · Recent folders, favorite vaults and startup preferences");
+        ui.heading("Spaces");
+        ui.small("Global · Recent folders, favorite spaces and startup preferences");
         let editor = &mut self.platform.catalog;
         if let Some(error) = editor.error {
             ui.colored_label(tokens().warning, error);

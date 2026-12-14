@@ -358,6 +358,16 @@ fn registry_and_release_validation() {
         "1.10.0"
     );
     assert!(registry::newest(r#"{"1.0.0":"1.0.0"}"#).is_err());
+    // Pinned registry entries install exactly their release, if compatible.
+    let raw = r#"{"2.0.0":"0.1.0","1.9.0":"0.1.0","3.0.0":"99.0.0"}"#;
+    let v = |s| Version::parse(s).unwrap();
+    assert_eq!(
+        registry::choose(raw, Some(&v("1.9.0"))).unwrap(),
+        v("1.9.0")
+    );
+    assert_eq!(registry::choose(raw, None).unwrap(), v("2.0.0"));
+    assert!(registry::choose(raw, Some(&v("3.0.0"))).is_err());
+    assert!(registry::choose(raw, Some(&v("1.8.0"))).is_err());
 }
 fn approve(app: &mut App, dir: &Path, id: &str) {
     app.ws
@@ -754,7 +764,7 @@ fn vault_collision_warns_and_cannot_inherit_global_grant() {
     engine.discover(&roots, &settings, false, &vault.snapshot());
     assert_eq!(
         engine.errors,
-        ["Vault plugin quick-focus shadows global plugin"]
+        ["Space plugin quick-focus shadows global plugin"]
     );
     let p = &engine.plugins["quick-focus"];
     assert!(p.shadow && p.vm.is_none());

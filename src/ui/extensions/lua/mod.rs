@@ -315,7 +315,7 @@ impl Engine {
                     if index > 0 && dir.is_dir() {
                         vault.shadow = true;
                         self.errors
-                            .push(format!("Vault plugin {name} shadows global plugin"))
+                            .push(format!("Space plugin {name} shadows global plugin"))
                     }
                     continue;
                 }
@@ -626,10 +626,10 @@ impl App {
                     let view = match name.as_str() {
                         // Retired views stay valid names for older plugins.
                         "home" | "health" => View::Home,
-                        "graph" | "learning" => View::Graph,
+                        "network" | "graph" | "learning" => View::Graph,
                         "library" => View::Library,
-                        "database" => View::Database,
-                        "canvas" => View::Canvas,
+                        "collections" | "database" => View::Database,
+                        "board" | "canvas" => View::Canvas,
 
                         _ => {
                             if self.plugin_view(&name).is_some() {

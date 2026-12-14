@@ -401,7 +401,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             page_mark(ui, if db { Icon::Database } else { Icon::Library });
             ui.label(
-                RichText::new(if db { "Database" } else { "Library" })
+                RichText::new(if db { "Collections" } else { "Library" })
                     .font(semibold(26.))
                     .color(tokens().text),
             );
@@ -415,7 +415,7 @@ impl App {
             let label = saved.unwrap_or("Saved views");
             let r = ui
                 .add(Button::new(label).truncate().min_size(vec2(56., 28.)))
-                .on_hover_text("Library and Database share filters and saved views. Database always shows a table.");
+                .on_hover_text("Library and Collections share filters and saved views. Collections always shows a table.");
             Popup::menu(&r)
                 .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
                 .show(|ui| {

@@ -93,7 +93,7 @@ impl Action {
             Self::SaveNote => "Save this Markdown file to disk",
             Self::Connections => "Explore incoming and outgoing links by name",
             Self::Open => "Browse indexed titles, paths and aliases",
-            Self::Search => "Search the visible vault with structured queries",
+            Self::Search => "Search the visible space with structured queries",
             Self::NewTab => "Add a Library tab in this group",
             Self::CloseTab => "Close the current unpinned tab",
             Self::Reopen => "Restore the most recently closed tab",
@@ -101,7 +101,7 @@ impl Action {
             Self::Previous => "Move backward through open tabs",
             Self::Bookmark => "Save the current location and view",
             Self::Global => "Explore the entire link network",
-            Self::Local => "Explore links around the selected note",
+            Self::Local => "Explore the local map around the selected note",
             Self::Settings => "Manage Viro preferences",
             Self::SplitVertical => "Open another pane to the right",
             Self::SplitHorizontal => "Open another pane below",
@@ -112,12 +112,12 @@ impl Action {
             Self::Database => "Explore records and their metadata",
             Self::Canvas => "Arrange notes on a private board",
             Self::Random => "Pick one indexed Markdown note",
-            Self::Rebuild => "Read the vault again from disk",
-            Self::Fit => "Frame the visible graph",
+            Self::Rebuild => "Read the space again from disk",
+            Self::Fit => "Frame the visible network",
             Self::Freeze => "Pause or resume the force simulation",
             Self::Zen => "Hide navigation and toolbars",
             Self::Find => "Locate text in the current note",
-            Self::Layouts => "Manage saved workspaces and templates",
+            Self::Layouts => "Manage saved layouts and templates",
             Self::Recent => "Choose a recently visited note",
             Self::Fullscreen => "Toggle the native fullscreen window",
             Self::Duplicate => "Open another copy of this view",
@@ -128,7 +128,7 @@ impl Action {
             Self::Tags => "Filter the library by tag",
             Self::Palette => "Find and run a Viro command",
             Self::Timer => "Start a private countdown or cancel it",
-            Self::Home => "Open the workspace dashboard",
+            Self::Home => "Open the space dashboard",
             Self::DisablePlugins => "Enter safe mode and stop local plugins",
             Self::Extensions => "Manage installed and built-in providers",
             Self::Themes => "Choose and customize appearance",
@@ -168,8 +168,8 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Next tab", "Ctrl+Tab", Action::Next),
     ("Previous tab", "Ctrl+Shift+Tab", Action::Previous),
     ("Bookmark current location", "Ctrl+D", Action::Bookmark),
-    ("Global graph", "Ctrl+G", Action::Global),
-    ("Local graph", "Ctrl+Shift+G", Action::Local),
+    ("Network", "Ctrl+G", Action::Global),
+    ("Map", "Ctrl+Shift+G", Action::Local),
     ("Settings", "Ctrl+,", Action::Settings),
     ("Split vertically", "", Action::SplitVertical),
     ("Split horizontally", "", Action::SplitHorizontal),
@@ -177,21 +177,21 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Toggle sidebar", "", Action::Sidebar),
     ("Toggle inspector", "", Action::Inspector),
     ("Library", "", Action::Library),
-    ("Database", "", Action::Database),
-    ("Canvas", "", Action::Canvas),
+    ("Collections", "", Action::Database),
+    ("Board", "", Action::Canvas),
     ("Open random note", "", Action::Random),
     ("Rebuild index", "", Action::Rebuild),
-    ("Fit graph", "F", Action::Fit),
-    ("Freeze / resume graph", "Space", Action::Freeze),
+    ("Fit network", "F", Action::Fit),
+    ("Freeze / resume network", "Space", Action::Freeze),
     ("Distraction-free reading", "", Action::Zen),
     ("Find in note", "Ctrl+F", Action::Find),
-    ("Save or restore workspace", "", Action::Layouts),
+    ("Save or restore layout", "", Action::Layouts),
     ("Recent notes", "", Action::Recent),
     ("Fullscreen", "F11", Action::Fullscreen),
     ("Duplicate tab", "Ctrl+Enter", Action::Duplicate),
     ("Back", "Alt+Left", Action::Back),
     ("Forward", "Alt+Right", Action::Forward),
-    ("Graph settings", "", Action::GraphSettings),
+    ("Network settings", "", Action::GraphSettings),
     ("Bookmarks", "", Action::Bookmarks),
     ("Tags", "", Action::Tags),
     ("Command palette", "Ctrl+P", Action::Palette),
@@ -202,11 +202,11 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Increase reading size", "Ctrl+Plus", Action::Larger),
     ("Decrease reading size", "Ctrl+Minus", Action::Smaller),
     ("Reset reading size", "Ctrl+0", Action::DefaultSize),
-    ("Toggle graph arrows", "", Action::Arrows),
+    ("Toggle network arrows", "", Action::Arrows),
     ("Search bookmarks", "", Action::BookmarkScope),
     ("Search all visible notes", "", Action::ClearScope),
     ("Edit keyboard shortcuts", "", Action::Shortcuts),
-    ("Vaults and profiles", "", Action::Profiles),
+    ("Spaces and profiles", "", Action::Profiles),
     ("Reset collection filters", "", Action::ResetCollection),
     ("Keep preview tab", "", Action::Presentation),
 ];
@@ -253,7 +253,7 @@ pub(super) fn special(pair: (Modifiers, Key)) -> bool {
 fn category(k: Action) -> &'static str {
     match k {
         Action::Fit | Action::Freeze | Action::Global | Action::Local | Action::GraphSettings => {
-            "Graph"
+            "Network"
         }
         Action::Timer | Action::Random => "Extensions",
         Action::Duplicate
@@ -265,22 +265,22 @@ fn category(k: Action) -> &'static str {
         | Action::SplitVertical
         | Action::SplitHorizontal
         | Action::Merge
-        | Action::Layouts => "Workspace",
+        | Action::Layouts => "Layout",
         Action::Find | Action::Zen => "Reader",
-        Action::PinTab => "Workspace",
-        Action::MovePane => "Workspace",
-        Action::NextPane => "Workspace",
+        Action::PinTab => "Layout",
+        Action::MovePane => "Layout",
+        Action::NextPane => "Layout",
         Action::Source => "Reader",
         Action::Larger => "Reader",
         Action::Smaller => "Reader",
         Action::DefaultSize => "Reader",
-        Action::Arrows => "Graph",
+        Action::Arrows => "Network",
         Action::BookmarkScope => "Search",
         Action::ClearScope => "Search",
         Action::Shortcuts => "Settings",
         Action::Profiles => "Settings",
         Action::ResetCollection => "Collections",
-        Action::Presentation => "Workspace",
+        Action::Presentation => "Layout",
         _ => "Navigation",
     }
 }
@@ -349,6 +349,50 @@ impl Keys {
             taken.push(pair);
         }
         self.recent.len() <= 10
+    }
+    /// Drops the overrides that make the bindings invalid, such as one that a
+    /// newer build's default shortcut now collides with. Returns whether
+    /// anything changed.
+    pub(super) fn repair(&mut self) -> bool {
+        if self.valid() {
+            return false;
+        }
+        self.recent.truncate(10);
+        while !self.valid() {
+            let Some(bad) = self.conflicting_override() else {
+                self.overrides.clear();
+                break;
+            };
+            self.overrides.remove(&bad);
+        }
+        self.reserved.take();
+        true
+    }
+    /// The first override that is unparsable or collides with another binding.
+    fn conflicting_override(&self) -> Option<Action> {
+        let mut taken: Vec<((Modifiers, Key), Option<Action>)> = vec![
+            ((Modifiers::COMMAND | Modifiers::SHIFT, Key::F), None),
+            ((Modifiers::NONE, Key::L), None),
+            ((Modifiers::COMMAND, Key::Equals), None),
+        ];
+        for &(_, _, action) in ITEMS {
+            let binding = self.binding(action);
+            if binding.is_empty() {
+                continue;
+            }
+            let overridden = self.overrides.contains_key(&action).then_some(action);
+            let Some(pair) = chord(binding) else {
+                return overridden;
+            };
+            if overridden.is_some() && !pair.0.command && !pair.0.alt {
+                return overridden;
+            }
+            if let Some((_, owner)) = taken.iter().find(|(p, _)| *p == pair) {
+                return overridden.or(*owner);
+            }
+            taken.push((pair, overridden));
+        }
+        None
     }
     fn set(&mut self, action: Action, key: Option<String>) -> bool {
         let mut next = self.clone();
@@ -947,7 +991,7 @@ impl App {
     }
     fn workspace_dialog(&mut self, ui: &mut Ui, ctx: &Context, max: f32) {
         ui.horizontal(|ui| {
-            ui.heading("Workspace layouts");
+            ui.heading("Saved layouts");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Close, "Close layouts   Esc").clicked() {
                     self.dismiss_palette(ctx);
@@ -965,7 +1009,7 @@ impl App {
             let name = ui.add(
                 TextEdit::singleline(&mut self.commands.workspace)
                     .desired_width((ui.available_width() - 110.).max(70.))
-                    .hint_text("Workspace name"),
+                    .hint_text("Layout name"),
             );
             if name.changed() {
                 self.commands.replace = false;
@@ -1318,6 +1362,24 @@ mod registry_tests {
             [Action::Home]
         );
         assert_eq!(keys.recent, [Action::Fit]);
+    }
+    #[test]
+    fn repair_drops_only_the_conflicting_override() {
+        let mut keys = Keys::default();
+        assert!(keys.set(Action::Home, Some("Ctrl+J".into())));
+        // A newer build gives another command Ctrl+J by default: simulate it by
+        // binding a second override to the same chord behind the check's back.
+        let other = ITEMS
+            .iter()
+            .map(|i| i.2)
+            .find(|a| *a != Action::Home)
+            .unwrap();
+        keys.overrides.insert(other, "Ctrl+J".into());
+        assert!(!keys.valid());
+        assert!(keys.repair());
+        assert!(keys.valid());
+        assert_eq!(keys.overrides.len(), 1);
+        assert!(!keys.repair());
     }
     #[test]
     fn bindings_reject_conflicts_and_keep_last_good_value() {

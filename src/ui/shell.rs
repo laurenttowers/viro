@@ -32,10 +32,10 @@ impl App {
                         brand(ui, 40.);
                         ui.add_space(8.);
                         if self.error.is_empty() {
-                            ui.label("Indexing your vault…");
+                            ui.label("Indexing your space…");
                             ui.spinner();
                         } else {
-                            ui.heading("Couldn’t open this vault");
+                            ui.heading("Couldn’t open this space");
                             ui.label(self.root.display().to_string());
                             ui.weak(&self.error);
                             ui.add_space(6.);
@@ -199,7 +199,7 @@ impl App {
                         } else if icon_button(ui, Icon::Search, "Open note").clicked() {
                             self.execute(Action::Open, &ctx)
                         }
-                        icon_menu(ui, Icon::More, "Workspace and note actions", |ui| {
+                        icon_menu(ui, Icon::More, "Layout and note actions", |ui| {
                             ui.set_min_width(206.);
 
                             if narrow {
@@ -210,7 +210,7 @@ impl App {
                                 (Action::NewNote, "New note"),
                                 (Action::Open, "Open note"),
                                 (Action::Palette, "Command palette"),
-                                (Action::Layouts, "Save or restore workspace"),
+                                (Action::Layouts, "Save or restore layout"),
                                 (Action::Reopen, "Reopen closed tab"),
                                 (Action::Zen, "Distraction-free view"),
                                 (Action::Bookmark, "Bookmark location"),

@@ -1,6 +1,6 @@
 # Viro
 
-Viro is a local Markdown editor and knowledge browser for Windows 11, built with Rust, eframe/egui and wgpu on DirectX 12. It needs no Obsidian installation, account, browser engine or remote service. The repository also ships `viro-mcp`, a local MCP server that exposes the same vault index to agents.
+Viro is a local Markdown editor and knowledge browser for Windows 11, built with Rust, eframe/egui and wgpu on DirectX 12. It needs no account, browser engine or remote service, and makes no network request unless you turn on update checks or refresh a plugin registry. The repository also ships `viro-mcp`, a local MCP server that exposes the same space index to agents.
 
 ## Build and run
 
@@ -8,17 +8,17 @@ Requires stable Rust with the MSVC target, the Visual Studio C++ build tools and
 
 ```powershell
 cargo build --release --locked
-.\target\release\viro.exe                          # startup or most recent vault
-.\target\release\viro.exe --vault "D:\My Vault"    # explicit vault
+.\target\release\viro.exe                          # startup or most recent space
+.\target\release\viro.exe --space "D:\My Space"    # explicit space
 .\target\release\viro.exe --check                  # print index counts, no UI
 ```
 
 | Flag | Effect |
 | --- | --- |
-| `--vault PATH` | Open this folder. Without it, Viro opens the startup vault from **Settings → Vault**, else the most recently opened vault, else the working directory. |
-| `--profile NAME` | Use a separate named workspace for this vault (1–40 letters, digits, `-` or `_`). |
+| `--space PATH` | Open this folder (`--vault` is also accepted). Without it, Viro opens the startup space from **Settings → Space**, else the most recently opened space, else the working directory. |
+| `--profile NAME` | Use a separate named layout profile for this space (1–40 letters, digits, `-` or `_`). |
 | `--safe-mode` | Disable all local extension providers and Luau plugins for this session. |
-| `--check` | Index the vault and print note, link, attachment and unresolved counts without opening the UI or saving workspace data. |
+| `--check` | Index the space and print note, link, attachment and unresolved counts without opening the UI or saving layout data. |
 
 ## Working with notes
 
@@ -34,22 +34,22 @@ The working text and preview are shared by path. Focus a pane to edit it. Search
 
 If the file changes elsewhere, compare the versions. **Save a copy** keeps the original on disk and publishes the draft under a new name. Recheck a recovered draft before saving. For a permission error, restore write access and retry or choose another location inside the space. A file moved or deleted externally is never recreated by autosave.
 
-One editing window per folder can hold the authoring lock within the local Windows profile. Other windows can still browse. A save compares the original bytes and uses a flushed sibling file and Windows replacement with a backup. A conflicting last-instant rename can leave the displaced file in a reported `.bak` beside the note. Editing requires ordinary UTF-8 Markdown files in visible folders, without junctions or reparse points. The editor retains the UTF-8 BOM and preserves LF or CRLF without regenerating Markdown from the preview.
+One editing window per folder can hold the authoring lock within the local Windows profile. Other windows can still browse. A save compares the original bytes and uses a flushed sibling file and Windows replacement with a backup. A conflicting last-instant rename can leave the displaced file in a reported `.bak` beside the note. The index also reads BOM-marked UTF-16 and Windows-1252. Editing requires ordinary UTF-8 Markdown files in visible folders, without junctions or reparse points. The editor retains the UTF-8 BOM and preserves LF or CRLF without regenerating Markdown from the preview.
 
 See [Design direction](docs/Direction.md) and [Verification and limitations](docs/Verification.md).
 
 ## Features
 
 - **Reader**: headings, lists, tasks, tables, callouts, code, footnotes, internal links and local embeds. Code is never executed and external links are inert. Use **More** for explicit hand-offs to Explorer or Obsidian.
-- **Graph**: Barnes–Hut force layout with instanced GPU rendering. Filter by domain, degree, tags, attachments, unresolved targets and orphans. Includes path finding, local graphs and lenses (domain clusters, communities, cross-domain bridges, timeline).
+- **Network & Map**: Barnes–Hut force layout with instanced GPU rendering. Filter by domain, degree, tags, attachments, unresolved targets and orphans. Includes path finding, focused note maps and lenses (domain clusters, communities, cross-domain bridges, timeline).
 - **Search**: terms, quoted phrases, `OR`, parentheses, exclusions, regular expressions and the `alias:`, `heading:`, `code:`, `file:`, `path:`, `tag:`, `content:`, `line:`, `block:`, `section:`, `task:`, `task-todo:`, `task-done:`, `match-case:` and `ignore-case:` operators, plus `[property:value]` queries.
-- **Workspace**: tabs, nested splits (up to eight panes), named layouts, bookmarks, a customizable Home dashboard, a Library and a Database (list, table, gallery, Kanban, calendar and timeline, with CSV/JSON export) and a Canvas.
-- **Settings** (Ctrl+,): themes, typography, navigation, graph, search, shortcuts and vault profiles, with personalization import and export.
+- **Layouts & Views**: tabs, nested splits (up to eight panes), named layouts, bookmarks, a customizable Home dashboard, a Library and Collections (list, table, gallery, Kanban, calendar and timeline, with CSV/JSON export) and a Board.
+- **Settings** (Ctrl+,): themes, typography, navigation, network, search, shortcuts and space profiles, with personalization import and export.
 
 ### Extensions and Tier 4 Luau plugins
 
 - **JSON extensions** (Ctrl+Shift+X → **Install JSON**) contribute commands, search aliases, Home widgets, palettes and icons. See [`examples/extensions`](examples/extensions).
-- **Luau plugins** run sandboxed with declared permissions, SHA-256-bound approval, hot reload and quarantine on error. Install them per vault (`<vault>/.viro/plugins/<id>/`) or globally (`%LOCALAPPDATA%\viro\plugins\<id>\`). **Extensions → Community** fetches the registry only on request. See [the plugin guide](docs/VIRO_LUA_PLUGINS.md) and the [Vault Pulse](examples/plugins/vault-pulse) and [Quick Focus](examples/plugins/quick-focus) examples.
+- **Luau plugins** run sandboxed with declared permissions, SHA-256-bound approval, hot reload and quarantine on error. Install them per space (`<space>/.viro/plugins/<id>/`) or globally (`%LOCALAPPDATA%\viro\plugins\<id>\`). **Extensions → Community** fetches the registry only on request. See [the plugin guide](docs/VIRO_LUA_PLUGINS.md) and the [Vault Pulse](examples/plugins/vault-pulse) and [Quick Focus](examples/plugins/quick-focus) examples.
 
 ## Keyboard shortcuts
 
@@ -62,25 +62,25 @@ See [Design direction](docs/Direction.md) and [Verification and limitations](doc
 | Ctrl+L / Ctrl+Shift+K | Internal / Markdown link in source |
 | Ctrl+Shift+7 / Tab / Shift+Tab | Task / indent / outdent in source |
 | Ctrl+Z / Ctrl+Y | Undo / redo in source |
-| Ctrl+P / Ctrl+O | Commands / quick switcher |
+| Ctrl+P / Ctrl+O | Commands / open note |
 | Ctrl+H / Ctrl+Shift+X | Home / extensions |
-| Ctrl+K / Ctrl+Shift+F | Vault search |
+| Ctrl+K / Ctrl+Shift+F | Space search |
 | Ctrl+F | Find in the current note |
 | Ctrl+T / Ctrl+W / Ctrl+Shift+T | New, close or reopen tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next or previous tab |
 | Alt+Left / Alt+Right | Back or forward |
 | Ctrl+D | Bookmark current location |
-| Ctrl+G / Ctrl+Shift+G | Global or local graph |
+| Ctrl+G / Ctrl+Shift+G | Network or map |
 | Ctrl+, | Settings |
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Reader size |
 | F11 / Esc | Fullscreen / dismiss overlay |
-| F / L / Space (graph) | Fit, local view, freeze or resume |
+| F / L / Space (network) | Fit, map view, freeze or resume |
 
 ## Storage
 
-Markdown stays in the chosen folder. Local workspace state and recovery files stay under `%LOCALAPPDATA%\viro\`, scoped by a hash of the canonical vault path: `layout-<hash>.bin` holds graph positions and pins, `layout-<hash>.json` holds the workspace (schema 2). Workspaces saved by older versions still load, and fields this version no longer knows are ignored. Only one window can save a given vault and profile; other windows open read-only. Local state can include private filenames, queries and complete draft text in `drafts-<hash>` folders. Protect it like the notes themselves. Neither MCP nor the plugin interface has a note-writing API.
+Markdown stays in the chosen folder. Local workspace state and recovery files stay under `%LOCALAPPDATA%\viro\`, scoped by a hash of the canonical space path: `layout-<hash>.bin` holds graph positions and pins, `layout-<hash>.json` holds the workspace (schema 2). Workspaces saved by older versions still load, and fields this version no longer knows are ignored. Only one window can save a given space and profile; other windows open read-only. Local state can include private filenames, queries and complete draft text in `drafts-<hash>` folders. Protect it like the notes themselves. Neither MCP nor the plugin interface has a note-writing API.
 
-Graph and list colours come from each note's top-level folder. To pin a colour for a folder, add it to `%LOCALAPPDATA%\viro\domains.json`:
+Network and list colours come from each note's top-level folder. To pin a colour for a folder, add it to `%LOCALAPPDATA%\viro\domains.json`:
 
 ```json
 { "Projects": "#9b7bff", "Research": "#35e9dd" }
@@ -88,17 +88,27 @@ Graph and list colours come from each note's top-level folder. To pin a colour f
 
 Folders not listed get a stable colour from the built-in palette. Viro reads the file at startup.
 
+## Updates
+
+Release builds can update themselves from [GitHub Releases](https://github.com/laurenttowers/viro/releases). On first start Viro asks whether to check once a day; until you agree it makes no request. When checks are on, Viro asks `api.github.com` for the latest release; no space data is sent. When a newer version exists, a bar offers **Update and restart**, **Skip this version** or **Later**.
+
+Installing downloads `SHA256SUMS.txt` and its Ed25519 signature, and refuses the release unless the signature matches the key built into Viro and names that exact version. Viro then downloads `viro.exe` (and `viro-mcp.exe` if one sits beside it), checks each against the signed sums, swaps both in or neither, keeps the previous binaries as `*.old` until the next start, and restarts into the same space and profile.
+
+Turn checks on or off, or check by hand, under **Settings → Space → Updates**. The choice is stored in `%LOCALAPPDATA%\viro\updates.json`. Copies built with Cargo (under `target\`) only report new releases; update them with `git pull`. Viro needs write access to its own folder to update, so a copy under `Program Files` cannot replace itself.
+
 ## Local MCP server
 
-`viro-mcp` speaks newline-delimited JSON-RPC over stdio, opens no network ports and never writes to the vault.
+`viro-mcp` speaks newline-delimited JSON-RPC over stdio, opens no network ports and never writes to the space.
 
 ```powershell
 cargo build --release --locked --bin viro-mcp
-.\target\release\viro-mcp.exe --vault "D:\My Vault"
+.\target\release\viro-mcp.exe --space "D:\My Space"
 ```
 
 - `search_notes`: fuzzy `query`, optional `limit` (1–100, default 20) and `offset`.
-- `get_note`: a `note` title or vault-relative path. Returns metadata, a preview, an Obsidian URI and incoming and outgoing links. Pass `include_preview: false` to omit the preview.
+- `get_note`: a `note` title or space-relative path. Returns metadata, a preview, an Obsidian URI, and incoming and outgoing links. Pass `include_preview: false` to omit the preview.
+
+Each call checks file timestamps for changes and re-reads every note's contents at most every 5 minutes, which catches tools that restore a file's modification time. Set `VIRO_MCP_VERIFY_SECONDS` to change that interval (`0` re-reads on every call, which is slow on large vaults).
 
 To let Cargo rebuild while a client is connected, point the client at a copy outside `target`, for example `bin\viro-mcp.exe` (ignored by git).
 
@@ -120,6 +130,17 @@ cargo build --release --locked
 | `src/ui/extensions/lua` | Luau runtime, package validation and Community registry |
 | `src/bin/viro-mcp` | MCP server |
 | `tests/mcp.rs` | Stdio integration test for `viro-mcp` |
+
+### Releasing
+
+Bump `version` in `Cargo.toml`, commit, then push a matching tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+The tag must be on `main`. The Release workflow checks that the tag matches `Cargo.toml`, runs the tests and builds with a read-only token. A separate job behind the `release` environment then signs `SHA256SUMS.txt`, attests build provenance and publishes `viro.exe`, `viro-mcp.exe`, a zip, `SHA256SUMS.txt` and `SHA256SUMS.txt.sig`. Installed copies pick the release up on their next daily check. See [docs/RELEASING.md](docs/RELEASING.md) for the one-time signing setup.
 
 ## License
 

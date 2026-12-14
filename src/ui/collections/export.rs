@@ -79,7 +79,7 @@ impl App {
             match result {
                 Some(name) => self
                     .platform
-                    .notify(&format!("Saved {name} · Settings → Vault"), false),
+                    .notify(&format!("Saved {name} · Settings → Space"), false),
                 None => self
                     .platform
                     .notify("Record export failed. Check storage access.", true),
