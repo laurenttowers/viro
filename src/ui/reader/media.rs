@@ -8,12 +8,27 @@ use std::{
 
 #[derive(Default)]
 struct Cache {
+    media_epoch: u64,
     graph: Weak<Graph>,
     loading: bool,
     deferred: std::collections::HashSet<String>,
     items: VecDeque<(String, Option<TextureHandle>, u64)>,
 }
 impl Cache {
+    fn invalidate(&mut self) {
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        self.items.clear();
+        self.deferred.clear();
+        self.loading = false;
+    }
+    fn can_commit(&self, epoch: u64, graph: &Weak<Graph>) -> bool {
+        self.media_epoch == epoch && self.graph.ptr_eq(graph)
+    }
+    fn finish_loading(&mut self, epoch: u64) {
+        if self.media_epoch == epoch {
+            self.loading = false;
+        }
+    }
     fn reserve(&mut self, frame: u64, bytes: usize) -> bool {
         while self.items.len() >= 10
             || self
@@ -136,27 +151,39 @@ pub(in crate::ui) fn viewer(ctx: &Context) -> bool {
         .show(ctx, |ui| {
             ui.set_min_size(rect.size());
             ui.set_max_size(rect.size());
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Close  ·  Esc").clicked() {
-                    ui.close();
-                }
-                if ui.button("Fit").clicked() {
-                    state.zoom = None;
-                }
-                if ui.button("100%").clicked() {
-                    state.zoom = Some(1.);
-                }
-                let mut zoom = state
-                    .zoom
-                    .unwrap_or_else(|| (rect.size() / native).min_elem().min(1.));
-                if ui
-                    .add(Slider::new(&mut zoom, 0.05..=4.).text("Zoom"))
-                    .changed()
-                {
-                    state.zoom = Some(zoom);
-                }
-                ui.add(Label::new(&state.title).truncate());
-            });
+            egui_frame(tokens().panel, 0)
+                .inner_margin(Margin::symmetric(12, 8))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = SPACE_SM;
+                        if ui_icon_text_button(ui, Icon::Close, "Close", ButtonVariant::Secondary)
+                            .clicked()
+                        {
+                            ui.close();
+                        }
+                        ui_keycap(ui, "Esc");
+                        if ui_button_sized(ui, "Fit", ButtonVariant::Ghost, CONTROL_MD).clicked() {
+                            state.zoom = None;
+                        }
+                        if ui_button_sized(ui, "100%", ButtonVariant::Ghost, CONTROL_MD).clicked() {
+                            state.zoom = Some(1.);
+                        }
+                        let mut zoom = state
+                            .zoom
+                            .unwrap_or_else(|| (rect.size() / native).min_elem().min(1.));
+                        if ui_slider_f32(ui, &mut zoom, 0.05..=4., "×").changed() {
+                            state.zoom = Some(zoom);
+                        }
+                        ui.add(
+                            Label::new(
+                                RichText::new(&state.title)
+                                    .font(medium(13.))
+                                    .color(tokens().secondary),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
             let room = ui.available_size().max(Vec2::splat(1.));
             let size = native
                 * state
@@ -182,7 +209,9 @@ pub(in crate::ui) fn viewer(ctx: &Context) -> bool {
 }
 pub(super) fn invalidate(ctx: &Context) {
     ctx.data_mut(|d| d.remove::<Viewer>(viewer_id()));
-    ctx.data_mut(|d| d.remove::<Arc<Mutex<Cache>>>(Id::new("viro-image-cache")));
+    let key = Id::new("viro-image-cache");
+    let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(key).clone());
+    cache.lock().unwrap_or_else(|e| e.into_inner()).invalidate();
 }
 pub(super) fn show(ui: &mut Ui, app: &App, id: usize) {
     show_path(ui, app, &app.g.nodes[id].path)
@@ -278,6 +307,7 @@ fn texture(ui: &Ui, app: &App, path: &str, anchor: Pos2) -> Option<Option<Textur
         {
             return None;
         }
+        let epoch = guard.media_epoch;
         guard.loading = true;
         drop(guard);
         let ctx = ui.ctx().clone();
@@ -287,16 +317,16 @@ fn texture(ui: &Ui, app: &App, path: &str, anchor: Pos2) -> Option<Option<Textur
         std::thread::spawn(move || {
             // A decoder failure must also release the single-image loading slot.
             let decoded = std::panic::catch_unwind(|| decode(&root, &path)).unwrap_or(None);
-            let mut guard = cache.lock().unwrap();
-            if guard.graph.ptr_eq(&graph) {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.can_commit(epoch, &graph) {
                 let bytes = decoded.as_ref().map_or(0, |img| img.pixels.len() * 4);
                 let available = guard.reserve(frame, bytes);
                 if available {
                     drop(guard);
                     let texture = decoded
                         .map(|img| ctx.load_texture("Viro image", img, TextureOptions::LINEAR));
-                    guard = cache.lock().unwrap();
-                    if guard.graph.ptr_eq(&graph) {
+                    guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard.can_commit(epoch, &graph) {
                         guard.items.push_back((id, texture, frame))
                     }
                 } else {
@@ -304,7 +334,7 @@ fn texture(ui: &Ui, app: &App, path: &str, anchor: Pos2) -> Option<Option<Textur
                     guard.deferred.insert(id);
                 }
             }
-            guard.loading = false;
+            guard.finish_loading(epoch);
             drop(guard);
             ctx.request_repaint()
         });
@@ -319,6 +349,7 @@ fn traversal_is_rejected() {
 #[test]
 fn full_window_image_fits_narrow_and_discards_texture_on_switch() {
     let ctx = Context::default();
+    theme::install(&ctx);
     let image = ctx.load_texture(
         "fixture",
         ColorImage::filled([140, 56], Color32::BLUE),
@@ -390,5 +421,44 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), svg);
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn invalidate_bumps_media_epoch_and_drops_stale_inflight_results() {
+        let ctx = Context::default();
+        let graph = Arc::new(Graph::default());
+        let weak = Arc::downgrade(&graph);
+        let key = Id::new("viro-image-cache");
+        let cache = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<Mutex<Cache>>>(key).clone());
+        let tex = ctx.load_texture(
+            "old",
+            ColorImage::filled([4, 4], Color32::RED),
+            TextureOptions::LINEAR,
+        );
+        let stale_epoch = {
+            let mut guard = cache.lock().unwrap();
+            guard.graph = weak.clone();
+            guard.loading = true;
+            guard.items.push_back(("img.png".into(), Some(tex), 1));
+            guard.media_epoch
+        };
+
+        invalidate(&ctx);
+
+        let mut guard = cache.lock().unwrap();
+        assert_eq!(guard.media_epoch, stale_epoch + 1);
+        assert!(guard.items.is_empty());
+        assert!(!guard.loading);
+        assert!(!guard.can_commit(stale_epoch, &weak));
+
+        // A new decode begins under the new epoch; stale completion must neither
+        // insert old pixels nor clear the active loading flag.
+        let current_epoch = guard.media_epoch;
+        guard.loading = true;
+        guard.finish_loading(stale_epoch);
+        assert!(guard.loading);
+        assert!(guard.can_commit(current_epoch, &weak));
+        guard.finish_loading(current_epoch);
+        assert!(!guard.loading);
     }
 }

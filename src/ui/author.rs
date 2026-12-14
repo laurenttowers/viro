@@ -2,9 +2,10 @@
 use super::*;
 use reader::{Preview, PreviewAction};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, VecDeque},
     io,
     path::Path,
+    sync::{mpsc, Condvar, Mutex},
     time::{Duration, Instant},
 };
 use storage::{Snapshot, Store};
@@ -26,14 +27,286 @@ struct Create {
     error: String,
 }
 
+const WRITE_LANE_CAPACITY: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriteKind {
+    Checkpoint,
+    AutoSave,
+    ExplicitSave,
+}
+impl WriteKind {
+    fn saves(self) -> bool {
+        !matches!(self, Self::Checkpoint)
+    }
+    fn is_explicit(self) -> bool {
+        matches!(self, Self::ExplicitSave)
+    }
+}
+
 enum Written {
     Journal,
     Saved(Snapshot),
 }
-struct Pending {
+
+struct WriteReply {
     revision: u64,
-    save: bool,
-    job: search::Job<Option<io::Result<Written>>>,
+    kind: WriteKind,
+    result: io::Result<Written>,
+}
+
+struct WriteOp {
+    id: u64,
+    path: String,
+    revision: u64,
+    kind: WriteKind,
+    base: Arc<Snapshot>,
+    text: String,
+    store: Arc<Store>,
+    ctx: Context,
+    reply: mpsc::SyncSender<WriteReply>,
+}
+
+struct WriteQueue {
+    capacity: usize,
+    next_id: u64,
+    closed: bool,
+    #[cfg(test)]
+    paused: bool,
+    queue: VecDeque<WriteOp>,
+}
+
+struct WriteLane {
+    state: Arc<(Mutex<WriteQueue>, Condvar)>,
+}
+
+struct WriteTicket {
+    id: u64,
+    revision: u64,
+    kind: WriteKind,
+    rx: mpsc::Receiver<WriteReply>,
+    replaced: Option<u64>,
+}
+
+impl WriteLane {
+    fn new(capacity: usize) -> Self {
+        let state = Arc::new((
+            Mutex::new(WriteQueue {
+                capacity: capacity.max(1),
+                next_id: 1,
+                closed: false,
+                #[cfg(test)]
+                paused: false,
+                queue: VecDeque::new(),
+            }),
+            Condvar::new(),
+        ));
+        let worker_state = state.clone();
+        let _ = std::thread::Builder::new()
+            .name("viro-author-io".into())
+            .spawn(move || Self::worker_loop(worker_state));
+        Self { state }
+    }
+
+    fn worker_loop(state: Arc<(Mutex<WriteQueue>, Condvar)>) {
+        loop {
+            let op = {
+                let (lock, cv) = &*state;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if guard.closed {
+                        return;
+                    }
+                    #[cfg(test)]
+                    let blocked = guard.paused;
+                    #[cfg(not(test))]
+                    let blocked = false;
+                    if !blocked && !guard.queue.is_empty() {
+                        break;
+                    }
+                    guard = cv.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+                guard.queue.pop_front()
+            };
+            let Some(op) = op else { continue };
+            let WriteOp {
+                path,
+                revision,
+                kind,
+                base,
+                text,
+                store,
+                ctx,
+                reply,
+                ..
+            } = op;
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if text == base.text {
+                    store.clear(&path)?;
+                } else {
+                    store.checkpoint(&path, &base, &text)?;
+                    if kind.saves() {
+                        let saved = store.save(&path, &base, &text)?;
+                        // The journal will also be recognized as committed on restart.
+                        let _ = store.clear(&path);
+                        return Ok(Written::Saved(saved));
+                    }
+                }
+                Ok(Written::Journal)
+            }))
+            .unwrap_or_else(|_| Err(io::Error::other("Storage worker stopped. Retry saving.")));
+            let _ = reply.send(WriteReply {
+                revision,
+                kind,
+                result,
+            });
+            ctx.request_repaint();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit(
+        &self,
+        path: String,
+        revision: u64,
+        kind: WriteKind,
+        base: Arc<Snapshot>,
+        text: String,
+        store: Arc<Store>,
+        ctx: Context,
+    ) -> Option<WriteTicket> {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.closed {
+            return None;
+        }
+        let id = guard.next_id;
+        guard.next_id = guard.next_id.wrapping_add(1).max(1);
+        let (reply, rx) = mpsc::sync_channel(1);
+        let op = WriteOp {
+            id,
+            path,
+            revision,
+            kind,
+            base,
+            text,
+            store,
+            ctx,
+            reply,
+        };
+        // Coalesce only an unstarted trailing checkpoint for the same path.
+        // Never coalesce or overwrite an explicit save (or autosave).
+        let coalesce_pos = guard
+            .queue
+            .iter()
+            .rposition(|existing| existing.path == op.path)
+            .filter(|&pos| {
+                let existing = &guard.queue[pos];
+                existing.kind == WriteKind::Checkpoint && !existing.kind.is_explicit()
+            });
+        let mut replaced = None;
+        if let Some(pos) = coalesce_pos {
+            replaced = Some(guard.queue[pos].id);
+            guard.queue[pos] = op;
+        } else {
+            if guard.queue.len() >= guard.capacity {
+                return None;
+            }
+            guard.queue.push_back(op);
+        }
+        cv.notify_one();
+        Some(WriteTicket {
+            id,
+            revision,
+            kind,
+            rx,
+            replaced,
+        })
+    }
+
+    #[cfg(test)]
+    fn set_paused(&self, paused: bool) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.paused = paused;
+        cv.notify_all();
+    }
+
+    #[cfg(test)]
+    fn queued_len(&self) -> usize {
+        let (lock, _) = &*self.state;
+        lock.lock().unwrap_or_else(|e| e.into_inner()).queue.len()
+    }
+}
+
+impl Drop for WriteLane {
+    fn drop(&mut self) {
+        let (lock, cv) = &*self.state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.closed = true;
+        guard.queue.clear();
+        cv.notify_all();
+    }
+}
+
+struct Pending {
+    id: u64,
+    revision: u64,
+    kind: WriteKind,
+    rx: mpsc::Receiver<WriteReply>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingJump {
+    path: String,
+    offset: usize,
+    source: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct HiddenDraft {
+    path: String,
+    status: &'static str,
+    has_error: bool,
+}
+
+fn span_for_mark(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
+    if offset > text.len() || !text.is_char_boundary(offset) {
+        return None;
+    }
+    let rest = &text[offset..];
+    let line_len = rest.find('\n').unwrap_or(rest.len());
+    let line = &rest[..line_len];
+    if line.is_empty() {
+        return Some(offset..offset);
+    }
+    if let Some(stripped) = line.strip_prefix("[[") {
+        if let Some(close) = stripped.find("]]") {
+            return Some(offset..offset + 2 + close + 2);
+        }
+    }
+    if line.starts_with('#') && line.trim_start_matches('#').starts_with(' ') {
+        return Some(offset..offset + line_len);
+    }
+    let token_len = line
+        .char_indices()
+        .find(|(_, ch)| ch.is_whitespace())
+        .map_or(line_len, |(i, _)| i);
+    Some(offset..offset + token_len)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskReview {
+    revision: u64,
+    snapshot: Option<Snapshot>,
+    error: String,
+    notice: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DiscardOutcome {
+    Discarded,
+    ReviewAgain,
 }
 
 struct Copy {
@@ -43,7 +316,7 @@ struct Copy {
     journal: u64,
     last_edit: Instant,
     unprotected_since: Option<Instant>,
-    pending: Option<Pending>,
+    pending: VecDeque<Pending>,
     requested: bool,
     error: String,
     journal_error: String,
@@ -52,7 +325,7 @@ struct Copy {
     editor: editor::Editor,
     preview: Preview,
     ratio: f32,
-    confirm: bool,
+    review: Option<DiskReview>,
     dirty: bool,
 }
 impl Copy {
@@ -64,7 +337,7 @@ impl Copy {
             journal: 0,
             last_edit: Instant::now(),
             unprotected_since: None,
-            pending: None,
+            pending: VecDeque::new(),
             requested: false,
             error: String::new(),
             journal_error: String::new(),
@@ -73,9 +346,107 @@ impl Copy {
             editor: Default::default(),
             preview: Default::default(),
             ratio: 0.5,
-            confirm: false,
+            review: None,
             dirty: false,
         }
+    }
+    fn begin_review(&mut self, store: &Store, path: &str) {
+        self.review = Some(match store.load(path) {
+            Ok(snapshot) => DiskReview {
+                revision: self.revision,
+                snapshot: Some(snapshot),
+                error: String::new(),
+                notice: String::new(),
+            },
+            Err(e) => DiskReview {
+                revision: self.revision,
+                snapshot: None,
+                error: e.to_string(),
+                notice: String::new(),
+            },
+        });
+    }
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+    fn saving(&self) -> bool {
+        self.pending.iter().any(|p| p.kind.saves())
+    }
+    fn latest_pending_revision(&self) -> Option<u64> {
+        self.pending.back().map(|p| p.revision)
+    }
+    fn discard_reviewed(&mut self, store: &Store, path: &str) -> io::Result<DiscardOutcome> {
+        if self.has_pending() {
+            if let Some(review) = &mut self.review {
+                review.notice =
+                    "A draft backup or save is still in progress. Wait for it to finish, then review again."
+                        .into();
+            }
+            return Ok(DiscardOutcome::ReviewAgain);
+        }
+        let current = match store.load(path) {
+            Ok(snapshot) => snapshot,
+            Err(e) => {
+                let message = e.to_string();
+                self.error = message.clone();
+                self.review = Some(DiskReview {
+                    revision: self.revision,
+                    snapshot: None,
+                    error: message,
+                    notice: "Could not read the current disk file. Your draft was kept.".into(),
+                });
+                return Err(e);
+            }
+        };
+        let Some(reviewed) = &self.review else {
+            self.review = Some(DiskReview {
+                revision: self.revision,
+                snapshot: Some(current),
+                error: String::new(),
+                notice: "Review the current disk version and confirm again to discard.".into(),
+            });
+            return Ok(DiscardOutcome::ReviewAgain);
+        };
+        let Some(reviewed_snapshot) = &reviewed.snapshot else {
+            self.review = Some(DiskReview {
+                revision: self.revision,
+                snapshot: Some(current),
+                error: String::new(),
+                notice:
+                    "The disk version is now available. Review it and confirm again to discard."
+                        .into(),
+            });
+            return Ok(DiscardOutcome::ReviewAgain);
+        };
+        let draft_changed = reviewed.revision != self.revision;
+        let disk_changed = reviewed_snapshot != &current;
+        if draft_changed || disk_changed {
+            let notice = match (disk_changed, draft_changed) {
+                (true, true) => {
+                    "Both the disk file and your draft changed. Review the updated disk version and confirm again to discard."
+                }
+                (true, false) if reviewed_snapshot.text == current.text => {
+                    "The disk file's encoding or line endings changed. Review again and confirm to discard."
+                }
+                (true, false) => {
+                    "The file on disk changed since comparison opened. Review the updated disk version and confirm again to discard."
+                }
+                (false, true) => {
+                    "Your draft changed since comparison opened. Review again and confirm to discard."
+                }
+                (false, false) => unreachable!(),
+            };
+            self.review = Some(DiskReview {
+                revision: self.revision,
+                snapshot: Some(current),
+                error: String::new(),
+                notice: notice.into(),
+            });
+            return Ok(DiscardOutcome::ReviewAgain);
+        }
+        store.clear(path)?;
+        *self = Copy::new(current);
+        Ok(DiscardOutcome::Discarded)
     }
     fn changed(&mut self) {
         self.revision += 1;
@@ -85,87 +456,114 @@ impl Copy {
         self.journal_error.clear();
     }
     fn poll(&mut self, ctx: &Context) -> bool {
-        let Some(pending) = &self.pending else {
-            return false;
-        };
-        let Some(result) = pending.job.poll(ctx) else {
-            return false;
-        };
-        let revision = pending.revision;
-        let saving = pending.save;
-        self.pending = None;
-        match result
-            .unwrap_or_else(|| Err(io::Error::other("Storage worker stopped. Retry saving.")))
-        {
-            Ok(Written::Journal) => self.journal = revision,
-            Ok(Written::Saved(next)) => {
-                self.base = Arc::new(next);
-                self.dirty = self.text != self.base.text;
-                self.journal = revision;
-                self.error.clear();
-                self.journal_error.clear();
-                return true;
+        let mut saved = false;
+        while let Some(front) = self.pending.front() {
+            match front.rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ctx.request_repaint_after(Duration::from_millis(16));
+                    break;
+                }
+                Ok(reply) => {
+                    self.pending.pop_front();
+                    let saving = reply.kind.saves();
+                    match reply.result {
+                        Ok(Written::Journal) => {
+                            self.journal = self.journal.max(reply.revision);
+                        }
+                        Ok(Written::Saved(next)) => {
+                            self.base = Arc::new(next);
+                            self.dirty = self.text != self.base.text;
+                            self.journal = self.journal.max(reply.revision);
+                            self.error.clear();
+                            self.journal_error.clear();
+                            self.review = None;
+                            saved = true;
+                        }
+                        Err(e) if saving && e.kind() == io::ErrorKind::PermissionDenied => {
+                            self.error =
+                                "Write access denied. Save a copy or restore access and retry."
+                                    .into();
+                        }
+                        Err(e) if saving => self.error = e.to_string(),
+                        Err(e) => self.journal_error = e.to_string(),
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let dropped = self.pending.pop_front().unwrap();
+                    let msg = "Storage worker stopped. Retry saving.".to_owned();
+                    if dropped.kind.saves() {
+                        self.error = msg;
+                    } else {
+                        self.journal_error = msg;
+                    }
+                }
             }
-            Err(e) if saving && e.kind() == io::ErrorKind::PermissionDenied => {
-                self.error = "Write access denied. Save a copy or restore access and retry.".into()
-            }
-            Err(e) if saving => self.error = e.to_string(),
-            Err(e) => self.journal_error = e.to_string(),
         }
-        false
+        saved
     }
-    fn schedule(&mut self, ctx: &Context, store: &Arc<Store>, path: &str) {
-        if self.pending.is_some() {
+    fn schedule(&mut self, ctx: &Context, store: &Arc<Store>, lane: &WriteLane, path: &str) {
+        if !self.dirty {
+            self.requested = false;
+        }
+        if self.saving() {
             return;
         }
         let elapsed = self.last_edit.elapsed();
-        let journal = self.revision != self.journal && self.journal_error.is_empty();
-        let auto = self.dirty && self.error.is_empty();
-        let save = self.dirty && (self.requested || auto && elapsed >= Duration::from_secs(8));
-        self.requested = false;
-        let delay = if journal {
-            Duration::from_millis(450)
-        } else if auto {
-            Duration::from_secs(8)
-        } else if !save {
-            return;
+        let covered = self.latest_pending_revision().unwrap_or(self.journal);
+        let journal = self.revision != covered && self.journal_error.is_empty();
+        let auto = self.dirty && self.error.is_empty() && !self.has_pending();
+        let explicit = self.dirty && self.requested;
+        let autosave = auto && elapsed >= Duration::from_secs(8);
+        let kind = if explicit {
+            WriteKind::ExplicitSave
+        } else if autosave {
+            WriteKind::AutoSave
+        } else if journal {
+            WriteKind::Checkpoint
         } else {
+            if auto && elapsed < Duration::from_secs(8) {
+                ctx.request_repaint_after(Duration::from_secs(8) - elapsed);
+            }
+            return;
+        };
+        let delay = if kind.saves() {
             Duration::ZERO
+        } else {
+            Duration::from_millis(450)
         };
         // Long, uninterrupted typing must also reach recovery storage.
-        let due = journal
+        let due = !kind.saves()
             && self
                 .unprotected_since
                 .is_some_and(|at| at.elapsed() >= Duration::from_secs(3));
-        if !save && !due && elapsed < delay {
+        if !kind.saves() && !due && elapsed < delay {
             ctx.request_repaint_after(delay - elapsed);
             return;
         }
+        let Some(ticket) = lane.submit(
+            path.to_owned(),
+            self.revision,
+            kind,
+            self.base.clone(),
+            self.text.clone(),
+            store.clone(),
+            ctx.clone(),
+        ) else {
+            ctx.request_repaint_after(Duration::from_millis(20));
+            return;
+        };
+        if explicit {
+            self.requested = false;
+        }
         self.unprotected_since = None;
-        let store = store.clone();
-        let path = path.to_owned();
-        let base = self.base.clone();
-        let text = self.text.clone();
-        let job = search::Job::new(move |_| {
-            Some((|| {
-                if text == base.text {
-                    store.clear(&path)?;
-                } else {
-                    store.checkpoint(&path, &base, &text)?;
-                    if save {
-                        let result = store.save(&path, &base, &text)?;
-                        // The journal will also be recognized as committed on restart.
-                        let _ = store.clear(&path);
-                        return Ok(Written::Saved(result));
-                    }
-                }
-                Ok(Written::Journal)
-            })())
-        });
-        self.pending = Some(Pending {
-            revision: self.revision,
-            save,
-            job,
+        if let Some(old_id) = ticket.replaced {
+            self.pending.retain(|p| p.id != old_id);
+        }
+        self.pending.push_back(Pending {
+            id: ticket.id,
+            revision: ticket.revision,
+            kind: ticket.kind,
+            rx: ticket.rx,
         });
         ctx.request_repaint();
     }
@@ -174,8 +572,12 @@ impl Copy {
 #[derive(Default)]
 pub(super) struct Desk {
     store: Option<Arc<Store>>,
+    writes: Option<WriteLane>,
     docs: BTreeMap<String, Copy>,
     create: Option<Create>,
+    pub(super) today_requested: bool,
+    pending_jump: Option<PendingJump>,
+    saved_watch_paths: Vec<String>,
     pub(super) cancel_switch: bool,
     warning: String,
     blocked: String,
@@ -183,18 +585,77 @@ pub(super) struct Desk {
 }
 impl Desk {
     pub(super) fn open(root: &Path, writable: bool) -> Self {
-        let mut desk = Self::default();
         if !writable {
-            return desk;
+            return Self::default();
         }
-        let (store, drafts) = match Store::open(root).and_then(|s| s.recover().map(|d| (s, d))) {
+        Self::from_open(Store::open(root))
+    }
+    pub(super) fn is_open(&self) -> bool {
+        self.store.is_some()
+    }
+    pub(super) fn warning(&self) -> &str {
+        &self.warning
+    }
+    pub(super) fn reopen(&mut self, root: &Path) {
+        if self.store.is_some() {
+            return;
+        }
+        *self = Self::open(root, true);
+    }
+    #[cfg(test)]
+    pub(super) fn reopen_from(&mut self, opened: io::Result<Store>) {
+        if self.store.is_some() {
+            return;
+        }
+        *self = Self::from_open(opened);
+    }
+    pub(super) fn queue_jump(&mut self, path: String, offset: usize, source: Arc<str>) {
+        self.pending_jump = Some(PendingJump {
+            path,
+            offset,
+            source,
+        });
+    }
+    pub(super) fn clear_jump(&mut self) {
+        self.pending_jump = None;
+    }
+    fn take_jump(&mut self, path: &str) -> Option<PendingJump> {
+        let matches = self.pending_jump.as_ref().is_some_and(|j| j.path == path);
+        matches.then(|| self.pending_jump.take()).flatten()
+    }
+    fn hidden_drafts(&self, active: &Place, search_open: bool) -> Vec<HiddenDraft> {
+        self.docs
+            .iter()
+            .filter(|(p, d)| {
+                (d.dirty || !d.error.is_empty() || !d.journal_error.is_empty())
+                    && (active.view != View::Note || p.as_str() != active.path || search_open)
+            })
+            .map(|(p, d)| {
+                let (status, has_error) = if !d.journal_error.is_empty() {
+                    ("Backup failed", true)
+                } else if !d.error.is_empty() {
+                    ("Check file", true)
+                } else {
+                    ("Unsaved", false)
+                };
+                HiddenDraft {
+                    path: p.clone(),
+                    status,
+                    has_error,
+                }
+            })
+            .collect()
+    }
+    fn from_open(opened: io::Result<Store>) -> Self {
+        let mut desk = Self::default();
+        let (store, recovered) = match opened.and_then(|s| s.recover().map(|r| (s, r))) {
             Ok(v) => v,
             Err(e) => {
                 desk.warning = format!("Read-only · Cannot open note storage. {e}");
                 return desk;
             }
         };
-        for draft in drafts {
+        for draft in recovered.drafts {
             if store.load(&draft.name).is_ok_and(|s| s.text == draft.text) {
                 let _ = store.clear(&draft.name);
                 continue;
@@ -206,20 +667,42 @@ impl Desk {
             doc.error = "Recovered draft. Review the disk version before saving.".into();
             desk.docs.insert(draft.name, doc);
         }
+        if !recovered.failed.is_empty() {
+            let count = recovered.failed.len();
+            let first = recovered.failed[0].path.display();
+            desk.warning = if count == 1 {
+                format!(
+                    "1 unreadable recovery file was preserved; its note is blocked from editing ({first})."
+                )
+            } else {
+                format!(
+                    "{count} unreadable recovery files were preserved; affected notes are blocked from editing (first: {first})."
+                )
+            };
+        }
         desk.store = Some(Arc::new(store));
         desk
     }
-    pub(super) fn writable(&self) -> bool {
-        self.store.is_some()
+    pub(super) fn can_edit(&self, path: &str) -> bool {
+        self.store
+            .as_ref()
+            .is_some_and(|store| store.blocked_reason(path).is_none())
+    }
+    pub(super) fn blocked_reason(&self, path: &str) -> Option<String> {
+        self.store.as_ref()?.blocked_reason(path)
     }
     pub(super) fn release(&mut self) {
-        self.store = None
+        self.writes = None;
+        self.store = None;
     }
     pub(super) fn focused(&self, ctx: &Context) -> bool {
         self.docs.values().any(|d| d.editor.focused(ctx))
     }
     pub(super) fn completing(&self) -> bool {
         self.docs.values().any(|d| d.editor.completing())
+    }
+    pub(super) fn composing(&self) -> bool {
+        self.docs.values().any(|d| d.editor.composing())
     }
     pub(super) fn modal(&self) -> bool {
         self.create.is_some() || !self.blocked.is_empty()
@@ -231,22 +714,34 @@ impl Desk {
         root: &Path,
         tabs: &[Tab],
     ) {
-        let Some(store) = &self.store else { return };
-        for (path, doc) in &mut self.docs {
-            if doc.poll(ctx) && !feed.written(root.join(path)) {
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let lane = self
+            .writes
+            .get_or_insert_with(|| WriteLane::new(WRITE_LANE_CAPACITY));
+        for path in self.saved_watch_paths.drain(..) {
+            if !feed.written(root.join(path)) {
+                reader::invalidate_media(ctx);
                 *feed = watch::start(root.to_owned(), ctx.clone());
             }
-            doc.schedule(ctx, store, path);
+        }
+        for (path, doc) in &mut self.docs {
+            if doc.poll(ctx) && !feed.written(root.join(path)) {
+                reader::invalidate_media(ctx);
+                *feed = watch::start(root.to_owned(), ctx.clone());
+            }
+            doc.schedule(ctx, &store, lane, path);
         }
         // Clean, closed documents no longer need an undo stack or a layout.
         self.docs.retain(|path, d| {
             d.dirty
-                || d.pending.is_some()
+                || d.has_pending()
                 || d.journal != d.revision
                 || !d.error.is_empty()
                 || tabs.iter().any(|t| t.page.path == *path)
         });
-        if self.close_again && self.docs.values().all(|d| d.pending.is_none()) {
+        if self.close_again && self.docs.values().all(|d| !d.has_pending()) {
             self.close_again = false;
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
@@ -255,14 +750,29 @@ impl Desk {
         if !self.blocked.is_empty() {
             return false;
         }
-        if self.docs.values().any(|d| d.pending.is_some()) {
+        let Some(store) = self.store.clone() else {
+            return true;
+        };
+        for (path, doc) in &mut self.docs {
+            if doc.poll(ctx) {
+                self.saved_watch_paths.push(path.clone());
+            }
+            if doc.requested && doc.dirty && !doc.saving() {
+                let lane = self
+                    .writes
+                    .get_or_insert_with(|| WriteLane::new(WRITE_LANE_CAPACITY));
+                doc.schedule(ctx, &store, lane, path);
+            }
+        }
+        if self
+            .docs
+            .values()
+            .any(|d| d.has_pending() || (d.requested && d.dirty))
+        {
             self.close_again |= ctx.input(|i| i.viewport().close_requested());
             ctx.request_repaint_after(Duration::from_millis(20));
             return false;
         }
-        let Some(store) = &self.store else {
-            return true;
-        };
         for (path, d) in &mut self.docs {
             if d.journal == d.revision {
                 continue;
@@ -283,7 +793,7 @@ impl Desk {
     pub(super) fn index_changed(&mut self, g: &Graph) {
         let Some(store) = &self.store else { return };
         for (path, doc) in &mut self.docs {
-            if doc.pending.as_ref().is_some_and(|p| p.save) {
+            if doc.saving() {
                 continue;
             }
             if g.path_id(path)
@@ -294,7 +804,7 @@ impl Desk {
             }
             match store.load(path) {
                 Ok(s) if s == *doc.base => {}
-                Ok(s) if !doc.dirty && doc.pending.is_none() && doc.journal == doc.revision => {
+                Ok(s) if !doc.dirty && !doc.has_pending() && doc.journal == doc.revision => {
                     let mode = doc.mode;
                     *doc = Copy::new(s);
                     doc.mode = mode;
@@ -309,6 +819,70 @@ impl Desk {
     }
     pub(super) fn dirty(&self, path: &str) -> bool {
         self.docs.get(path).is_some_and(|d| d.dirty)
+    }
+}
+
+#[cfg(windows)]
+fn local_daily_path() -> Option<String> {
+    use windows_sys::Win32::{Foundation::SYSTEMTIME, System::SystemInformation::GetLocalTime};
+    let mut value = std::mem::MaybeUninit::<SYSTEMTIME>::uninit();
+    // SAFETY: GetLocalTime fully initializes the caller-owned SYSTEMTIME synchronously.
+    let now = unsafe {
+        GetLocalTime(value.as_mut_ptr());
+        value.assume_init()
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}.md",
+        now.wYear, now.wMonth, now.wDay
+    ))
+}
+
+#[cfg(not(windows))]
+fn local_daily_path() -> Option<String> {
+    None
+}
+
+impl App {
+    fn open_daily_path(&mut self, name: &str, index_ready: bool) {
+        if self.author.modal() || self.pending_root.is_some() || self.catalog_exit.is_some() {
+            return;
+        }
+        let draft = self
+            .author
+            .docs
+            .keys()
+            .find(|p| p.eq_ignore_ascii_case(name))
+            .cloned();
+        let indexed = self.g.path_id(name).filter(|&i| i < self.g.notes);
+        if let Some(path) = draft.or_else(|| indexed.map(|i| self.g.nodes[i].path.clone())) {
+            self.close_search();
+            if let Some(j) = self
+                .ws
+                .tabs
+                .iter()
+                .position(|tab| tab.page.view == View::Note && tab.page.path == path)
+            {
+                self.focus_tab(j);
+            } else if let Some(i) = indexed.filter(|&i| self.g.nodes[i].path == path) {
+                self.open_note(i, None, 0);
+            } else {
+                self.visit(
+                    Place {
+                        view: View::Note,
+                        path,
+                        ..Default::default()
+                    },
+                    0,
+                );
+            }
+        } else if !index_ready {
+            self.platform
+                .warning("Today's note isn't indexed. Finish or retry indexing first.");
+        } else if let Some(reason) = self.author.blocked_reason(name) {
+            self.platform.warning(&reason);
+        } else {
+            self.new_note(name);
+        }
     }
 }
 
@@ -350,6 +924,10 @@ impl App {
                 .warning("Editing unavailable in this read-only window.");
             return;
         };
+        if let Some(reason) = store.blocked_reason(path) {
+            self.platform.warning(&reason);
+            return;
+        }
         match store.load(path) {
             Ok(s) => {
                 let mut doc = Copy::new(s);
@@ -367,64 +945,83 @@ impl App {
         }
     }
     pub(super) fn author_dialogs(&mut self, ctx: &Context) {
+        if std::mem::take(&mut self.author.today_requested) {
+            if let Some(name) = local_daily_path() {
+                let ready =
+                    self.worker.is_some() && !self.platform.rebuilding && self.error.is_empty();
+                self.open_daily_path(&name, ready);
+            } else {
+                self.platform
+                    .warning("Today's note requires the Windows local calendar.");
+            }
+        }
         if !self.author.blocked.is_empty() {
-            Modal::new("keep-draft".into()).show(ctx, |ui| {
-                ui.heading("Keep this window open");
-                ui.label(&self.author.blocked);
-                if ui.button("Return to note").clicked() {
-                    self.author.blocked.clear();
-                    self.author.cancel_switch = true;
-                }
-            });
+            ui_modal(
+                ctx,
+                "keep-draft".into(),
+                "Keep this window open",
+                418.,
+                |ui| {
+                    ui.label(&self.author.blocked);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui_button(ui, "Return to note", ButtonVariant::Primary).clicked() {
+                                self.author.blocked.clear();
+                                self.author.cancel_switch = true;
+                            }
+                        })
+                    });
+                },
+            );
         }
         let Some(mut form) = self.author.create.take() else {
             return;
         };
         let mut submit = false;
         let mut cancel = false;
-        let modal = Modal::new("new-note".into()).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 72.).clamp(200., 418.));
-            ui.label(
-                RichText::new(if form.copy_of.is_none() {
-                    "New note"
+        let copy = form.copy_of.is_some();
+        let modal = ui_modal(
+            ctx,
+            "new-note".into(),
+            if copy { "Save a copy" } else { "New note" },
+            418.,
+            |ui| {
+                ui.label("Name or path inside this folder");
+                let enter = !form.focus
+                    && ui.input(|i| {
+                        i.key_pressed(Key::Enter)
+                            && !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+                    });
+                let response = ui_text_input(ui, &mut form.name, "Research/Field notes", None);
+                if std::mem::take(&mut form.focus) {
+                    response.request_focus();
+                }
+                if response.changed() {
+                    form.error.clear()
+                }
+                if form.error.is_empty() {
+                    ui.weak(if form.copy_of.is_some() {
+                        "Keep the original file and move this draft to a new note."
+                    } else {
+                        "Use an existing folder. The .md extension is optional."
+                    });
                 } else {
-                    "Save a copy"
-                })
-                .font(semibold(23.)),
-            );
-            ui.add_space(7.);
-            ui.label("Name or path inside this folder");
-            let enter = !form.focus
-                && ui.input(|i| {
-                    i.key_pressed(Key::Enter)
-                        && !i.events.iter().any(|e| matches!(e, Event::Ime(_)))
+                    ui.colored_label(tokens().warning, &form.error);
+                }
+                ui.horizontal(|ui| {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        submit = ui_button(
+                            ui,
+                            if copy { "Save copy" } else { "Create note" },
+                            ButtonVariant::Primary,
+                        )
+                        .clicked()
+                            || enter;
+                        cancel = ui_button(ui, "Cancel", ButtonVariant::Ghost).clicked();
+                    })
                 });
-            let response = ui.add(
-                TextEdit::singleline(&mut form.name)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("Research/Field notes"),
-            );
-            if std::mem::take(&mut form.focus) {
-                response.request_focus();
-            }
-            if response.changed() {
-                form.error.clear()
-            }
-            if form.error.is_empty() {
-                ui.weak(if form.copy_of.is_some() {
-                    "Keep the original file and move this draft to a new note."
-                } else {
-                    "Use an existing folder. The .md extension is optional."
-                });
-            } else {
-                ui.colored_label(tokens().warning, &form.error);
-            }
-            ui.add_space(9.);
-            ui.horizontal(|ui| {
-                submit = ui.button("Create note").clicked() || enter;
-                cancel = ui.button("Cancel").clicked();
-            });
-        });
+            },
+        );
         if modal.should_close() || cancel {
             return;
         }
@@ -450,7 +1047,7 @@ impl App {
                         if let Some((old, revision)) = &form.copy_of {
                             if self.author.docs.get(old).is_some_and(|d| {
                                 d.revision == *revision
-                                    && d.pending.is_none()
+                                    && !d.has_pending()
                                     && d.text == snapshot.text
                             }) && store.clear(old).is_ok()
                             {
@@ -459,6 +1056,7 @@ impl App {
                         }
                         self.author.docs.insert(path.clone(), Copy::new(snapshot));
                         if !self.feed.written(self.root.join(&path)) {
+                            self.invalidate_media(ctx);
                             self.feed = watch::start(self.root.clone(), ctx.clone());
                         }
                         self.close_search();
@@ -489,41 +1087,77 @@ impl App {
         self.author.create = Some(form);
     }
     pub(super) fn draft_strip(&mut self, ctx: &Context) {
-        let active = &self.ws.current().page;
         let hidden = self
             .author
-            .docs
-            .iter()
-            .find(|(p, d)| {
-                d.dirty && (active.view != View::Note || *p != &active.path || self.ws.section == 1)
-            })
-            .map(|(p, _)| p.clone());
-        if hidden.is_none() && self.author.warning.is_empty() {
+            .hidden_drafts(&self.ws.current().page, self.ws.section == 1);
+        if hidden.is_empty() && self.author.warning.is_empty() {
             return;
         }
+        let mut open_path = None;
         TopBottomPanel::bottom("draft-strip")
-            .frame(egui_frame(tokens().panel, 5))
+            .frame(bottom_bar_frame())
             .show(ctx, |ui| {
+                bottom_bar_fill(ui);
                 ui.horizontal_wrapped(|ui| {
                     if !self.author.warning.is_empty() {
                         ui.colored_label(tokens().warning, &self.author.warning);
                     }
-                    if let Some(path) = hidden {
+                    if hidden.len() == 1 {
+                        let draft = &hidden[0];
                         ui.label("Unsaved note");
-                        if ui.link(&path).clicked() {
-                            self.close_search();
-                            self.visit(
-                                Place {
-                                    view: View::Note,
-                                    path,
-                                    ..Default::default()
-                                },
-                                0,
-                            );
+                        if draft.has_error {
+                            badge(ui, draft.status, tokens().warning);
+                        }
+                        if ui.link(&draft.path).clicked() {
+                            open_path = Some(draft.path.clone());
+                        }
+                    } else if hidden.len() > 1 {
+                        let attention = hidden.iter().filter(|d| d.has_error).count();
+                        let label = format!("Unsaved notes ({})", hidden.len());
+                        ui_menu_button(ui, Some(Icon::File), &label, ButtonVariant::Ghost, |ui| {
+                            ui.set_min_width(280.);
+                            ScrollArea::vertical().max_height(260.).show(ui, |ui| {
+                                for draft in &hidden {
+                                    ui.horizontal(|ui| {
+                                        let clicked = ui_menu_item(
+                                            ui,
+                                            Some(if draft.has_error {
+                                                Icon::Warning
+                                            } else {
+                                                Icon::File
+                                            }),
+                                            &draft.path,
+                                            draft.status,
+                                            false,
+                                            true,
+                                        )
+                                        .clicked();
+                                        if clicked {
+                                            open_path = Some(draft.path.clone());
+                                            ui.close();
+                                        }
+                                    });
+                                }
+                            });
+                        });
+                        if attention > 0 {
+                            badge(ui, &format!("{attention} need review"), tokens().warning);
                         }
                     }
                 });
             });
+        platform::remember_bottom_inset(ctx);
+        if let Some(path) = open_path {
+            self.close_search();
+            self.visit(
+                Place {
+                    view: View::Note,
+                    path,
+                    ..Default::default()
+                },
+                0,
+            );
+        }
     }
 }
 
@@ -543,45 +1177,39 @@ impl App {
             }
             mode = Mode::Write;
         }
-        let can_write = self.author.store.is_some();
+        let blocked_reason = self.author.blocked_reason(path);
+        let can_write = self.author.store.is_some() && blocked_reason.is_none();
         let mut save = false;
         let mut links = false;
         if !other && (!self.zen || mode != Mode::Read) {
-            let available = ui.available_width();
-            egui_frame(tokens().bg, 0)
+            let bar = egui_frame(tokens().bg, 0)
                 .inner_margin(Margin::symmetric(12, 3))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.horizontal_wrapped(|ui| {
-                        for (m, name, tip) in [
-                            (Mode::Read, "Read", "Read the note"),
-                            (Mode::Write, "Write", "Edit Markdown · Ctrl+E"),
-                            (Mode::Split, "Split", "Live preview · Ctrl+Shift+E"),
-                        ] {
-                            let r = ui
-                                .add_enabled(
-                                    can_write || m == Mode::Read,
-                                    Button::new(RichText::new(name).font(medium(14.)).color(
-                                        if mode == m {
-                                            tokens().lavender
-                                        } else {
-                                            tokens().secondary
-                                        },
-                                    ))
-                                    .frame_when_inactive(false)
-                                    .min_size(vec2(54., 27.)),
-                                )
-                                .on_hover_text(tip);
-                            if r.clicked() {
-                                mode = m;
-                            }
-                            active_rule(ui, &r, mode == m);
+                    let tools = |ui: &mut Ui| {
+                        if can_write {
+                            ui_segmented(
+                                ui,
+                                ("note-mode", path),
+                                &mut mode,
+                                &[
+                                    (Mode::Read, "Read"),
+                                    (Mode::Write, "Write"),
+                                    (Mode::Split, "Split"),
+                                ],
+                            );
+                        } else {
+                            ui_button_sized(ui, "Read", ButtonVariant::Subtle, CONTROL_MD);
                         }
                         if id.is_some()
-                            && ui
-                                .add(Button::new("Connections").frame_when_inactive(false))
-                                .on_hover_text("Explore links · Ctrl+Alt+G")
-                                .clicked()
+                            && ui_icon_text_button(
+                                ui,
+                                Icon::Graph,
+                                "Connections",
+                                ButtonVariant::Ghost,
+                            )
+                            .on_hover_text("Explore links · Ctrl+Alt+G")
+                            .clicked()
                         {
                             links = true
                         }
@@ -591,7 +1219,7 @@ impl App {
                             self.reading_tools(ui, i);
                         }
                         if let Some(d) = self.author.docs.get(path) {
-                            let busy = d.pending.as_ref().is_some_and(|p| p.save);
+                            let busy = d.saving();
                             let label = if busy {
                                 "Saving…"
                             } else if !d.error.is_empty() {
@@ -601,23 +1229,46 @@ impl App {
                             } else {
                                 "Saved"
                             };
-                            if available > 455. {
-                                ui.add_space((ui.available_size_before_wrap().x - 145.).max(0.));
-                            }
-                            ui.label(RichText::new(label).size(13.).color(if d.dirty {
-                                tokens().lavender
-                            } else {
-                                tokens().muted
-                            }));
-                            save = ui
-                                .add_enabled(d.dirty && !busy, Button::new("Save"))
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                save = ui_button_enabled(
+                                    ui,
+                                    d.dirty && !busy,
+                                    "Save",
+                                    ButtonVariant::Primary,
+                                )
                                 .on_hover_text("Save to disk · Ctrl+S")
                                 .clicked();
+                                badge(
+                                    ui,
+                                    label,
+                                    if !d.error.is_empty() {
+                                        tokens().warning
+                                    } else if d.dirty {
+                                        tokens().lavender
+                                    } else {
+                                        tokens().muted
+                                    },
+                                );
+                            });
+                        } else if let Some(reason) = &blocked_reason {
+                            ui.scope(|ui| badge(ui, "Recovery blocked", tokens().warning))
+                                .response
+                                .on_hover_text(reason);
                         } else if !can_write {
                             ui.weak("Read-only");
                         }
-                    });
+                    };
+                    if ui.available_width() < 590. {
+                        ui.horizontal_wrapped(tools);
+                    } else {
+                        ui.horizontal(tools);
+                    }
                 });
+            ui.painter().hline(
+                bar.response.rect.x_range(),
+                bar.response.rect.bottom(),
+                Stroke::new(1_f32, tokens().subtle),
+            );
         }
         if links {
             self.connections();
@@ -638,53 +1289,86 @@ impl App {
             ui.ctx().request_repaint();
         }
         if !other && (!d.error.is_empty() || !d.journal_error.is_empty()) {
-            egui_frame(tokens().panel, 9).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                if !d.error.is_empty() {
-                    ui.colored_label(tokens().warning, &d.error);
-                }
-                if !d.journal_error.is_empty() {
-                    ui.colored_label(
-                        tokens().error,
-                        format!("Draft backup failed · {}", d.journal_error),
-                    );
-                }
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Save a copy…").clicked() {
-                        self.author.create = Some(Create {
-                            copy_of: Some((path.to_owned(), d.revision)),
-                            name: format!("{} copy", &path[..path.len() - 3]),
-                            text: d.text.clone(),
-                            focus: true,
-                            error: String::new(),
+            squircle_panel(
+                ui,
+                tokens().panel,
+                Stroke::new(1_f32, tokens().border),
+                radius_md(),
+                Margin::same(12),
+                |ui| {
+                    ui.set_width(ui.available_width());
+                    if !d.error.is_empty() {
+                        ui.colored_label(tokens().warning, &d.error);
+                    }
+                    if !d.journal_error.is_empty() {
+                        ui.colored_label(
+                            tokens().error,
+                            format!("Draft backup failed · {}", d.journal_error),
+                        );
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        if ui_button(ui, "Save a copy…", ButtonVariant::Secondary).clicked() {
+                            self.author.create = Some(Create {
+                                copy_of: Some((path.to_owned(), d.revision)),
+                                name: format!("{} copy", &path[..path.len() - 3]),
+                                text: d.text.clone(),
+                                focus: true,
+                                error: String::new(),
+                            });
+                        }
+                        if ui_chip_button(ui, "Compare with disk", d.review.is_some()).clicked() {
+                            if d.review.is_some() {
+                                d.review = None;
+                            } else if let Some(store) = &self.author.store {
+                                d.begin_review(store, path);
+                            }
+                        }
+                    });
+                    let mut refresh = false;
+                    let mut discard = false;
+                    if let Some(review) = &d.review {
+                        if !review.notice.is_empty() {
+                            ui.colored_label(tokens().warning, &review.notice);
+                        } else if review.revision != d.revision {
+                            ui.colored_label(
+                                tokens().warning,
+                                "Your draft changed since comparison opened. Review again before discarding.",
+                            );
+                        }
+                        if let Some(snapshot) = &review.snapshot {
+                            ScrollArea::vertical().max_height(130.).show(ui, |ui| {
+                                ui.monospace(&snapshot.text);
+                            });
+                        } else {
+                            ui.colored_label(tokens().warning, &review.error);
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            discard = ui_button_enabled(
+                                ui,
+                                !d.has_pending() && review.snapshot.is_some(),
+                                "Discard draft and reload disk version",
+                                ButtonVariant::Danger,
+                            )
+                            .clicked();
+                            if ui_button(ui, "Refresh disk version", ButtonVariant::Ghost).clicked()
+                            {
+                                refresh = true;
+                            }
                         });
                     }
-                    ui.toggle_value(&mut d.confirm, "Compare with disk");
-                });
-                if d.confirm {
-                    if let Some(i) = id {
-                        ScrollArea::vertical().max_height(130.).show(ui, |ui| {
-                            ui.monospace(self.g.nodes[i].info.source.as_ref());
-                        });
-                    } else {
-                        ui.weak("The original file is absent from the index.");
-                    }
-                    if ui
-                        .add_enabled(
-                            d.pending.is_none(),
-                            Button::new("Discard draft and reload disk version"),
-                        )
-                        .clicked()
-                    {
+                    if refresh {
                         if let Some(store) = &self.author.store {
-                            match store.load(path).and_then(|s| store.clear(path).map(|_| s)) {
-                                Ok(s) => d = Copy::new(s),
-                                Err(e) => d.error = e.to_string(),
+                            d.begin_review(store, path);
+                        }
+                    } else if discard {
+                        if let Some(store) = &self.author.store {
+                            if let Err(e) = d.discard_reviewed(store, path) {
+                                d.error = e.to_string();
                             }
                         }
                     }
-                }
-            });
+                },
+            );
         }
         let rendered = if other || mode == Mode::Read {
             d.dirty
@@ -696,6 +1380,20 @@ impl App {
         let mut action = None;
         let mut create = None;
         if rendered {
+            if !other && mode != Mode::Read {
+                if let Some(jump) = self.author.take_jump(path) {
+                    let applied = d.text.as_str() == jump.source.as_ref()
+                        && span_for_mark(&d.text, jump.offset)
+                            .is_some_and(|span| d.editor.select_match(&d.text, span));
+                    if !applied {
+                        self.reader.find_open = true;
+                        self.platform.notify(
+                            "Draft changed since indexing; use Find to locate this passage.",
+                            false,
+                        );
+                    }
+                }
+            }
             if !other && self.reader.find_open {
                 if mode == Mode::Read {
                     mode = Mode::Write;
@@ -758,11 +1456,18 @@ impl App {
                 }
             };
             if let Some(rect) = source {
-                let mut child = pane(ui, rect, "markdown");
+                let prefs = self.note_prefs(path);
+                // Single-pane Write already has a 12 pt desk inset per side.
+                let outer = if preview.is_none() { 24.0 } else { 0.0 };
+                let measure = prefs.manuscript_width(rect.width() + outer);
+                // TextEdit contributes a further 12 pt per edge.
+                let frame = (measure + 24.0).min(rect.width()).max(0.0);
+                let bounds = Rect::from_center_size(rect.center(), vec2(frame, rect.height()));
+                let mut child = pane(ui, bounds, "markdown");
                 child
                     .style_mut()
                     .text_styles
-                    .insert(TextStyle::Monospace, FontId::monospace(self.prefs.size));
+                    .insert(TextStyle::Monospace, FontId::monospace(prefs.size));
                 let focus = d.focus && !self.author.modal() && !self.commands.is_open();
                 let out = d.editor.show(&mut child, &mut d.text, &self.g, path, focus);
                 if focus {
@@ -805,45 +1510,97 @@ impl App {
         rendered
     }
     pub(super) fn first_note(&mut self, ui: &mut Ui) {
+        let t = tokens();
         let space = self
             .root
             .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned();
-        let top = (ui.available_height() * 0.37 - 90.).max(4.);
-        ScrollArea::vertical().show(ui, |ui| {
-            ui.add_space(top);
-            ui.vertical_centered(|ui| {
-                brand(ui, 98.);
-                ui.add_space(15.);
-                ui.label(
-                    RichText::new(space)
-                        .font(semibold(30.))
-                        .color(tokens().text),
-                );
-                ui.label(
-                    RichText::new("Write your first Markdown note in this folder.")
-                        .size(16.)
-                        .color(tokens().secondary),
-                );
-                ui.add_space(20.);
-                if ui
-                    .add(
-                        Button::new(RichText::new("New note      Ctrl+N").color(tokens().lavender))
-                            .fill(tokens().purple_bg)
-                            .min_size(vec2(182., 38.)),
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Current folder".to_owned());
+        let busy = self.platform.rebuilding || (self.worker.is_none() && self.error.is_empty());
+        let retry = !busy && !self.error.is_empty();
+        let create = !busy && !retry && self.author.store.is_some();
+        let (title, detail) = if busy {
+            (
+                "Reading your notes",
+                "Viro is checking this folder for Markdown files.",
+            )
+        } else if retry {
+            (
+                "Check the index",
+                "Some notes may not be visible yet. Try indexing again.",
+            )
+        } else if create {
+            (
+                "Start a note",
+                "Your notes are Markdown files in this folder.",
+            )
+        } else {
+            (
+                "This window is read-only",
+                "Open a folder with Markdown files to read them here.",
+            )
+        };
+        let height = ui.available_height().min(ui.clip_rect().height());
+        let top = if self.ws.view() == View::Home {
+            SPACE_MD
+        } else {
+            ((height - 272.) * 0.38).clamp(SPACE_SM, 128.)
+        };
+        ScrollArea::vertical()
+            .id_salt("viro-first-note")
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                ui.add_space(top);
+                ui.vertical_centered(|ui| {
+                    brand(ui, 64.);
+                    ui.add_space(SPACE_SM);
+                    ui.add(
+                        Label::new(
+                            RichText::new(space.as_str())
+                                .font(semibold(13.))
+                                .color(t.secondary),
+                        )
+                        .truncate(),
                     )
-                    .clicked()
-                {
-                    self.new_note("");
-                }
-                ui.add_space(4.);
-                if ui.link("Open another folder…").clicked() {
-                    self.pick_vault(ui.ctx());
-                }
+                    .on_hover_text(space.as_str());
+                    ui.add_space(SPACE_XS);
+                    ui.label(RichText::new(title).font(semibold(24.)).color(t.text));
+                    ui.add(
+                        Label::new(RichText::new(detail).size(14.).color(if retry {
+                            t.warning
+                        } else {
+                            t.secondary
+                        }))
+                        .wrap(),
+                    );
+                    ui.add_space(SPACE_LG);
+                    if create {
+                        if ui_button_sized(ui, "New note", ButtonVariant::Primary, CONTROL_LG)
+                            .on_hover_text(self.ws.keys.hint(Action::NewNote))
+                            .clicked()
+                        {
+                            self.new_note("");
+                        }
+                    } else if retry
+                        && ui_button_sized(ui, "Retry indexing", ButtonVariant::Primary, CONTROL_LG)
+                            .clicked()
+                    {
+                        self.execute(Action::Rebuild, ui.ctx());
+                    }
+                    if create || retry {
+                        ui.add_space(SPACE_XS);
+                    }
+                    let variant = if busy || create || retry {
+                        ButtonVariant::Ghost
+                    } else {
+                        ButtonVariant::Primary
+                    };
+                    if ui_icon_text_button(ui, Icon::FolderOpen, "Open folder", variant).clicked() {
+                        self.pick_vault(ui.ctx());
+                    }
+                    ui.add_space(SPACE_LG);
+                });
             });
-        });
     }
 }
 fn pane(ui: &mut Ui, rect: Rect, key: &str) -> Ui {
@@ -895,9 +1652,66 @@ mod tests {
         (dir, store)
     }
 
+    #[test]
+    fn daily_note_prepares_once_and_never_creates_before_confirmation() {
+        let (dir, store) = store();
+        let root = dir.0.join("space");
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        app.author = Desk {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let path = "2028-02-29.md";
+        app.open_daily_path(path, false);
+        assert!(app.author.create.is_none());
+        app.open_daily_path(path, true);
+        assert_eq!(app.author.create.as_ref().unwrap().name, path);
+        app.open_daily_path("2028-03-01.md", true);
+        assert_eq!(app.author.create.take().unwrap().name, path);
+        assert!(!root.join(path).exists());
+        let snapshot = store.create(path, "draft base").unwrap();
+        let mut doc = Copy::new(snapshot);
+        doc.text.push_str(" unsaved");
+        doc.changed();
+        app.author.docs.insert(path.into(), doc);
+        app.open_daily_path(path, false);
+        assert_eq!(app.ws.current().page.path, path);
+        let tabs = app.ws.tabs.len();
+        app.open_daily_path(path, true);
+        assert_eq!(app.ws.tabs.len(), tabs);
+        assert!(app.author.create.is_none());
+        assert_eq!(app.author.docs[path].text, "draft base unsaved");
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), "draft base");
+    }
+
+    #[test]
+    fn daily_note_in_read_only_space_opens_indexed_note_but_never_offers_creation() {
+        let (dir, _store) = store();
+        let ctx = Context::default();
+        let mut app = App::new(dir.0.join("space"), &ctx);
+        app.author = Desk::default();
+        let path = "2028-02-29.md";
+        let files: crate::parse::Files = [(
+            path.into(),
+            crate::parse::File {
+                stamp: (std::time::UNIX_EPOCH, 0),
+                data: Some(crate::parse::scan("# Leap day")),
+            },
+        )]
+        .into_iter()
+        .collect();
+        app.g = Arc::new(Graph::build(&files));
+        app.open_daily_path(path, true);
+        assert_eq!(app.ws.current().page.path, path);
+        app.open_daily_path("2028-03-01.md", true);
+        assert!(app.author.create.is_none());
+        assert_eq!(app.ws.current().page.path, path);
+    }
+
     fn finish(doc: &mut Copy, ctx: &Context) {
         let deadline = Instant::now() + Duration::from_secs(10);
-        while doc.pending.is_some() {
+        while doc.has_pending() {
             doc.poll(ctx);
             assert!(Instant::now() < deadline);
             std::thread::sleep(Duration::from_millis(2));
@@ -907,13 +1721,14 @@ mod tests {
     #[test]
     fn later_typing_survives_save_completion_and_navigation() {
         let (_fixture, store) = store();
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
         let ctx = Context::default();
         let path = "Albedo.md";
         let mut doc = Copy::new(store.create(path, "# Field").unwrap());
         doc.text.push_str("\nFirst");
         doc.changed();
         doc.requested = true;
-        doc.schedule(&ctx, &store, path);
+        doc.schedule(&ctx, &store, &lane, path);
         doc.text.push_str("\nSecond");
         doc.changed();
         finish(&mut doc, &ctx);
@@ -926,19 +1741,23 @@ mod tests {
         };
         desk.docs.insert(path.into(), doc);
         assert!(desk.ready_to_leave(&ctx));
-        assert_eq!(store.recover().unwrap()[0].text, "# Field\nFirst\nSecond");
+        assert_eq!(
+            store.recover().unwrap().drafts[0].text,
+            "# Field\nFirst\nSecond"
+        );
         let doc = desk.docs.get_mut(path).unwrap();
         doc.last_edit = Instant::now() - Duration::from_secs(9);
-        doc.schedule(&ctx, &store, path);
+        doc.schedule(&ctx, &store, &lane, path);
         finish(doc, &ctx);
         assert!(!doc.dirty);
-        assert!(store.recover().unwrap().is_empty());
+        assert!(store.recover().unwrap().drafts.is_empty());
         assert_eq!(store.load(path).unwrap().text, doc.text);
     }
 
     #[test]
     fn continuous_input_gets_a_checkpoint_without_autosaving() {
         let (_fixture, store) = store();
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
         let ctx = Context::default();
         let path = "Series.md";
         let mut doc = Copy::new(store.create(path, "old").unwrap());
@@ -946,15 +1765,16 @@ mod tests {
         doc.changed();
         doc.unprotected_since = Some(Instant::now() - Duration::from_secs(4));
         doc.changed();
-        doc.schedule(&ctx, &store, path);
+        doc.schedule(&ctx, &store, &lane, path);
         finish(&mut doc, &ctx);
-        assert_eq!(store.recover().unwrap()[0].text, doc.text);
+        assert_eq!(store.recover().unwrap().drafts[0].text, doc.text);
         assert_eq!(store.load(path).unwrap().text, "old");
     }
 
     #[test]
     fn conflicting_autosave_does_not_repeat_or_destroy_the_draft() {
         let (fixture, store) = store();
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
         let path = "Notes.md";
         let ctx = Context::default();
         let mut doc = Copy::new(store.create(path, "one").unwrap());
@@ -962,15 +1782,15 @@ mod tests {
         doc.changed();
         fs::write(fixture.0.join("space").join(path), "external").unwrap();
         doc.last_edit = Instant::now() - Duration::from_secs(10);
-        doc.schedule(&ctx, &store, path);
+        doc.schedule(&ctx, &store, &lane, path);
         finish(&mut doc, &ctx);
         assert!(doc.dirty && !doc.error.is_empty());
         assert_eq!(store.load(path).unwrap().text, "external");
-        assert_eq!(store.recover().unwrap()[0].text, "two");
-        doc.schedule(&ctx, &store, path);
+        assert_eq!(store.recover().unwrap().drafts[0].text, "two");
+        doc.schedule(&ctx, &store, &lane, path);
         finish(&mut doc, &ctx);
-        doc.schedule(&ctx, &store, path);
-        assert!(doc.pending.is_none());
+        doc.schedule(&ctx, &store, &lane, path);
+        assert!(!doc.has_pending());
     }
 
     #[test]
@@ -1002,5 +1822,431 @@ mod tests {
         assert!(!matches(&g));
         assert_eq!(g.nodes[0].incoming, vec![1]);
         assert_eq!(g.nodes[1].outgoing, vec![0]);
+    }
+
+    #[test]
+    fn discard_requires_reconfirmation_when_disk_bytes_change() {
+        let (fixture, store) = store();
+        let path = "Notes.md";
+        let disk_path = fixture.0.join("space").join(path);
+        let base = store.create(path, "v1\r\n").unwrap();
+        let mut doc = Copy::new(base.clone());
+        doc.text = "my draft".into();
+        doc.changed();
+        store.checkpoint(path, &base, &doc.text).unwrap();
+        doc.journal = doc.revision;
+
+        fs::write(&disk_path, "v2\r\n").unwrap();
+        doc.begin_review(&store, path);
+        assert_eq!(
+            doc.review
+                .as_ref()
+                .and_then(|r| r.snapshot.as_ref())
+                .map(|s| s.text.as_str()),
+            Some("v2\n")
+        );
+
+        // Disk content changes after comparison opened: discard must keep draft and journal.
+        fs::write(&disk_path, "v3\r\n").unwrap();
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::ReviewAgain
+        );
+        assert!(doc.dirty);
+        assert_eq!(doc.text, "my draft");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "my draft");
+        let review = doc.review.as_ref().unwrap();
+        assert_eq!(review.snapshot.as_ref().unwrap().text, "v3\n");
+        assert!(!review.notice.is_empty());
+
+        // Disk line endings change (same normalized text, different raw bytes): still require reconfirmation.
+        fs::write(&disk_path, "v3\n").unwrap();
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::ReviewAgain
+        );
+        assert!(doc.dirty);
+        assert_eq!(doc.text, "my draft");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "my draft");
+
+        // Confirming again with matching disk bytes and draft revision clears journal and reloads.
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::Discarded
+        );
+        assert!(!doc.dirty);
+        assert_eq!(doc.text, "v3\n");
+        assert!(doc.review.is_none());
+        assert_eq!(*doc.base, store.load(path).unwrap());
+        assert!(store.recover().unwrap().drafts.is_empty());
+    }
+
+    #[test]
+    fn discard_guards_against_draft_edits_missing_file_and_pending_writes() {
+        let (fixture, store) = store();
+        let path = "Draft.md";
+        let disk_path = fixture.0.join("space").join(path);
+        let base = store.create(path, "disk1").unwrap();
+        let mut doc = Copy::new(base.clone());
+        doc.text = "draft1".into();
+        doc.changed();
+        store.checkpoint(path, &base, &doc.text).unwrap();
+        doc.journal = doc.revision;
+
+        // Draft edited after opening review -> must reconfirm.
+        doc.begin_review(&store, path);
+        doc.text = "draft2".into();
+        doc.changed();
+        store.checkpoint(path, &base, &doc.text).unwrap();
+        doc.journal = doc.revision;
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::ReviewAgain
+        );
+        assert_eq!(doc.text, "draft2");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "draft2");
+        assert_eq!(doc.review.as_ref().unwrap().revision, doc.revision);
+
+        // Disk file disappears before confirmation -> error, draft and journal stay intact.
+        fs::remove_file(&disk_path).unwrap();
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        assert_eq!(doc.text, "draft2");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "draft2");
+        assert!(doc.review.as_ref().unwrap().snapshot.is_none());
+
+        // Disk file reappears -> must review the restored file before discarding.
+        fs::write(&disk_path, "disk2").unwrap();
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::ReviewAgain
+        );
+        assert_eq!(doc.text, "draft2");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "draft2");
+
+        // In-flight write blocks discard without clearing the journal.
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        doc.pending.push_back(Pending {
+            id: 99,
+            revision: doc.revision,
+            kind: WriteKind::Checkpoint,
+            rx: reply_rx,
+        });
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::ReviewAgain
+        );
+        assert_eq!(doc.text, "draft2");
+        assert_eq!(store.recover().unwrap().drafts[0].text, "draft2");
+        let _ = reply_tx.send(WriteReply {
+            revision: doc.revision,
+            kind: WriteKind::Checkpoint,
+            result: Ok(Written::Journal),
+        });
+        finish(&mut doc, &Context::default());
+
+        // Once idle and matching reviewed disk + revision, discard succeeds.
+        assert_eq!(
+            doc.discard_reviewed(&store, path).unwrap(),
+            DiscardOutcome::Discarded
+        );
+        assert_eq!(doc.text, "disk2");
+        assert!(!doc.dirty);
+        assert!(store.recover().unwrap().drafts.is_empty());
+    }
+
+    #[test]
+    fn desk_recovery_isolates_bad_journal_and_preserves_good_drafts() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("space");
+        fs::create_dir(&root).unwrap();
+        let store = Store::at(&root, &fixture.0).unwrap();
+        let good = store.create("Good.md", "good disk").unwrap();
+        let broken = store.create("Broken.md", "broken disk").unwrap();
+        store.create("Other.md", "other disk").unwrap();
+        store.checkpoint("Good.md", &good, "good draft").unwrap();
+        store
+            .checkpoint("Broken.md", &broken, "broken draft")
+            .unwrap();
+        let bad_journal = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "space"))
+            .unwrap();
+        let broken_file = fs::read_dir(&bad_journal)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| {
+                fs::read_to_string(p)
+                    .ok()
+                    .is_some_and(|s| s.contains("\"Broken.md\""))
+            })
+            .unwrap();
+        fs::write(&broken_file, "{truncated").unwrap();
+        drop(store);
+
+        let desk = Desk::from_open(Store::at(&root, &fixture.0));
+        assert!(desk.store.is_some());
+        assert!(!desk.warning.is_empty());
+        assert_eq!(desk.docs["Good.md"].text, "good draft");
+        assert!(!desk.docs.contains_key("Broken.md"));
+        assert!(!desk.can_edit("Broken.md"));
+        assert!(desk.blocked_reason("Broken.md").is_some());
+        assert!(desk.can_edit("Good.md"));
+        assert!(desk.can_edit("Other.md"));
+        assert_eq!(fs::read_to_string(&broken_file).unwrap(), "{truncated");
+    }
+
+    #[test]
+    fn desk_falls_back_to_read_only_when_journal_directory_enumeration_fails() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("space");
+        fs::create_dir(&root).unwrap();
+        let store = Store::at(&root, &fixture.0).unwrap();
+        let drafts_dir = fs::read_dir(&fixture.0)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n != "space"))
+            .unwrap();
+        fs::remove_dir(&drafts_dir).unwrap();
+
+        let desk = Desk::from_open(Ok(store));
+        assert!(desk.store.is_none());
+        assert!(desk.warning.starts_with("Read-only"));
+    }
+
+    #[test]
+    fn write_lane_coalesces_unstarted_checkpoints_preserves_explicit_saves_and_bounds_queue() {
+        let (_fixture, store) = store();
+        let ctx = Context::default();
+        let base_a = Arc::new(store.create("A.md", "a0").unwrap());
+        let base_b = Arc::new(store.create("B.md", "b0").unwrap());
+        let base_c = Arc::new(store.create("C.md", "c0").unwrap());
+
+        let lane = WriteLane::new(2);
+        lane.set_paused(true);
+
+        // Two unstarted checkpoints for A.md coalesce into a single queued op.
+        let t1 = lane
+            .submit(
+                "A.md".into(),
+                1,
+                WriteKind::Checkpoint,
+                base_a.clone(),
+                "a1".into(),
+                store.clone(),
+                ctx.clone(),
+            )
+            .unwrap();
+        assert!(t1.replaced.is_none());
+        let t2 = lane
+            .submit(
+                "A.md".into(),
+                2,
+                WriteKind::Checkpoint,
+                base_a.clone(),
+                "a2".into(),
+                store.clone(),
+                ctx.clone(),
+            )
+            .unwrap();
+        assert_eq!(t2.replaced, Some(t1.id));
+        assert_eq!(lane.queued_len(), 1);
+
+        // An unstarted explicit save is NEVER coalesced by a subsequent checkpoint.
+        let save_b = lane
+            .submit(
+                "B.md".into(),
+                1,
+                WriteKind::ExplicitSave,
+                base_b.clone(),
+                "b1".into(),
+                store.clone(),
+                ctx.clone(),
+            )
+            .unwrap();
+        assert!(save_b.replaced.is_none());
+        assert_eq!(lane.queued_len(), 2);
+
+        // Queue is bounded at capacity 2: a third distinct path is rejected cleanly.
+        assert!(lane
+            .submit(
+                "C.md".into(),
+                1,
+                WriteKind::Checkpoint,
+                base_c,
+                "c1".into(),
+                store.clone(),
+                ctx.clone(),
+            )
+            .is_none());
+
+        lane.set_paused(false);
+        let r_a = t2.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r_a.revision, 2);
+        assert!(matches!(r_a.result, Ok(Written::Journal)));
+        let r_b = save_b.rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(r_b.revision, 1);
+        assert!(matches!(r_b.result, Ok(Written::Saved(_))));
+
+        assert_eq!(store.recover().unwrap().drafts[0].text, "a2");
+        assert_eq!(store.load("B.md").unwrap().text, "b1");
+    }
+
+    #[test]
+    fn ready_to_leave_waits_for_pending_write_and_protects_latest_revision() {
+        let (_fixture, store) = store();
+        let ctx = Context::default();
+        let path = "Exit.md";
+        let base = store.create(path, "v0").unwrap();
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
+        lane.set_paused(true);
+
+        let mut doc = Copy::new(base);
+        doc.text = "v1".into();
+        doc.changed();
+        doc.last_edit = Instant::now() - Duration::from_secs(1);
+        doc.schedule(&ctx, &store, &lane, path);
+        assert!(doc.has_pending());
+
+        // User makes another edit while rev 1 is still pending.
+        doc.text = "v2".into();
+        doc.changed();
+
+        let mut desk = Desk {
+            store: Some(store.clone()),
+            writes: Some(lane),
+            ..Default::default()
+        };
+        desk.docs.insert(path.into(), doc);
+
+        // Must refuse to leave while rev 1 is still pending.
+        assert!(!desk.ready_to_leave(&ctx));
+        desk.writes.as_ref().unwrap().set_paused(false);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !desk.ready_to_leave(&ctx) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // Latest revision (v2) is durably checkpointed before leaving.
+        assert_eq!(store.recover().unwrap().drafts[0].text, "v2");
+    }
+
+    #[test]
+    fn hidden_drafts_lists_all_dirty_and_errored_drafts_in_stable_order() {
+        let (_fixture, store) = store();
+        let mut desk = Desk {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        for (name, edit, err, jerr) in [
+            ("Zeta.md", "z1", "", ""),
+            ("Alpha.md", "a1", "Changed on disk.", ""),
+            ("Middle.md", "m1", "", "disk full"),
+        ] {
+            let base = store.create(name, "base").unwrap();
+            let mut doc = Copy::new(base);
+            doc.text = edit.into();
+            doc.changed();
+            doc.error = err.into();
+            doc.journal_error = jerr.into();
+            desk.docs.insert(name.into(), doc);
+        }
+
+        // Viewing Graph shows all 3 hidden drafts in sorted path order with status.
+        let graph_place = Place {
+            view: View::Graph,
+            ..Default::default()
+        };
+        let all = desk.hidden_drafts(&graph_place, false);
+        assert_eq!(
+            all,
+            vec![
+                HiddenDraft {
+                    path: "Alpha.md".into(),
+                    status: "Check file",
+                    has_error: true,
+                },
+                HiddenDraft {
+                    path: "Middle.md".into(),
+                    status: "Backup failed",
+                    has_error: true,
+                },
+                HiddenDraft {
+                    path: "Zeta.md".into(),
+                    status: "Unsaved",
+                    has_error: false,
+                },
+            ]
+        );
+
+        // Viewing Alpha.md hides Alpha.md from the strip, still listing Middle.md and Zeta.md.
+        let alpha_place = Place {
+            view: View::Note,
+            path: "Alpha.md".into(),
+            ..Default::default()
+        };
+        let others = desk.hidden_drafts(&alpha_place, false);
+        assert_eq!(
+            others.iter().map(|d| d.path.as_str()).collect::<Vec<_>>(),
+            vec!["Middle.md", "Zeta.md"]
+        );
+
+        // Opening search covers the active note, so all 3 drafts are listed again.
+        assert_eq!(desk.hidden_drafts(&alpha_place, true).len(), 3);
+    }
+
+    #[test]
+    fn open_note_mark_jumps_in_write_and_split_and_falls_back_to_find_when_draft_diverged() {
+        let fixture = Fixture::new();
+        let root = fixture.0.join("space");
+        fs::create_dir(&root).unwrap();
+        let store = Store::at(&root, &fixture.0).unwrap();
+        let body = "# Intro\n\nSee [[Target]] in paragraph.\n";
+        let base = store.create("Note.md", body).unwrap();
+        let target_offset = body.find("[[Target]]").unwrap();
+
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        let files: crate::parse::Files = [(
+            "Note.md".into(),
+            crate::parse::File {
+                stamp: (std::time::SystemTime::UNIX_EPOCH, 0),
+                data: Some(crate::parse::scan(&base.text)),
+            },
+        )]
+        .into_iter()
+        .collect();
+        app.g = Arc::new(Graph::build(&files));
+        app.author.reopen_from(Ok(store));
+
+        // Open note in Write mode with a backlink/search offset -> exact match selected.
+        app.open_note(0, Some(target_offset), 0);
+        app.edit_current(false);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                app.note_desk(ui, "Note.md", Some(0), false);
+            });
+        });
+        assert!(!app.reader.find_open);
+        assert!(app.author.pending_jump.is_none());
+
+        // Now diverge the draft and jump again with an offset -> must NOT clobber edits; opens Find.
+        {
+            let doc = app.author.docs.get_mut("Note.md").unwrap();
+            doc.text = "Edited draft completely\n".into();
+            doc.changed();
+        }
+        app.open_note(0, Some(target_offset), 0);
+        let _ = ctx.run(RawInput::default(), |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                app.note_desk(ui, "Note.md", Some(0), false);
+            });
+        });
+        assert!(app.reader.find_open);
+        assert_eq!(app.author.docs["Note.md"].text, "Edited draft completely\n");
     }
 }

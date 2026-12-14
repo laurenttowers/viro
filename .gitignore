@@ -1,6 +1,7 @@
 /target
 /bin
 /.omc
+/.agent/logs/
 
 /tests/fixtures/*.md
 *.log

@@ -80,136 +80,185 @@ impl Page<'_> {
         let key = ui.id().with("column");
         let mut sort = ui.data(|d| d.get_temp::<(usize, bool)>(key));
         let mut table = self.layout.rows.remove(&key).unwrap_or_else(|| {
-            TableLayout::new(rows, align.len(), self.app.prefs.size, ui.available_width())
+            TableLayout::new(rows, align.len(), self.prefs.size, ui.available_width())
         });
         table.sort_by(rows, sort);
-        ui.spacing_mut().item_spacing.y = 4.;
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(format!("{} rows", rows.len() - 1))
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 4.;
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if rows.len() == 2 {
+                        "1 row".to_owned()
+                    } else {
+                        format!("{} rows", rows.len() - 1)
+                    })
                     .size(12.)
                     .color(tokens().muted),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if icon_button(ui, Icon::Copy, "Copy as Markdown").clicked() {
-                    ui.ctx().copy_text(doc.raw[p.span.clone()].to_owned());
-                }
-                if ui
-                    .small_button("TSV")
-                    .on_hover_text("Copy tab-separated values")
-                    .clicked()
-                {
-                    let tsv = table
-                        .order
-                        .iter()
-                        .map(|&i| {
-                            rows[i]
-                                .iter()
-                                .map(|c| c.job.text.replace(['\n', '\t'], " "))
-                                .collect::<Vec<_>>()
-                                .join("\t")
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    ui.ctx().copy_text(tsv)
-                }
-                if sort.is_some() && ui.small_button("Reset sort").clicked() {
-                    sort = None;
-                }
-            });
-        });
-        ScrollArea::horizontal().id_salt("grid").show(ui, |ui| {
-            ui.spacing_mut().item_spacing = Vec2::ZERO;
-            for (r, &i) in table.order.iter().enumerate() {
-                if i > 0 && !self.scroll && skip_height(ui, table.heights[i]) {
-                    continue;
-                }
-                let bg = ui.painter().add(Shape::Noop);
-                let row = ui
-                    .horizontal_top(|ui| {
-                        for (k, (cell, &width)) in rows[i].iter().zip(&table.widths).enumerate() {
-                            ui.push_id((i, k), |ui| {
-                                ui.allocate_ui_with_layout(
-                                    vec2(width, 0.),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        egui_frame(Color32::TRANSPARENT, 8).show(ui, |ui| {
-                                            ui.set_width(width - 16.);
-                                            let a = match align[k] {
-                                                Alignment::Right => Align::Max,
-                                                Alignment::Center => Align::Center,
-                                                Alignment::None
-                                                    if cell.job.text.parse::<f64>().is_ok() =>
-                                                {
-                                                    Align::Max
-                                                }
-                                                _ => Align::Min,
-                                            };
-                                            let mark =
-                                                self.mark.and_then(|m| cell.anchor(&doc.raw, m));
-                                            if i == 0 {
-                                                self.table_header(
-                                                    ui, cell, width, k, mark, &mut sort,
-                                                );
-                                            } else if matches!(cell.kind, Block::Text) {
-                                                let mut job = cell.job.clone();
-                                                for s in &mut job.sections {
-                                                    s.format.font_id.size =
-                                                        s.format.font_id.size.min(14.);
-                                                }
-                                                self.label(ui, cell, job, mark, width - 16., a);
-                                            } else {
-                                                self.blocks(ui, doc, std::slice::from_ref(cell))
-                                            }
-                                        });
-                                    },
-                                );
-                            });
-                        }
-                    })
-                    .response
-                    .rect;
-                if rows[i].iter().all(|c| matches!(c.kind, Block::Text)) {
-                    table.heights[i] = row.height();
-                }
-                let fill = if i == 0 {
-                    tokens().input
-                } else if ui.rect_contains_pointer(row) {
-                    tokens().hover
-                } else if r % 2 == 0 {
-                    tokens().panel
-                } else {
-                    tokens().bg
-                };
-                let radius = if i == 0 {
-                    CornerRadius {
-                        nw: 7,
-                        ne: 7,
-                        ..Default::default()
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if icon_button(ui, Icon::Copy, "Copy as Markdown").clicked() {
+                        ui.ctx().copy_text(doc.raw[p.span.clone()].to_owned());
                     }
-                } else {
-                    CornerRadius::ZERO
-                };
-                ui.painter().set(bg, Shape::rect_filled(row, radius, fill));
-                ui.painter().hline(
-                    row.x_range(),
-                    row.bottom(),
-                    Stroke::new(
-                        1_f32,
-                        if i == 0 {
-                            tokens().border
-                        } else {
-                            tokens().subtle
-                        },
+                    if ui_button_sized(ui, "TSV", ButtonVariant::Secondary, CONTROL_SM)
+                        .on_hover_text("Copy tab-separated values")
+                        .clicked()
+                    {
+                        let tsv = table
+                            .order
+                            .iter()
+                            .map(|&i| {
+                                rows[i]
+                                    .iter()
+                                    .map(|c| c.job.text.replace(['\n', '\t'], " "))
+                                    .collect::<Vec<_>>()
+                                    .join("\t")
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        ui.ctx().copy_text(tsv)
+                    }
+                    if sort.is_some()
+                        && ui_button_sized(ui, "Reset sort", ButtonVariant::Secondary, CONTROL_SM)
+                            .clicked()
+                    {
+                        sort = None;
+                    }
+                });
+            });
+            ScrollArea::horizontal().id_salt("grid").show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let top_left = ui.next_widget_position();
+                let radius = radius_lg();
+                for (r, &i) in table.order.iter().enumerate() {
+                    if i > 0 && !self.scroll && skip_height(ui, table.heights[i]) {
+                        continue;
+                    }
+                    let bg = ui.painter().add(Shape::Noop);
+                    let row = ui
+                        .horizontal_top(|ui| {
+                            for (k, (cell, &width)) in rows[i].iter().zip(&table.widths).enumerate()
+                            {
+                                ui.push_id((i, k), |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2(width, 0.),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            egui_frame(Color32::TRANSPARENT, 8).show(ui, |ui| {
+                                                ui.set_width(width - 16.);
+                                                let a = match align[k] {
+                                                    Alignment::Right => Align::Max,
+                                                    Alignment::Center => Align::Center,
+                                                    Alignment::None
+                                                        if i != 0
+                                                            && cell
+                                                                .job
+                                                                .text
+                                                                .parse::<f64>()
+                                                                .is_ok() =>
+                                                    {
+                                                        Align::Max
+                                                    }
+                                                    _ => Align::Min,
+                                                };
+                                                let mark = self
+                                                    .mark
+                                                    .and_then(|m| cell.anchor(&doc.raw, m));
+                                                if i == 0 {
+                                                    self.table_header(
+                                                        ui,
+                                                        (doc, cell),
+                                                        a,
+                                                        k,
+                                                        mark,
+                                                        &mut sort,
+                                                    );
+                                                } else if matches!(cell.kind, Block::Text) {
+                                                    let mut job = cell.job.clone();
+                                                    for s in &mut job.sections {
+                                                        s.format.font_id.size =
+                                                            s.format.font_id.size.min(14.);
+                                                    }
+                                                    self.label(
+                                                        ui,
+                                                        (doc, cell),
+                                                        job,
+                                                        mark,
+                                                        width - 16.,
+                                                        a,
+                                                    );
+                                                } else {
+                                                    self.blocks(ui, doc, std::slice::from_ref(cell))
+                                                }
+                                            });
+                                        },
+                                    );
+                                });
+                            }
+                        })
+                        .response
+                        .rect;
+                    if rows[i].iter().all(|c| matches!(c.kind, Block::Text)) {
+                        table.heights[i] = row.height();
+                    }
+                    let fill = if i == 0 {
+                        tokens().input
+                    } else if ui.rect_contains_pointer(row) {
+                        tokens().hover
+                    } else if r % 2 == 0 {
+                        tokens().panel
+                    } else {
+                        tokens().bg
+                    };
+                    let top = if r == 0 { radius } else { 0. };
+                    let last = r + 1 == table.order.len();
+                    let bottom = if last { radius } else { 0. };
+                    // Reserve the background before laying out cells so links and selection paint above it.
+                    let mut fill_rect = row.shrink2(vec2(0.5, 0.));
+                    if r == 0 {
+                        fill_rect.min.y += 0.5;
+                    }
+                    if last {
+                        fill_rect.max.y -= 0.5;
+                    }
+                    ui.painter().set(
+                        bg,
+                        squircle::shape(fill_rect, [top, top, bottom, bottom], fill, Stroke::NONE),
+                    );
+                    if !last {
+                        ui.painter().hline(
+                            row.x_range(),
+                            row.bottom(),
+                            Stroke::new(
+                                1_f32,
+                                if i == 0 {
+                                    tokens().border
+                                } else {
+                                    tokens().subtle
+                                },
+                            ),
+                        );
+                    }
+                    let mut x = row.left();
+                    for width in table.widths.iter().take(table.widths.len() - 1) {
+                        x += width;
+                        ui.painter()
+                            .vline(x, row.y_range(), Stroke::new(1_f32, tokens().subtle));
+                    }
+                }
+                let bounds = Rect::from_min_max(
+                    top_left,
+                    pos2(
+                        top_left.x + table.widths.iter().sum::<f32>(),
+                        ui.min_rect().bottom(),
                     ),
                 );
-                let mut x = row.left();
-                for width in table.widths.iter().take(table.widths.len() - 1) {
-                    x += width;
-                    ui.painter()
-                        .vline(x, row.y_range(), Stroke::new(1_f32, tokens().subtle));
-                }
-            }
+                paint_squircle_stroke(
+                    ui.painter(),
+                    bounds,
+                    radius,
+                    Stroke::new(1_f32, tokens().border),
+                );
+            });
         });
         ui.data_mut(|d| {
             if let Some(s) = sort {
@@ -224,14 +273,14 @@ impl Page<'_> {
     fn table_header(
         &mut self,
         ui: &mut Ui,
-        cell: &Paragraph,
-        width: f32,
+        (doc, cell): (&Document, &Paragraph),
+        align: Align,
         k: usize,
         mark: Option<usize>,
         sort: &mut Option<(usize, bool)>,
     ) {
         ui.horizontal(|ui| {
-            let w = (width - 48.).max(32.);
+            let w = (ui.available_width() - CONTROL - 4.).max(32.);
             let mut job = cell.job.clone();
             for s in &mut job.sections {
                 s.format.font_id = semibold(14.);
@@ -239,8 +288,9 @@ impl Page<'_> {
             }
             ui.allocate_ui_with_layout(vec2(w, 0.), Layout::top_down(Align::Min), |ui| {
                 ui.set_width(w);
-                self.label(ui, cell, job, mark, w, Align::Min)
+                self.label(ui, (doc, cell), job, mark, w, align)
             });
+            ui.add_space(4.);
             let (icon, hint) = match *sort {
                 Some((j, false)) if j == k => (Icon::ChevronUp, "Ascending · Sort descending"),
                 Some((j, true)) if j == k => (Icon::ChevronDown, "Descending · Restore order"),

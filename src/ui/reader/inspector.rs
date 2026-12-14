@@ -201,17 +201,37 @@ impl App {
                 if r.clicked() {
                     self.open_note(i, Some(pos), 0)
                 }
-                r.context_menu(|ui| {
-                    if ui.button("Copy heading link").clicked() {
+                studio_context_menu(&r, 252., |ui| {
+                    if ui_menu_item(ui, Some(Icon::Link), "Copy heading link", "", false, true)
+                        .clicked()
+                    {
                         ui.ctx()
                             .copy_text(format!("[[{}#{title}]]", n.path.trim_end_matches(".md")));
                         ui.close()
                     }
-                    if ui.button("Open section in split").clicked() {
+                    if ui_menu_item(
+                        ui,
+                        Some(Icon::Split),
+                        "Open section in split",
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.open_note(i, Some(pos), 2);
                         ui.close();
                     }
-                    if ui.button("Copy section Markdown").clicked() {
+                    if ui_menu_item(
+                        ui,
+                        Some(Icon::Copy),
+                        "Copy section Markdown",
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
                         let end = headings[k + 1..]
                             .iter()
                             .copied()
@@ -226,7 +246,16 @@ impl App {
                         ui.ctx().copy_text(n.info.source[pos..end].to_string());
                         ui.close();
                     }
-                    if ui.button("Bookmark heading").clicked() {
+                    if ui_menu_item(
+                        ui,
+                        Some(Icon::Bookmark),
+                        "Bookmark heading",
+                        "",
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
                         self.ws.bookmarks.push(Bookmark {
                             name: title.into(),
                             page: Place {
@@ -246,22 +275,16 @@ impl App {
             if active || row.inner.hovered() || row.inner.has_focus() {
                 ui.painter().set(
                     bg,
-                    Shape::rect_filled(
+                    squircle::shape(
                         rect,
-                        6.,
+                        [radius_sm(); 4],
                         if active {
                             tokens().selected
                         } else {
                             tokens().hover
                         },
+                        Stroke::NONE,
                     ),
-                );
-            }
-            if active {
-                ui.painter().vline(
-                    rect.left() + 1.,
-                    rect.y_range().shrink(5.),
-                    Stroke::new(2_f32, tokens().accent),
                 );
             }
             for d in 0..depth.saturating_sub(1).min(5) {
@@ -269,6 +292,13 @@ impl App {
                     rect.left() + 14. + d as f32 * 12.,
                     rect.y_range().expand(0.5),
                     Stroke::new(1_f32, tokens().border),
+                );
+            }
+            if active {
+                ui.painter().vline(
+                    rect.left() + 1.,
+                    rect.y_range().shrink(5.),
+                    Stroke::new(2_f32, tokens().accent),
                 );
             }
             if folded {
@@ -279,7 +309,44 @@ impl App {
             ui.weak("No matching headings.");
         }
     }
+}
 
+#[derive(Default)]
+pub(super) struct LinksHeightCache {
+    graph: std::sync::Weak<Graph>,
+    note: Option<usize>,
+    ends: Vec<f32>,
+}
+
+impl LinksHeightCache {
+    fn ends(&mut self, g: &Arc<Graph>, i: usize, incoming: bool) -> &[f32] {
+        let same_graph = self.graph.ptr_eq(&Arc::downgrade(g));
+        if !same_graph || self.note != Some(i) {
+            self.graph = Arc::downgrade(g);
+            self.note = Some(i);
+            self.ends.clear();
+            let list = if incoming {
+                &g.nodes[i].incoming
+            } else {
+                &g.nodes[i].outgoing
+            };
+            self.ends.reserve(list.len());
+            let mut total = 0_f32;
+            for &j in list {
+                let occ = if incoming {
+                    g.occurrences.get(&(j, i)).map_or(0, Vec::len)
+                } else {
+                    0
+                };
+                total += 52. + occ as f32 * 86.;
+                self.ends.push(total);
+            }
+        }
+        &self.ends
+    }
+}
+
+impl App {
     pub(in crate::ui) fn note_links(&mut self, ui: &mut Ui, i: usize, incoming: bool) {
         let g = self.g.clone();
         let n = &g.nodes[i];
@@ -297,84 +364,116 @@ impl App {
         }
         ui.spacing_mut().item_spacing.y = 0.;
         let width = ui.available_width();
-        for &j in list {
+        let slot = usize::from(incoming);
+        let origin_y = ui.next_widget_position().y;
+        let clip = ui.clip_rect();
+        let scroll_top = (clip.top() - origin_y).max(0.);
+        let scroll_bottom = (clip.bottom() - origin_y).max(0.);
+        let (first_group, total_height, prefix_height) = {
+            let ends = self.reader.links_cache[slot].ends(&g, i, incoming);
+            let total = ends.last().copied().unwrap_or(0.);
+            let first = ends.partition_point(|&end| end <= scroll_top);
+            let prefix = first.checked_sub(1).map_or(0., |k| ends[k]);
+            (first, total, prefix)
+        };
+        if prefix_height > 0. {
+            ui.allocate_space(vec2(0., prefix_height));
+        }
+        let mut cursor_y = prefix_height;
+        for &j in &list[first_group..] {
+            if cursor_y > scroll_bottom {
+                break;
+            }
             let other = &g.nodes[j];
             let positions = g
                 .occurrences
                 .get(&if incoming { (j, i) } else { (i, j) })
                 .map_or(&[][..], Vec::as_slice);
-            let height = 52.
+            let group_height = 52.
                 + if incoming {
                     positions.len() as f32 * 86.
                 } else {
                     0.
                 };
-            if render::skip_height(ui, height) {
-                continue;
-            }
-            let (rect, r) = ui.allocate_exact_size(vec2(width, 52.), Sense::click());
-            row_fill(ui, &r, false);
-            r.widget_info(|| {
-                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &other.title)
-            });
-            let mut header = ui.new_child(
-                UiBuilder::new()
-                    .max_rect(rect.shrink2(vec2(6., 4.)))
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            header.spacing_mut().item_spacing = vec2(6., 0.);
-            header.horizontal(|ui| {
-                glyph(
-                    ui,
-                    if other.kind == Kind::Ghost {
-                        Icon::Warning
+            let group_end = cursor_y + group_height;
+            let header_visible = cursor_y + 52. > scroll_top && cursor_y <= scroll_bottom;
+            let header_rect = if header_visible {
+                let (rect, r) = ui.allocate_exact_size(vec2(width, 52.), Sense::click());
+                row_fill(ui, &r, false);
+                r.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &other.title)
+                });
+                let mut header = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect.shrink2(vec2(6., 4.)))
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                header.spacing_mut().item_spacing = vec2(6., 0.);
+                header.horizontal(|ui| {
+                    glyph(
+                        ui,
+                        if other.kind == Kind::Ghost {
+                            Icon::Warning
+                        } else {
+                            Icon::File
+                        },
+                        other.color(),
+                    );
+                    ui.add(
+                        Label::new(
+                            RichText::new(&other.title)
+                                .font(semibold(14.))
+                                .color(tokens().text),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                });
+                let folder = other
+                    .path
+                    .rsplit_once('/')
+                    .map_or("Root", |(folder, _)| folder);
+                header.add(
+                    Label::new(RichText::new(folder).size(12.).color(tokens().muted))
+                        .truncate()
+                        .selectable(false),
+                );
+                if r.on_hover_cursor(CursorIcon::PointingHand)
+                    .on_hover_ui(|ui| self.preview(ui, j))
+                    .clicked()
+                {
+                    if j < g.notes {
+                        self.open_note(j, None, commands::open_mode(ui.ctx()));
                     } else {
-                        Icon::File
-                    },
-                    other.color(),
-                );
-                ui.add(
-                    Label::new(
-                        RichText::new(&other.title)
-                            .font(semibold(14.))
-                            .color(tokens().text),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
-            });
-            let folder = other
-                .path
-                .rsplit_once('/')
-                .map_or("Root", |(folder, _)| folder);
-            header.add(
-                Label::new(RichText::new(folder).size(12.).color(tokens().muted))
-                    .truncate()
-                    .selectable(false),
-            );
-            if r.on_hover_cursor(CursorIcon::PointingHand)
-                .on_hover_ui(|ui| self.preview(ui, j))
-                .clicked()
-            {
-                if j < g.notes {
-                    self.open_note(j, None, commands::open_mode(ui.ctx()));
-                } else {
-                    if other.kind == Kind::Ghost {
-                        self.filters.ghosts = true;
+                        if other.kind == Kind::Ghost {
+                            self.filters.ghosts = true;
+                        }
+                        if other.kind == Kind::Attachment {
+                            self.filters.attachments = true;
+                        }
+                        self.show_graph(false);
+                        self.jump(j, None)
                     }
-                    if other.kind == Kind::Attachment {
-                        self.filters.attachments = true;
-                    }
-                    self.show_graph(false);
-                    self.jump(j, None)
+                    return;
                 }
-                return;
-            }
-            if incoming {
-                for &pos in positions {
-                    if render::skip_height(ui, 86.) {
-                        continue;
+                rect
+            } else {
+                ui.allocate_space(vec2(width, 52.)).1
+            };
+            if incoming && !positions.is_empty() {
+                let occ_origin = cursor_y + 52.;
+                let first_occ = ((scroll_top - occ_origin).max(0.) / 86.).floor() as usize;
+                let first_occ = first_occ.min(positions.len());
+                if first_occ > 0 {
+                    ui.allocate_space(vec2(0., first_occ as f32 * 86.));
+                }
+                let mut rendered = first_occ;
+                for &pos in &positions[first_occ..] {
+                    let occ_y = occ_origin + rendered as f32 * 86.;
+                    if occ_y > scroll_bottom {
+                        break;
                     }
+                    rendered += 1;
                     let (rect, r) = ui.allocate_exact_size(vec2(width, 86.), Sense::click());
                     row_fill(ui, &r, false);
                     let mut body = ui.new_child(
@@ -417,12 +516,21 @@ impl App {
                         return;
                     }
                 }
+                let remaining_occ = positions.len() - rendered;
+                if remaining_occ > 0 {
+                    ui.allocate_space(vec2(0., remaining_occ as f32 * 86.));
+                }
             }
             ui.painter().hline(
-                rect.x_range(),
+                header_rect.x_range(),
                 ui.next_widget_position().y,
                 Stroke::new(1_f32, tokens().border),
             );
+            cursor_y = group_end;
+        }
+        let trailing = total_height - cursor_y;
+        if trailing > 0. {
+            ui.allocate_space(vec2(0., trailing));
         }
     }
 }

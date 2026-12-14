@@ -1,5 +1,8 @@
 use super::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Weak,
+};
 #[derive(Default)]
 struct Folder {
     children: BTreeMap<String, Folder>,
@@ -35,17 +38,36 @@ impl Folder {
         out.extend(self.notes.iter().copied().map(Row::Note))
     }
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Row {
     Folder(String, usize),
     Note(usize),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum CursorTarget {
+    Folder(String),
+    Note(String),
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProjectionKey {
+    graph_rev: u64,
+    filter: String,
+    sort: usize,
+    expanded: BTreeSet<String>,
 }
 #[derive(Default)]
 pub(super) struct Explorer {
     pub aliases: Vec<Vec<String>>,
     pub filter: String,
     rows: Vec<Row>,
-    key: Option<(String, usize, BTreeSet<String>)>,
+    key: Option<ProjectionKey>,
+    graph: Weak<Graph>,
+    graph_rev: u64,
+    projection_epoch: u64,
+    pending_key: Option<ProjectionKey>,
+    projection_job: Option<search::Job<(u64, ProjectionKey, Vec<Row>)>>,
     cursor: usize,
+    cursor_target: Option<CursorTarget>,
     keyboard: bool,
     tags: Vec<(String, usize)>,
     tag_rows: Vec<usize>,
@@ -56,6 +78,13 @@ pub(super) struct Explorer {
 }
 impl Explorer {
     pub fn index(&mut self, g: &Graph) {
+        self.aliases.clear();
+        self.rows.clear();
+        self.key = None;
+        self.pending_key = None;
+        self.projection_job = None;
+        self.graph_rev = self.graph_rev.wrapping_add(1);
+        self.projection_epoch = self.projection_epoch.wrapping_add(1);
         let mut counts = BTreeMap::<String, usize>::new();
         for n in &g.nodes[..g.notes] {
             self.aliases.push(
@@ -79,6 +108,76 @@ impl Explorer {
         self.filter_tags();
     }
 
+    /// Rebind explorer index across a vault reindex while preserving user
+    /// filter/sort/input state and path-based cursor selection.
+    pub fn rebind(&mut self, old: &Graph, next: &Arc<Graph>) {
+        self.capture_cursor_target(old);
+        self.graph = Arc::downgrade(next);
+        self.index(next);
+    }
+
+    fn capture_cursor_target(&mut self, g: &Graph) {
+        if let Some(row) = self.rows.get(self.cursor) {
+            self.cursor_target = match row {
+                Row::Folder(path, _) => Some(CursorTarget::Folder(path.clone())),
+                Row::Note(id) => g.nodes.get(*id).map(|n| CursorTarget::Note(n.path.clone())),
+            };
+        }
+    }
+
+    fn rebind_cursor(&mut self, g: &Graph) {
+        if let Some(target) = &self.cursor_target {
+            if let Some(pos) = self.rows.iter().position(|row| match (row, target) {
+                (Row::Folder(p, _), CursorTarget::Folder(t)) => p == t,
+                (Row::Note(i), CursorTarget::Note(t)) => {
+                    g.nodes.get(*i).is_some_and(|n| &n.path == t)
+                }
+                _ => false,
+            }) {
+                self.cursor = pos;
+                return;
+            }
+        }
+        self.cursor = self.cursor.min(self.rows.len().saturating_sub(1));
+    }
+
+    fn build_rows(g: &Graph, filter: &str, sort: usize, expanded: &BTreeSet<String>) -> Vec<Row> {
+        let needle = filter.to_lowercase();
+        let mut tree = Folder::default();
+        for (i, n) in g.nodes[..g.notes].iter().enumerate() {
+            if !n.title.to_lowercase().contains(&needle) {
+                continue;
+            }
+            let mut f = &mut tree;
+            for (k, _) in n.path.match_indices('/') {
+                f = f.children.entry(n.path[..k].into()).or_default();
+                f.count += 1;
+            }
+            f.notes.push(i);
+        }
+        let mut rows = Vec::new();
+        tree.flatten(g, sort, expanded, &mut rows, !filter.is_empty());
+        rows
+    }
+
+    fn apply_projection(
+        &mut self,
+        epoch: u64,
+        key: ProjectionKey,
+        rows: Vec<Row>,
+        g: &Graph,
+    ) -> bool {
+        if epoch != self.projection_epoch || self.pending_key.as_ref() != Some(&key) {
+            return false;
+        }
+        self.rows = rows;
+        self.key = Some(key);
+        self.pending_key = None;
+        self.projection_job = None;
+        self.rebind_cursor(g);
+        true
+    }
+
     fn filter_tags(&mut self) {
         let filter = self.tag_filter.trim_start_matches('#').to_lowercase();
         self.tag_rows.clear();
@@ -97,8 +196,16 @@ impl App {
         if i >= self.g.notes {
             return;
         }
-        ui.set_width(210.);
-        if nav_row(ui, Icon::Code, "Edit with live preview", "", false, 26.).clicked() {
+        if ui_menu_item(
+            ui,
+            Some(Icon::Code),
+            "Edit with live preview",
+            "",
+            false,
+            true,
+        )
+        .clicked()
+        {
             self.open_note(i, None, 0);
             self.edit_current(true);
             ui.close();
@@ -120,7 +227,7 @@ impl App {
         .enumerate()
         {
             if k == 3 || k == 6 || k == 9 {
-                ui.separator();
+                ui_menu_separator(ui);
             }
             let icon = [
                 Icon::File,
@@ -135,7 +242,7 @@ impl App {
                 Icon::External,
                 Icon::Canvas,
             ][k];
-            if nav_row(ui, icon, label, "", false, 25.).clicked() {
+            if ui_menu_item(ui, Some(icon), label, "", false, true).clicked() {
                 let n = &self.g.nodes[i];
                 match k {
                     0..=2 => self.open_note(i, None, k as u8),
@@ -220,7 +327,7 @@ impl App {
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 icon_menu(ui, Icon::Sort, "Sort and counts", |ui| {
-                    ui.set_width(160.);
+                    ui.set_width(224.);
                     for (k, (icon, label)) in [
                         (Icon::File, "Name"),
                         (Icon::Clock, "Modified"),
@@ -229,13 +336,15 @@ impl App {
                     .into_iter()
                     .enumerate()
                     {
-                        if nav_row(ui, icon, label, "", self.ws.sort == k, 28.).clicked() {
+                        if ui_menu_item(ui, Some(icon), label, "", self.ws.sort == k, true)
+                            .clicked()
+                        {
                             self.ws.sort = k;
                             ui.close();
                         }
                     }
-                    ui.separator();
-                    ui.checkbox(&mut self.ws.hide_counts, "Hide counts");
+                    ui_menu_separator(ui);
+                    ui_menu_toggle(ui, "Hide counts", &mut self.ws.hide_counts);
                 });
                 if icon_button(ui, Icon::Minus, "Collapse all").clicked() {
                     self.ws.expanded.clear()
@@ -253,41 +362,61 @@ impl App {
         ui.spacing_mut().item_spacing.y = 1.;
         let row_height = if self.ws.dense { 24. } else { 28. };
         let g = self.g.clone();
-        if !self
-            .nav
-            .key
-            .as_ref()
-            .is_some_and(|(filter, sort, expanded)| {
-                filter == &self.nav.filter && *sort == self.ws.sort && *expanded == self.ws.expanded
-            })
-        {
-            let key = (
-                self.nav.filter.clone(),
-                self.ws.sort,
-                self.ws.expanded.clone(),
-            );
-            let filter = key.0.to_lowercase();
-            let mut tree = Folder::default();
-            for (i, n) in g.nodes[..g.notes].iter().enumerate() {
-                if !n.title.to_lowercase().contains(&filter) {
-                    continue;
-                }
-                let mut f = &mut tree;
-                for (k, _) in n.path.match_indices('/') {
-                    f = f.children.entry(n.path[..k].into()).or_default();
-                    f.count += 1;
-                }
-                f.notes.push(i);
-            }
+        let weak = Arc::downgrade(&g);
+        if !self.nav.graph.ptr_eq(&weak) {
+            self.nav.graph = weak;
+            self.nav.graph_rev = self.nav.graph_rev.wrapping_add(1);
+            self.nav.projection_epoch = self.nav.projection_epoch.wrapping_add(1);
+            self.nav.key = None;
+            self.nav.pending_key = None;
+            self.nav.projection_job = None;
             self.nav.rows.clear();
-            tree.flatten(
-                &g,
-                self.ws.sort,
-                &self.ws.expanded,
-                &mut self.nav.rows,
-                !key.0.is_empty(),
-            );
-            self.nav.key = Some(key);
+        }
+        if let Some(status) = self
+            .nav
+            .projection_job
+            .as_ref()
+            .map(|job| job.poll_status(ui.ctx()))
+        {
+            match status {
+                search::JobPoll::Pending => {}
+                search::JobPoll::Completed((epoch, key, rows)) => {
+                    self.nav.apply_projection(epoch, key, rows, &g);
+                }
+                search::JobPoll::Canceled | search::JobPoll::Failed => {
+                    self.nav.projection_job = None;
+                    self.nav.pending_key = None;
+                }
+            }
+        }
+        let desired = ProjectionKey {
+            graph_rev: self.nav.graph_rev,
+            filter: self.nav.filter.clone(),
+            sort: self.ws.sort,
+            expanded: self.ws.expanded.clone(),
+        };
+        if self.nav.key.as_ref() != Some(&desired)
+            && self.nav.pending_key.as_ref() != Some(&desired)
+        {
+            let epoch = self.nav.projection_epoch.wrapping_add(1);
+            self.nav.projection_epoch = epoch;
+            self.nav.pending_key = Some(desired.clone());
+            if g.notes <= 2048 {
+                let rows =
+                    Explorer::build_rows(&g, &desired.filter, desired.sort, &desired.expanded);
+                self.nav.apply_projection(epoch, desired, rows, &g);
+            } else {
+                let graph = Arc::clone(&g);
+                self.nav.projection_job = Some(search::Job::new(move |_| {
+                    let rows = Explorer::build_rows(
+                        &graph,
+                        &desired.filter,
+                        desired.sort,
+                        &desired.expanded,
+                    );
+                    (epoch, desired, rows)
+                }));
+            }
         }
         let mut jump = false;
         let mut go = None;
@@ -299,6 +428,7 @@ impl App {
                 .position(|r| matches!(r,Row::Note(i) if Some(*i)==self.selected))
             {
                 self.nav.cursor = j;
+                self.nav.capture_cursor_target(&g);
                 jump = true
             }
             self.follow = false
@@ -324,6 +454,7 @@ impl App {
                     .cursor
                     .saturating_add_signed(step)
                     .min(self.nav.rows.len().saturating_sub(1));
+                self.nav.capture_cursor_target(&g);
                 jump = true
             }
             if ui.input(|i| i.key_pressed(Key::Enter)) {
@@ -391,7 +522,10 @@ impl App {
                     } else {
                         n.title.clone()
                     };
-                    if r.hovered() || r.context_menu_opened() {
+                    if r.contains_pointer()
+                        || r.context_menu_opened()
+                        || Popup::is_id_open(ui.ctx(), r.id.with("actions").with("popup"))
+                    {
                         text.max.x -= 24.;
                         let menu = Rect::from_center_size(
                             rect.right_center() - vec2(12., 0.),
@@ -447,29 +581,52 @@ impl App {
                     13.,
                     1,
                 );
-                let more = id.is_some()
-                    && r.clicked()
-                    && r.interact_pointer_pos()
-                        .is_some_and(|p| p.x >= rect.right() - 24.);
+                let actions = id.map(|_| {
+                    ui.interact(
+                        Rect::from_center_size(
+                            rect.right_center() - vec2(12., 0.),
+                            Vec2::splat(22.),
+                        ),
+                        r.id.with("actions"),
+                        Sense::click(),
+                    )
+                });
+                let more = actions.as_ref().is_some_and(Response::clicked);
                 if r.clicked() && !more {
                     self.nav.cursor = j;
+                    self.nav.capture_cursor_target(&g);
                     self.nav.keyboard = true;
                     go = Some(j)
                 }
                 if let Some(i) = id {
-                    Popup::menu(&r)
-                        .id(r.id.with("actions"))
-                        .open_memory(more.then_some(eframe::egui::SetOpenCommand::Bool(true)))
-                        .show(|ui| self.note_menu(ui, i));
-                    r.context_menu(|ui| self.note_menu(ui, i));
+                    if let Some(actions) = actions {
+                        ui_popup_menu(
+                            &actions,
+                            Some(252.),
+                            PopupCloseBehavior::CloseOnClick,
+                            |ui| self.note_menu(ui, i),
+                        );
+                    }
+                    studio_context_menu(&r, 252., |ui| self.note_menu(ui, i));
                     r.on_hover_ui(|ui| self.preview(ui, i));
                 } else {
-                    r.context_menu(|ui| {
-                        if ui.button("New note here…").clicked() {
+                    studio_context_menu(&r, 252., |ui| {
+                        if ui_menu_item(ui, Some(Icon::Plus), "New note here…", "", false, true)
+                            .clicked()
+                        {
                             self.new_note(&format!("{path}/"));
                             ui.close();
                         }
-                        if ui.button("Bookmark folder").clicked() {
+                        if ui_menu_item(
+                            ui,
+                            Some(Icon::Bookmark),
+                            "Bookmark folder",
+                            "",
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             self.ws.bookmarks.push(Bookmark {
                                 name: path.clone(),
                                 folder: path.clone(),
@@ -522,8 +679,15 @@ impl App {
                 icon_menu(ui, Icon::More, "More bookmark options", |ui| {
                     ui.set_min_width(182.);
                     if !self.query.is_empty()
-                        && nav_row(ui, Icon::Search, "Save current search", "", false, 28.)
-                            .clicked()
+                        && ui_menu_item(
+                            ui,
+                            Some(Icon::Search),
+                            "Save current search",
+                            "",
+                            false,
+                            true,
+                        )
+                        .clicked()
                     {
                         self.ws.bookmarks.push(Bookmark {
                             name: self.query.clone(),
@@ -533,8 +697,15 @@ impl App {
                         ui.close();
                     }
                     if self.ws.view() == View::Graph
-                        && nav_row(ui, Icon::Graph, "Save network settings", "", false, 28.)
-                            .clicked()
+                        && ui_menu_item(
+                            ui,
+                            Some(Icon::Graph),
+                            "Save network settings",
+                            "",
+                            false,
+                            true,
+                        )
+                        .clicked()
                     {
                         self.capture();
                         self.ws.bookmarks.push(Bookmark {
@@ -571,7 +742,7 @@ impl App {
                 let edit_id = ui.make_persistent_id(("edit-bookmark", j));
                 if !filter.is_empty()
                     && !b.group.to_lowercase().contains(&filter)
-                    && !Popup::is_id_open(ui.ctx(), edit_id)
+                    && !Popup::is_id_open(ui.ctx(), edit_id.with("popup"))
                 {
                     continue;
                 }
@@ -591,7 +762,7 @@ impl App {
                         let width = (ui.available_width() - CONTROL - 2.).max(1.);
                         let r = ui
                             .allocate_ui_with_layout(
-                                vec2(width, 28.),
+                                vec2(width, if b.group.is_empty() { 28. } else { 42. }),
                                 Layout::top_down(Align::Min),
                                 |ui| {
                                     ui.set_width(width);
@@ -626,12 +797,13 @@ impl App {
                                 ui.label(n.info.preview.chars().take(300).collect::<String>());
                             }
                         });
-                        let edit = icon_button(ui, Icon::More, "Edit bookmark");
-                        Popup::menu(&edit)
-                            .id(edit_id)
-                            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                            .show(|ui| {
-                                ui.set_width(212.);
+                        let mut edit = icon_button(ui, Icon::More, "Edit bookmark");
+                        edit.id = edit_id;
+                        ui_popup_menu(
+                            &edit,
+                            Some(236.),
+                            PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
                                 for (label, value, hint) in [
                                     ("Name", &mut b.name, "Untitled"),
                                     ("Group", &mut b.group, "No group"),
@@ -641,24 +813,21 @@ impl App {
                                     );
                                     edit_field(ui, value, hint).labelled_by(caption.id);
                                 }
-                                ui.separator();
+                                ui_menu_separator(ui);
                                 for (k, icon, label, enabled) in [
                                     (1, Icon::ChevronUp, "Move earlier", j > 0),
                                     (2, Icon::ChevronDown, "Move later", j + 1 < len),
                                     (3, Icon::Close, "Remove bookmark", true),
                                 ] {
-                                    if ui
-                                        .add_enabled_ui(enabled, |ui| {
-                                            nav_row(ui, icon, label, "", false, 28.)
-                                        })
-                                        .inner
+                                    if ui_menu_item(ui, Some(icon), label, "", false, enabled)
                                         .clicked()
                                     {
                                         action = Some((j, k));
                                         ui.close();
                                     }
                                 }
-                            });
+                            },
+                        );
                     });
                 });
             }
@@ -712,13 +881,13 @@ impl App {
             icon_menu(ui, Icon::Sort, "Sort tags", |ui| {
                 ui.set_width(156.);
                 for (freq, label) in [(false, "Name"), (true, "Most used")] {
-                    if nav_row(
+                    if ui_menu_item(
                         ui,
-                        if freq { Icon::Activity } else { Icon::Tag },
+                        Some(if freq { Icon::Activity } else { Icon::Tag }),
                         label,
                         "",
                         self.nav.frequency == freq,
-                        28.,
+                        true,
                     )
                     .clicked()
                     {
@@ -833,7 +1002,7 @@ impl App {
                 active = false
             }
             if active {
-                ui.colored_label(Color32::ORANGE, line);
+                ui.colored_label(tokens().warning, line);
             }
         }
         for &j in &n.outgoing {
@@ -879,5 +1048,81 @@ mod tests {
         nav.tag_filter = "missing".into();
         nav.filter_tags();
         assert!(nav.tag_rows.is_empty());
+    }
+
+    #[test]
+    fn rebind_preserves_user_inputs_rebinds_cursor_by_path_and_rejects_stale_projections() {
+        use crate::parse::{scan, File};
+        let make = |notes: &[(&str, &str)]| {
+            Arc::new(Graph::build(
+                &notes
+                    .iter()
+                    .map(|&(p, s)| {
+                        (
+                            p.to_string(),
+                            File {
+                                stamp: (std::time::UNIX_EPOCH, 0),
+                                data: Some(scan(s)),
+                            },
+                        )
+                    })
+                    .collect(),
+            ))
+        };
+        let g1 = make(&[("B.md", "#tag1"), ("C.md", "#tag2")]);
+        let mut nav = Explorer {
+            filter: "b".into(),
+            tag_filter: "tag".into(),
+            frequency: true,
+            outline: "heading".into(),
+            group: "work".into(),
+            keyboard: true,
+            ..Default::default()
+        };
+        nav.index(&g1);
+        nav.graph = Arc::downgrade(&g1);
+        let key1 = ProjectionKey {
+            graph_rev: nav.graph_rev,
+            filter: String::new(),
+            sort: 0,
+            expanded: BTreeSet::new(),
+        };
+        let epoch1 = nav.projection_epoch;
+        nav.pending_key = Some(key1.clone());
+        let rows1 = Explorer::build_rows(&g1, "", 0, &BTreeSet::new());
+        assert!(nav.apply_projection(epoch1, key1.clone(), rows1, &g1));
+        // Point cursor at "C.md" (row index 1 in g1).
+        nav.cursor = 1;
+        nav.capture_cursor_target(&g1);
+
+        // Reindex inserts "A.md" ahead of "B.md" and "C.md", shifting "C.md" to index 2.
+        let g2 = make(&[("A.md", "#tag3"), ("B.md", "#tag1"), ("C.md", "#tag2")]);
+        nav.rebind(&g1, &g2);
+        // All user input state survives reindex intact.
+        assert_eq!(nav.filter, "b");
+        assert_eq!(nav.tag_filter, "tag");
+        assert!(nav.frequency);
+        assert_eq!(nav.outline, "heading");
+        assert_eq!(nav.group, "work");
+        assert!(nav.keyboard);
+        assert_eq!(nav.aliases.len(), 3);
+
+        // Outdated async projection reply from epoch1/key1 is rejected.
+        let stale_rows = Explorer::build_rows(&g1, "", 0, &BTreeSet::new());
+        assert!(!nav.apply_projection(epoch1, key1, stale_rows, &g2));
+
+        // Current projection reply applies and rebinds cursor to "C.md" at its new index 2.
+        let key2 = ProjectionKey {
+            graph_rev: nav.graph_rev,
+            filter: String::new(),
+            sort: 0,
+            expanded: BTreeSet::new(),
+        };
+        let epoch2 = nav.projection_epoch;
+        nav.pending_key = Some(key2.clone());
+        let rows2 = Explorer::build_rows(&g2, "", 0, &BTreeSet::new());
+        assert!(nav.apply_projection(epoch2, key2, rows2, &g2));
+        assert_eq!(nav.cursor, 2);
+        assert_eq!(nav.rows[nav.cursor], Row::Note(g2.path_id("C.md").unwrap()));
     }
 }

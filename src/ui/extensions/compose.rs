@@ -665,6 +665,8 @@ impl App {
         }
         if self.has_contributions(&[Slot::Status]) {
             TopBottomPanel::bottom("provider-status")
+                // The window ground shows through, shaped to the window's corners.
+                .frame(eframe::egui::Frame::NONE.inner_margin(Margin::symmetric(8, 2)))
                 .show_separator_line(false)
                 .show(ctx, |ui| {
                     ui.horizontal_wrapped(|ui| self.contributions_ui(ui, Slot::Status));
@@ -680,7 +682,14 @@ impl App {
         };
         ui.heading(self.projection(p, e, self.selected));
         self.contributions_ui(ui, Slot::Analytics);
-        if ui.button("Return to dashboard").clicked() {
+        if ui_icon_text_button(
+            ui,
+            Icon::Back,
+            "Return to dashboard",
+            ButtonVariant::Secondary,
+        )
+        .clicked()
+        {
             self.platform.host.runtime.workspace = None;
         }
         true

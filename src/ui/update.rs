@@ -107,21 +107,24 @@ const RUNNING: u8 = 0;
 const CANCELLED: u8 = 1;
 const COMMITTED: u8 = 2;
 impl Cancel {
-    fn cancelled(&self) -> bool {
+    pub(crate) fn cancelled(&self) -> bool {
         self.0.load(Ordering::Acquire) == CANCELLED
     }
     /// Returns false once the worker has started replacing files.
-    fn cancel(&self) -> bool {
+    pub(crate) fn cancel(&self) -> bool {
         self.0
             .compare_exchange(RUNNING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
             || self.cancelled()
     }
     /// Returns false if the job was cancelled first.
-    fn commit(&self) -> bool {
+    pub(crate) fn commit(&self) -> bool {
         self.0
             .compare_exchange(RUNNING, COMMITTED, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
+    }
+    pub(crate) fn committed(&self) -> bool {
+        self.0.load(Ordering::Acquire) == COMMITTED
     }
 }
 struct Job {
@@ -145,6 +148,8 @@ pub(crate) struct Updater {
     prompt: bool,
     /// Restart as soon as the install finishes ("Update and restart").
     restart_when_ready: bool,
+    /// Re-issue close once a committed install finishes.
+    close_again: bool,
     /// When the last automatic check started, successful or not.
     attempted: u64,
     /// Arguments that reopen the current vault and profile after a restart.
@@ -174,25 +179,69 @@ fn sibling(path: &Path, suffix: &str) -> PathBuf {
     name.push(suffix);
     path.with_file_name(name)
 }
+fn read_settings(path: &Path) -> std::io::Result<Settings> {
+    match std::fs::read(path) {
+        Ok(raw) => serde_json::from_slice(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
+        Err(e) => Err(e),
+    }
+}
+fn update_settings_at(path: &Path, edit: impl FnOnce(&mut Settings)) -> std::io::Result<Settings> {
+    let (_lock, path) = cache::acquire_wait(path.to_path_buf(), Duration::from_secs(2))?;
+    let mut current = read_settings(&path)?;
+    edit(&mut current);
+    let bytes = serde_json::to_vec_pretty(&current)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    cache::replace(&path, |w| w.write_all(&bytes))?;
+    Ok(current)
+}
+/// Re-reads durable update consent before starting an automatic check.
+/// Fails closed on any read or parse error so an opt-out is never bypassed.
+fn should_auto_check_at(path: &Path, now: u64, in_memory: &mut Settings) -> bool {
+    let Ok(stored) = read_settings(path) else {
+        return false;
+    };
+    *in_memory = stored;
+    in_memory.auto && in_memory.asked && now.saturating_sub(in_memory.checked) >= DAY
+}
 impl Updater {
     pub fn start(ctx: &Context) -> Self {
         let settings = cache::updates()
-            .and_then(|p| std::fs::read(p).ok())
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .and_then(|p| read_settings(&p).ok())
             .unwrap_or_default();
         let mut this = Self {
             prompt: !cargo_build(),
             settings,
             ..Default::default()
         };
-        // A previous install leaves the replaced binaries behind; they can be
-        // removed once those processes have exited.
+        // Reconcile any interrupted install and clean up verified `.old`
+        // backups only while holding the OS updater lock.
         if let Ok(exe) = std::env::current_exe() {
-            let _ = std::fs::remove_file(sibling(&exe, ".old"));
-            let _ = std::fs::remove_file(sibling(&exe.with_file_name(MCP), ".old"));
+            let _ = recover_and_cleanup(&exe);
         }
         this.check_if_due(ctx);
         this
+    }
+    pub fn is_committing(&self) -> bool {
+        self.job.is_some()
+            && matches!(&self.state, State::Installing(_, cancel) if cancel.committed())
+    }
+    pub fn tick(&mut self, ctx: &Context) {
+        self.poll(ctx);
+        if self.close_again && !self.is_committing() {
+            self.close_again = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+    pub fn ready_to_close(&mut self, ctx: &Context) -> bool {
+        self.poll(ctx);
+        if self.is_committing() {
+            self.close_again = true;
+            ctx.request_repaint_after(Duration::from_millis(20));
+            return false;
+        }
+        true
     }
     /// Sets the arguments a restart passes to the new binary, so it reopens
     /// the space and profile shown now rather than the ones Viro started with.
@@ -217,15 +266,23 @@ impl Updater {
             && now.saturating_sub(self.attempted) >= RETRY
         {
             self.attempted = now;
+            let Some(path) = cache::updates() else {
+                return;
+            };
+            if !should_auto_check_at(&path, now, &mut self.settings) {
+                return;
+            }
             self.check(ctx, false);
         }
     }
-    fn save(&self) {
-        let Some(path) = cache::updates() else { return };
-        let Ok(bytes) = serde_json::to_vec_pretty(&self.settings) else {
-            return;
-        };
-        let _ = cache::replace(&path, |w| w.write_all(&bytes));
+    fn update_settings(&mut self, edit: impl FnOnce(&mut Settings)) {
+        if let Some(path) = cache::updates() {
+            if let Ok(merged) = update_settings_at(&path, edit) {
+                self.settings = merged;
+            }
+        } else {
+            edit(&mut self.settings);
+        }
     }
     fn busy(&self) -> bool {
         matches!(self.state, State::Checking | State::Installing(..))
@@ -289,15 +346,15 @@ impl Updater {
         self.job = None;
         match reply {
             Reply::Checked(Ok(Some(release))) => {
-                self.settings.checked = now();
-                self.save();
+                let checked_at = now();
+                self.update_settings(|s| s.checked = s.checked.max(checked_at));
                 let skipped = self.settings.skip.as_deref() == Some(&release.version.to_string());
                 self.shown = !cargo_build() && (self.manual || !skipped);
                 self.state = State::Available(release);
             }
             Reply::Checked(Ok(None)) => {
-                self.settings.checked = now();
-                self.save();
+                let checked_at = now();
+                self.update_settings(|s| s.checked = s.checked.max(checked_at));
                 self.state = State::Current;
             }
             Reply::Checked(Err(e)) => {
@@ -306,6 +363,7 @@ impl Updater {
             }
             Reply::Installed(v, Ok(exe)) => {
                 if std::mem::take(&mut self.restart_when_ready) {
+                    self.close_again = false;
                     self.restart(ctx, &exe);
                 }
                 self.state = State::Ready(v, exe)
@@ -324,10 +382,11 @@ impl Updater {
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
     fn answer(&mut self, ctx: &Context, auto: bool) {
-        self.settings.asked = true;
-        self.settings.auto = auto;
         self.prompt = false;
-        self.save();
+        self.update_settings(|s| {
+            s.asked = true;
+            s.auto = auto;
+        });
         self.check_if_due(ctx);
     }
     /// The bottom bar for the first-run question and for an available,
@@ -337,21 +396,23 @@ impl Updater {
         self.check_if_due(ctx);
         if self.prompt && !self.settings.asked {
             TopBottomPanel::bottom("self-update")
-                .frame(egui_frame(tokens().panel, 6))
+                .frame(bottom_bar_frame())
                 .show(ctx, |ui| {
+                    bottom_bar_fill(ui);
                     ui.horizontal_wrapped(|ui| {
                         ui.label("Check for Viro updates once a day?");
                         ui.weak(format!(
                             "Viro asks GitHub for the latest release of {REPO}. No space data is sent."
                         ));
-                        if ui.button("Turn on").clicked() {
+                        if ui_button(ui, "Turn on", ButtonVariant::Primary).clicked() {
                             self.answer(ctx, true);
                         }
-                        if ui.button("Not now").clicked() {
+                        if ui_button(ui, "Not now", ButtonVariant::Ghost).clicked() {
                             self.answer(ctx, false);
                         }
                     });
                 });
+            platform::remember_bottom_inset(ctx);
             return;
         }
         if !self.shown {
@@ -361,22 +422,23 @@ impl Updater {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         TopBottomPanel::bottom("self-update")
-            .frame(egui_frame(tokens().panel, 6))
+            .frame(bottom_bar_frame())
             .show(ctx, |ui| {
+                bottom_bar_fill(ui);
                 ui.horizontal_wrapped(|ui| match &self.state {
                     State::Available(r) => {
                         let v = r.version.to_string();
                         ui.colored_label(tokens().accent, format!("Viro {v} is available."));
                         ui.label(format!("You have {}.", env!("CARGO_PKG_VERSION")));
-                        if ui.button("Update and restart").clicked() {
+                        if ui_button(ui, "Update and restart", ButtonVariant::Primary).clicked() {
                             self.install(ctx);
                         }
-                        if ui.button("Skip this version").clicked() {
-                            self.settings.skip = Some(v);
-                            self.save();
+                        if ui_button(ui, "Skip this version", ButtonVariant::Ghost).clicked() {
+                            let skip = v;
+                            self.update_settings(|s| s.skip = Some(skip));
                             self.shown = false;
                         }
-                        if ui.button("Later").clicked() {
+                        if ui_button(ui, "Later", ButtonVariant::Ghost).clicked() {
                             self.shown = false;
                         }
                     }
@@ -385,7 +447,7 @@ impl Updater {
                         ui.label(format!("Downloading Viro {v}…"));
                         // Once files are being replaced, the install runs to the end.
                         if cancel.0.load(Ordering::Acquire) != COMMITTED
-                            && ui.button("Cancel").clicked()
+                            && ui_button(ui, "Cancel", ButtonVariant::Ghost).clicked()
                             && cancel.cancel()
                         {
                             self.job = None;
@@ -399,85 +461,125 @@ impl Updater {
                             tokens().accent,
                             format!("Viro {v} is installed. Restart to use it."),
                         );
-                        if ui.button("Restart now").clicked() {
+                        if ui_button(ui, "Restart now", ButtonVariant::Primary).clicked() {
                             self.restart(ctx, exe);
                         }
-                        if ui.button("Later").clicked() {
+                        if ui_button(ui, "Later", ButtonVariant::Ghost).clicked() {
                             self.shown = false;
                         }
                     }
                     State::Failed(e) => {
                         ui.colored_label(tokens().warning, format!("Update failed · {e}"));
-                        if ui.button("Dismiss").clicked() {
+                        if ui_button(ui, "Dismiss", ButtonVariant::Ghost).clicked() {
                             self.shown = false;
                         }
                     }
                     _ => self.shown = false,
                 });
             });
+        platform::remember_bottom_inset(ctx);
     }
     /// The Updates section of Settings → Space.
     pub fn settings_ui(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.poll(&ctx);
-        if ui
-            .checkbox(&mut self.settings.auto, "Check for updates automatically")
+        ui_section_card(
+            ui,
+            "Updates",
+            None,
+            |_| {},
+            |ui| {
+                ui_setting_row(
+                    ui,
+                    "Check for updates automatically",
+                    "",
+                    false,
+                    &mut false,
+                    |ui| {
+                        if ui_toggle(ui, &mut self.settings.auto, "")
             .on_hover_text(format!(
                 "Once a day, Viro asks GitHub for the latest release of {REPO}. No space data is sent."
             ))
             .changed()
         {
-            self.settings.asked = true;
+            let auto = self.settings.auto;
             self.prompt = false;
-            self.save();
+            self.update_settings(|s| {
+                s.asked = true;
+                s.auto = auto;
+            });
             self.check_if_due(&ctx);
         }
-        let cargo = cargo_build();
-        ui.horizontal_wrapped(|ui| {
-            match &self.state {
-                State::Idle => {
-                    ui.label(format!("Viro {}", env!("CARGO_PKG_VERSION")));
-                }
-                State::Checking => {
-                    ui.spinner();
-                    ui.label("Checking for updates…");
-                }
-                State::Current => {
-                    ui.label(format!("Viro {} is up to date.", env!("CARGO_PKG_VERSION")));
-                }
-                State::Available(r) => {
-                    ui.colored_label(tokens().accent, format!("Viro {} is available.", r.version));
-                    if !cargo && ui.button("Update and restart").clicked() {
-                        self.install(&ctx);
+                    },
+                );
+                let cargo = cargo_build();
+                ui.horizontal_wrapped(|ui| {
+                    match &self.state {
+                        State::Idle => {
+                            ui.label(format!("Viro {}", env!("CARGO_PKG_VERSION")));
+                        }
+                        State::Checking => {
+                            ui.spinner();
+                            ui.label("Checking for updates…");
+                        }
+                        State::Current => {
+                            ui.label(format!("Viro {} is up to date.", env!("CARGO_PKG_VERSION")));
+                        }
+                        State::Available(r) => {
+                            ui.colored_label(
+                                tokens().accent,
+                                format!("Viro {} is available.", r.version),
+                            );
+                        }
+                        State::Installing(v, _) => {
+                            ui.spinner();
+                            ui.label(format!("Downloading Viro {v}…"));
+                        }
+                        State::Ready(v, _) => {
+                            ui.label(format!("Viro {v} is installed."));
+                        }
+                        State::Failed(e) => {
+                            ui.colored_label(
+                                tokens().warning,
+                                format!("Update check failed · {e}"),
+                            );
+                        }
                     }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        match &self.state {
+                            State::Available(_) if !cargo => {
+                                if ui_button(ui, "Update and restart", ButtonVariant::Primary)
+                                    .clicked()
+                                {
+                                    self.install(&ctx);
+                                }
+                            }
+                            State::Ready(_, exe) => {
+                                if ui_button(ui, "Restart now", ButtonVariant::Primary).clicked() {
+                                    self.restart(&ctx, exe);
+                                }
+                            }
+                            _ => {
+                                if !self.busy()
+                                    && ui_button(ui, "Check now", ButtonVariant::Secondary)
+                                        .clicked()
+                                {
+                                    self.check(&ctx, true);
+                                }
+                            }
+                        }
+                    });
+                });
+                if cargo {
+                    ui.small(
+                        "This copy was built with Cargo. Update it with git pull and cargo build.",
+                    );
                 }
-                State::Installing(v, _) => {
-                    ui.spinner();
-                    ui.label(format!("Downloading Viro {v}…"));
+                if self.busy() {
+                    ctx.request_repaint_after(Duration::from_millis(200));
                 }
-                State::Ready(v, exe) => {
-                    ui.label(format!("Viro {v} is installed."));
-                    if ui.button("Restart now").clicked() {
-                        self.restart(&ctx, exe);
-                    }
-                }
-                State::Failed(e) => {
-                    ui.colored_label(tokens().warning, format!("Update check failed · {e}"));
-                }
-            }
-            if !self.busy()
-                && !matches!(self.state, State::Ready(..))
-                && ui.button("Check now").clicked()
-            {
-                self.check(&ctx, true);
-            }
-        });
-        if cargo {
-            ui.small("This copy was built with Cargo. Update it with git pull and cargo build.");
-        }
-        if self.busy() {
-            ctx.request_repaint_after(Duration::from_millis(200));
-        }
+            },
+        );
     }
 }
 
@@ -561,6 +663,11 @@ fn newer(raw: &[u8], have: &Version) -> Res<Option<Release>> {
         return Ok(None);
     }
     let version = Version::parse(latest.tag_name.trim_start_matches('v'))?;
+    // Reject prerelease SemVer versions on the stable channel even if the
+    // GitHub `prerelease` JSON flag was mistakenly set to false.
+    if !version.pre.is_empty() {
+        return Ok(None);
+    }
     Ok((version > *have).then_some(Release {
         version,
         assets: latest.assets,
@@ -667,14 +774,36 @@ fn swap(target: &Path, staged: &Path) -> Res<()> {
     }
     Ok(())
 }
-/// Undoes `swap`: puts `*.old` back over `target`.
-fn unswap(target: &Path) {
+/// Undoes `swap`: puts `*.old` back over `target` without leaving `target`
+/// missing if the restore fails.
+fn unswap(target: &Path) -> std::io::Result<()> {
     let old = sibling(target, ".old");
-    let _ = std::fs::remove_file(target);
-    let _ = std::fs::rename(&old, target);
+    if !old.exists() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("missing backup {}", old.display()),
+        ));
+    }
+    let displaced = sibling(target, ".rollback");
+    let _ = std::fs::remove_file(&displaced);
+    let moved_target = if target.exists() {
+        std::fs::rename(target, &displaced)?;
+        true
+    } else {
+        false
+    };
+    if let Err(e) = std::fs::rename(&old, target) {
+        if moved_target {
+            let _ = std::fs::rename(&displaced, target);
+        }
+        return Err(e);
+    }
+    let _ = std::fs::remove_file(&displaced);
+    Ok(())
 }
 /// Swaps every staged file into place, or none: a failure part-way restores
 /// the files already swapped, and staged files never outlive the call.
+#[cfg(test)]
 fn commit(staged: &[(PathBuf, PathBuf)]) -> Res<()> {
     let mut done: Vec<&Path> = Vec::new();
     let mut result = Ok(());
@@ -689,7 +818,7 @@ fn commit(staged: &[(PathBuf, PathBuf)]) -> Res<()> {
     }
     if result.is_err() {
         for target in done.into_iter().rev() {
-            unswap(target);
+            let _ = unswap(target);
         }
     }
     for (_, s) in staged {
@@ -697,29 +826,245 @@ fn commit(staged: &[(PathBuf, PathBuf)]) -> Res<()> {
     }
     result
 }
-/// Keeps two Viro windows from installing into the same folder at once.
-struct InstallLock(PathBuf);
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct TxEntry {
+    name: String,
+    old_sha256: String,
+    new_sha256: String,
+}
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum TxPhase {
+    Swapping,
+    Committed,
+    RollingBack,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+struct TxJournal {
+    version: String,
+    phase: TxPhase,
+    entries: Vec<TxEntry>,
+}
+fn journal_path(exe: &Path) -> PathBuf {
+    sibling(exe, ".update-journal.json")
+}
+fn sha256_file(path: &Path) -> std::io::Result<String> {
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(format!("{:x}", hasher.finalize()))
+}
+fn write_journal(exe: &Path, journal: &TxJournal) -> Res<()> {
+    let bytes = serde_json::to_vec_pretty(journal)?;
+    cache::replace(&journal_path(exe), |out| out.write_all(&bytes))?;
+    Ok(())
+}
+fn read_journal(exe: &Path) -> Res<Option<TxJournal>> {
+    match std::fs::read(journal_path(exe)) {
+        Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+fn entry_target(exe: &Path, name: &str) -> Res<PathBuf> {
+    if name.is_empty() || name.contains(['/', '\\']) || name == "." || name == ".." {
+        return Err(format!("invalid journal entry {name:?}").into());
+    }
+    Ok(exe.with_file_name(name))
+}
+fn all_targets_match(exe: &Path, entries: &[TxEntry], want_new: bool) -> Res<bool> {
+    for entry in entries {
+        let target = entry_target(exe, &entry.name)?;
+        let expected = if want_new {
+            &entry.new_sha256
+        } else {
+            &entry.old_sha256
+        };
+        if sha256_file(&target).ok().as_deref() != Some(expected.as_str()) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+fn try_cleanup_committed(exe: &Path, entries: &[TxEntry]) -> Res<()> {
+    let mut all_backups_removed = true;
+    for entry in entries {
+        let target = entry_target(exe, &entry.name)?;
+        let _ = std::fs::remove_file(sibling(&target, ".new"));
+        let _ = std::fs::remove_file(sibling(&target, ".rollback"));
+        let old = sibling(&target, ".old");
+        if old.exists() && std::fs::remove_file(&old).is_err() {
+            all_backups_removed = false;
+        }
+    }
+    if all_backups_removed {
+        let _ = std::fs::remove_file(journal_path(exe));
+    }
+    Ok(())
+}
+fn reconcile_under_lock(exe: &Path, _lock: &InstallLock) -> Res<()> {
+    let Some(mut journal) = read_journal(exe)? else {
+        for target in [exe.to_owned(), exe.with_file_name(MCP)] {
+            let old = sibling(&target, ".old");
+            if !old.exists() {
+                continue;
+            }
+            if !target.exists() {
+                let _ = std::fs::rename(&old, &target);
+            } else if !sibling(&target, ".new").exists() {
+                let _ = std::fs::remove_file(&old);
+            }
+        }
+        return Ok(());
+    };
+    if journal.entries.is_empty() {
+        let _ = std::fs::remove_file(journal_path(exe));
+        return Ok(());
+    }
+    let all_new = all_targets_match(exe, &journal.entries, true)?;
+    if journal.phase == TxPhase::Swapping && all_new {
+        journal.phase = TxPhase::Committed;
+        write_journal(exe, &journal)?;
+    }
+    if journal.phase == TxPhase::Committed {
+        if all_new {
+            return try_cleanup_committed(exe, &journal.entries);
+        }
+        let any_backup_or_stage = journal.entries.iter().any(|entry| {
+            entry_target(exe, &entry.name).is_ok_and(|target| {
+                sibling(&target, ".old").exists() || sibling(&target, ".new").exists()
+            })
+        });
+        if !any_backup_or_stage {
+            let _ = std::fs::remove_file(journal_path(exe));
+        }
+        return Ok(());
+    }
+    if journal.phase != TxPhase::RollingBack {
+        journal.phase = TxPhase::RollingBack;
+        let _ = write_journal(exe, &journal);
+    }
+    for entry in journal.entries.iter().rev() {
+        let target = entry_target(exe, &entry.name)?;
+        if sha256_file(&target).ok().as_deref() == Some(entry.old_sha256.as_str()) {
+            continue;
+        }
+        let old = sibling(&target, ".old");
+        if sha256_file(&old).ok().as_deref() == Some(entry.old_sha256.as_str()) {
+            let _ = unswap(&target);
+        }
+    }
+    if all_targets_match(exe, &journal.entries, false)? {
+        for entry in &journal.entries {
+            let target = entry_target(exe, &entry.name)?;
+            let _ = std::fs::remove_file(sibling(&target, ".new"));
+            let _ = std::fs::remove_file(sibling(&target, ".old"));
+            let _ = std::fs::remove_file(sibling(&target, ".rollback"));
+        }
+        let _ = std::fs::remove_file(journal_path(exe));
+        Ok(())
+    } else {
+        Err(
+            "previous update did not finish and could not be rolled back; backups were preserved"
+                .into(),
+        )
+    }
+}
+fn recover_and_cleanup(exe: &Path) -> Res<()> {
+    let lock = InstallLock::take(exe)?;
+    reconcile_under_lock(exe, &lock)
+}
+struct StagedBinary {
+    name: String,
+    target: PathBuf,
+    staged: PathBuf,
+    old_sha256: String,
+    new_sha256: String,
+}
+fn commit_journaled(
+    exe: &Path,
+    version: &Version,
+    staged: &[StagedBinary],
+    _lock: &InstallLock,
+) -> Res<()> {
+    let mut journal = TxJournal {
+        version: version.to_string(),
+        phase: TxPhase::Swapping,
+        entries: staged
+            .iter()
+            .map(|s| TxEntry {
+                name: s.name.clone(),
+                old_sha256: s.old_sha256.clone(),
+                new_sha256: s.new_sha256.clone(),
+            })
+            .collect(),
+    };
+    write_journal(exe, &journal)?;
+    let mut done: Vec<&Path> = Vec::new();
+    let mut failure: Option<String> = None;
+    for item in staged {
+        match swap(&item.target, &item.staged) {
+            Ok(()) => done.push(&item.target),
+            Err(e) => {
+                failure = Some(format!("cannot replace {}: {e}", item.target.display()));
+                break;
+            }
+        }
+    }
+    if failure.is_none() && !all_targets_match(exe, &journal.entries, true)? {
+        failure = Some("installed binaries failed post-swap verification".into());
+    }
+    if let Some(reason) = failure {
+        journal.phase = TxPhase::RollingBack;
+        let _ = write_journal(exe, &journal);
+        for target in done.into_iter().rev() {
+            let _ = unswap(target);
+        }
+        for item in staged {
+            let _ = std::fs::remove_file(&item.staged);
+        }
+        if all_targets_match(exe, &journal.entries, false).unwrap_or(false) {
+            for item in staged {
+                let _ = std::fs::remove_file(sibling(&item.target, ".old"));
+                let _ = std::fs::remove_file(sibling(&item.target, ".rollback"));
+            }
+            let _ = std::fs::remove_file(journal_path(exe));
+            return Err(reason.into());
+        }
+        return Err(format!("{reason}; backups preserved for recovery").into());
+    }
+    journal.phase = TxPhase::Committed;
+    write_journal(exe, &journal)?;
+    for item in staged {
+        let _ = std::fs::remove_file(&item.staged);
+    }
+    Ok(())
+}
+/// Keeps two Viro windows from installing or cleaning up into the same folder
+/// at once, using an OS-managed file lock held through recovery and cleanup.
+struct InstallLock {
+    _file: std::fs::File,
+}
 impl InstallLock {
     fn take(exe: &Path) -> Res<Self> {
         let path = sibling(exe, ".update-lock");
-        // A lock older than the download timeout was left by a crash.
-        let stale = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age > Duration::from_secs(900)));
-        if stale {
-            let _ = std::fs::remove_file(&path);
-        }
-        std::fs::OpenOptions::new()
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
             .write(true)
-            .create_new(true)
             .open(&path)
+            .map_err(|e| format!("cannot open update lock {}: {e}", path.display()))?;
+        file.try_lock()
             .map_err(|_| "another Viro window is installing an update")?;
-        Ok(Self(path))
-    }
-}
-impl Drop for InstallLock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        Ok(Self { _file: file })
     }
 }
 fn install(release: &Release, cancel: &Cancel) -> Res<PathBuf> {
@@ -738,7 +1083,11 @@ fn install_with(
     key: &str,
     fetch: impl Fn(&str, u64) -> Res<Vec<u8>>,
 ) -> Res<PathBuf> {
-    let _lock = InstallLock::take(exe)?;
+    if !release.version.pre.is_empty() {
+        return Err(format!("refusing prerelease version {}", release.version).into());
+    }
+    let lock = InstallLock::take(exe)?;
+    reconcile_under_lock(exe, &lock)?;
     let raw = fetch(&release.asset(SUMS)?.browser_download_url, TEXT_LIMIT)?;
     let sig = fetch(&release.asset(SIG)?.browser_download_url, TEXT_LIMIT)?;
     verify(key, &release.version, &raw, &sig)?;
@@ -753,8 +1102,21 @@ fn install_with(
     let mut staged = Vec::new();
     let mut result = Ok(());
     for (name, target) in wanted {
-        match stage(&fetch, release, &sums, name, &target) {
-            Ok(s) => staged.push((target, s)),
+        match stage(&fetch, release, &sums, name, &target).and_then(|staged_path| {
+            let old_sha256 = sha256_file(&target)?;
+            let new_sha256 = sums
+                .get(name)
+                .cloned()
+                .ok_or_else(|| format!("{SUMS} has no entry for {name}"))?;
+            Ok(StagedBinary {
+                name: name.to_owned(),
+                target: target.clone(),
+                staged: staged_path,
+                old_sha256,
+                new_sha256,
+            })
+        }) {
+            Ok(item) => staged.push(item),
             Err(e) => {
                 let _ = std::fs::remove_file(sibling(&target, ".new"));
                 result = Err(e);
@@ -766,12 +1128,12 @@ fn install_with(
         result = Err("cancelled".into());
     }
     if let Err(e) = result {
-        for (_, s) in &staged {
-            let _ = std::fs::remove_file(s);
+        for item in &staged {
+            let _ = std::fs::remove_file(&item.staged);
         }
         return Err(e);
     }
-    commit(&staged)?;
+    commit_journaled(exe, &release.version, &staged, &lock)?;
     Ok(exe.to_owned())
 }
 
@@ -816,7 +1178,57 @@ fn only_newer_stable_releases_are_offered() {
     assert!(newer(release("v0.4.0", true).as_bytes(), &have)
         .unwrap()
         .is_none());
+    // Reject prerelease SemVer tags even when GitHub's prerelease flag is false.
+    assert!(newer(release("v0.4.0-rc.1", false).as_bytes(), &have)
+        .unwrap()
+        .is_none());
+    assert!(newer(release("v1.0.0-beta.2", false).as_bytes(), &have)
+        .unwrap()
+        .is_none());
     assert!(newer(release("latest", false).as_bytes(), &have).is_err());
+}
+
+#[test]
+fn durable_opt_out_survives_other_window_updates_and_fails_closed() {
+    let dir = crate::fixture::Fixture::new();
+    let path = dir.0.join("updates.json");
+
+    // Window A starts with auto=true.
+    let mut win_a = update_settings_at(&path, |s| {
+        s.asked = true;
+        s.auto = true;
+        s.checked = 100;
+    })
+    .unwrap();
+    assert!(win_a.auto && win_a.asked);
+
+    // Window B opts out.
+    let win_b = update_settings_at(&path, |s| {
+        s.asked = true;
+        s.auto = false;
+    })
+    .unwrap();
+    assert!(!win_b.auto);
+
+    // Window A records its checked timestamp; read-modify-write must NOT clobber opt-out.
+    let merged = update_settings_at(&path, |s| s.checked = s.checked.max(500)).unwrap();
+    assert!(!merged.auto);
+    assert_eq!(merged.checked, 500);
+
+    // Before automatic check, Window A re-reads consent and honors Window B's opt-out.
+    assert!(!should_auto_check_at(&path, 500 + DAY + 1, &mut win_a));
+    assert!(!win_a.auto);
+
+    // Corrupt updates.json fails closed (no auto check and no silent overwrite).
+    std::fs::write(&path, b"{not valid json").unwrap();
+    let mut stale = Settings {
+        auto: true,
+        asked: true,
+        checked: 0,
+        skip: None,
+    };
+    assert!(!should_auto_check_at(&path, DAY + 10, &mut stale));
+    assert!(update_settings_at(&path, |s| s.checked = 999).is_err());
 }
 #[test]
 fn checksum_files_parse_in_sha256sum_format() {
@@ -935,7 +1347,7 @@ mod install_tests {
             std::fs::read_dir(&self.dir)
                 .unwrap()
                 .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-                .filter(|n| n.ends_with(".new") || n.ends_with(".update-lock"))
+                .filter(|n| n.ends_with(".new"))
                 .collect()
         }
     }
@@ -1010,5 +1422,240 @@ mod install_tests {
         let _held = InstallLock::take(&f.exe).unwrap();
         assert!(f.run(&Cancel::default()).is_err());
         assert_eq!(f.read(MAIN), b"old main");
+    }
+
+    #[test]
+    fn held_os_lock_is_never_evicted_and_blocks_startup_cleanup() {
+        let f = fixture("lock-hold", true);
+        f.run(&Cancel::default()).unwrap();
+        assert!(f.dir.join("viro.exe.old").exists());
+        assert!(f.dir.join("viro-mcp.exe.old").exists());
+        // While another installer holds the lock, startup recovery/cleanup must not
+        // evict the lock or delete `.old` backups.
+        let held = InstallLock::take(&f.exe).unwrap();
+        assert!(InstallLock::take(&f.exe).is_err());
+        assert!(recover_and_cleanup(&f.exe).is_err());
+        assert!(f.dir.join("viro.exe.old").exists());
+        assert!(f.dir.join("viro-mcp.exe.old").exists());
+        drop(held);
+        // Once released, startup cleanup verifies both binaries and removes backups + journal.
+        recover_and_cleanup(&f.exe).unwrap();
+        assert!(!f.dir.join("viro.exe.old").exists());
+        assert!(!f.dir.join("viro-mcp.exe.old").exists());
+        assert!(!journal_path(&f.exe).exists());
+    }
+
+    #[test]
+    fn interrupted_half_swap_recovers_both_binaries_together() {
+        let f = fixture("half-swap", true);
+        let mcp = f.dir.join(MCP);
+        let old_mcp_hash = sha256_file(&mcp).unwrap();
+        let old_main_hash = sha256_file(&f.exe).unwrap();
+        let new_mcp_hash = to_hex(&Sha256::digest(b"new mcp"));
+        let new_main_hash = to_hex(&Sha256::digest(b"new main"));
+
+        // Simulate crash after swapping viro-mcp.exe but before swapping viro.exe.
+        let journal = TxJournal {
+            version: "9.0.0".into(),
+            phase: TxPhase::Swapping,
+            entries: vec![
+                TxEntry {
+                    name: MCP.into(),
+                    old_sha256: old_mcp_hash,
+                    new_sha256: new_mcp_hash,
+                },
+                TxEntry {
+                    name: MAIN.into(),
+                    old_sha256: old_main_hash,
+                    new_sha256: new_main_hash,
+                },
+            ],
+        };
+        write_journal(&f.exe, &journal).unwrap();
+        let staged_mcp = sibling(&mcp, ".new");
+        std::fs::write(&staged_mcp, b"new mcp").unwrap();
+        swap(&mcp, &staged_mcp).unwrap();
+        assert_eq!(f.read(MCP), b"new mcp");
+        assert_eq!(f.read(MAIN), b"old main");
+
+        // Startup recovery rolls viro-mcp.exe back so the pair matches.
+        recover_and_cleanup(&f.exe).unwrap();
+        assert_eq!(f.read(MCP), b"old mcp");
+        assert_eq!(f.read(MAIN), b"old main");
+        assert!(!f.dir.join("viro-mcp.exe.old").exists());
+        assert!(!journal_path(&f.exe).exists());
+    }
+
+    #[test]
+    fn committed_cleanup_preserves_backups_if_pair_verification_fails() {
+        let f = fixture("corrupt-after-commit", true);
+        f.run(&Cancel::default()).unwrap();
+        assert!(journal_path(&f.exe).exists());
+        assert!(f.dir.join("viro.exe.old").exists());
+        assert!(f.dir.join("viro-mcp.exe.old").exists());
+
+        // Tamper/truncate one of the installed binaries before startup cleanup.
+        std::fs::write(f.dir.join(MCP), b"truncated").unwrap();
+        recover_and_cleanup(&f.exe).unwrap();
+        assert!(f.dir.join("viro.exe.old").exists());
+        assert!(f.dir.join("viro-mcp.exe.old").exists());
+        assert!(journal_path(&f.exe).exists());
+    }
+
+    #[test]
+    fn close_is_deferred_while_install_is_committing() {
+        let ctx = Context::default();
+        let mut updater = Updater::default();
+        let cancel = Arc::<Cancel>::default();
+        let (tx, rx) = mpsc::channel();
+        updater.state = State::Installing(Version::parse("9.0.0").unwrap(), cancel.clone());
+        updater.job = Some(Job {
+            rx,
+            cancel: cancel.clone(),
+        });
+
+        // Before commit, close is allowed.
+        assert!(updater.ready_to_close(&ctx));
+
+        // Once committed, close is deferred until the worker replies.
+        assert!(cancel.commit());
+        assert!(updater.is_committing());
+        assert!(!updater.ready_to_close(&ctx));
+        assert!(updater.close_again);
+
+        tx.send(Reply::Installed(
+            Version::parse("9.0.0").unwrap(),
+            Err("simulated rollback".into()),
+        ))
+        .unwrap();
+        updater.tick(&ctx);
+        assert!(!updater.is_committing());
+        assert!(!updater.close_again);
+        assert!(updater.ready_to_close(&ctx));
+    }
+
+    #[derive(Deserialize)]
+    struct ReleasePlan {
+        bridge: Option<KeyRotationBridge>,
+    }
+    #[derive(Deserialize)]
+    struct KeyRotationBridge {
+        tag: String,
+        signer_key: String,
+        embedded_key: String,
+    }
+    impl ReleasePlan {
+        fn signer_for_exact_tag(&self, tag: &str, built_client_key: &str) -> Res<String> {
+            let Some(bridge) = &self.bridge else {
+                return Ok(built_client_key.to_owned());
+            };
+            if bridge.tag != tag {
+                return Err(
+                    format!("bridge tag {} does not match release tag {tag}", bridge.tag).into(),
+                );
+            }
+            if bridge.embedded_key != built_client_key {
+                return Err("bridge embedded_key does not match built RELEASE_KEY".into());
+            }
+            if hex(&bridge.signer_key).is_none_or(|b| b.len() != 32)
+                || bridge.signer_key == built_client_key
+            {
+                return Err("bridge signer_key must be a distinct 32-byte hex key".into());
+            }
+            Ok(bridge.signer_key.clone())
+        }
+    }
+
+    #[test]
+    fn checked_in_release_key_rotation_plan_is_valid() {
+        let plan: ReleasePlan =
+            serde_json::from_str(include_str!("../../.github/release-key-rotation.json")).unwrap();
+        let signer = plan
+            .signer_for_exact_tag(concat!("v", env!("CARGO_PKG_VERSION")), RELEASE_KEY)
+            .unwrap();
+        assert_eq!(signer, RELEASE_KEY);
+    }
+
+    #[test]
+    fn planned_key_rotation_bridge_updates_previous_client_to_new_key() {
+        let old_pair = Ed25519KeyPair::from_seed_unchecked(&[11; 32]).unwrap();
+        let new_pair = Ed25519KeyPair::from_seed_unchecked(&[22; 32]).unwrap();
+        let old_pub = to_hex(old_pair.public_key().as_ref());
+        let new_pub = to_hex(new_pair.public_key().as_ref());
+
+        let plan = ReleasePlan {
+            bridge: Some(KeyRotationBridge {
+                tag: "v9.0.0".into(),
+                signer_key: old_pub.clone(),
+                embedded_key: new_pub.clone(),
+            }),
+        };
+        assert_eq!(
+            plan.signer_for_exact_tag("v9.0.0", &new_pub).unwrap(),
+            old_pub
+        );
+        assert!(plan.signer_for_exact_tag("v9.0.1", &new_pub).is_err());
+        assert!(plan.signer_for_exact_tag("v9.0.0", &old_pub).is_err());
+
+        // Previous client pinned to old_pub installs bridge v9.0.0 signed by old_pair.
+        let make_release = |version_str: &str, signer: &Ed25519KeyPair, main_bytes: &[u8]| {
+            let version = Version::parse(version_str).unwrap();
+            let mut files = HashMap::new();
+            files.insert(MAIN.to_owned(), main_bytes.to_vec());
+            let sums = format!("{}  {MAIN}\n", to_hex(&Sha256::digest(main_bytes)));
+            let sig = signer.sign(&signed_message(&version, sums.as_bytes()));
+            files.insert(SUMS.to_owned(), sums.into_bytes());
+            files.insert(SIG.to_owned(), to_hex(sig.as_ref()).into_bytes());
+            let assets = files
+                .iter()
+                .map(|(n, b)| Asset {
+                    name: n.clone(),
+                    browser_download_url: n.clone(),
+                    size: b.len() as u64,
+                    digest: None,
+                })
+                .collect();
+            (Release { version, assets }, files)
+        };
+
+        let f = fixture("rotation-bridge", false);
+        let (bridge_release, bridge_files) = make_release("9.0.0", &old_pair, b"bridge main");
+        install_with(
+            &bridge_release,
+            &Cancel::default(),
+            &f.exe,
+            &old_pub,
+            |u, _| bridge_files.get(u).cloned().ok_or_else(|| "404".into()),
+        )
+        .unwrap();
+        assert_eq!(f.read(MAIN), b"bridge main");
+        recover_and_cleanup(&f.exe).unwrap();
+
+        // Upgraded bridge client (pinned to new_pub) accepts v9.1.0 signed by new_pair
+        // and rejects v9.1.0 signed by old_pair.
+        let (next_bad, next_bad_files) = make_release("9.1.0", &old_pair, b"old-key main");
+        assert!(
+            install_with(&next_bad, &Cancel::default(), &f.exe, &new_pub, |u, _| {
+                next_bad_files.get(u).cloned().ok_or_else(|| "404".into())
+            })
+            .is_err()
+        );
+
+        let (next_ok, next_ok_files) = make_release("9.1.0", &new_pair, b"new-key main");
+        install_with(&next_ok, &Cancel::default(), &f.exe, &new_pub, |u, _| {
+            next_ok_files.get(u).cloned().ok_or_else(|| "404".into())
+        })
+        .unwrap();
+        assert_eq!(f.read(MAIN), b"new-key main");
+
+        // Defense-in-depth: installer refuses prerelease versions on the stable channel.
+        let (pre, pre_files) = make_release("9.2.0-rc.1", &new_pair, b"pre main");
+        assert!(
+            install_with(&pre, &Cancel::default(), &f.exe, &new_pub, |u, _| {
+                pre_files.get(u).cloned().ok_or_else(|| "404".into())
+            })
+            .is_err()
+        );
+        assert_eq!(f.read(MAIN), b"new-key main");
     }
 }

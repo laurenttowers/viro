@@ -22,7 +22,6 @@ pub struct Feed {
     edits: Option<mpsc::SyncSender<notify::Result<notify::Event>>>,
     latest: Arc<Mutex<Option<Update>>>,
     stopped: Arc<AtomicBool>,
-    live: Arc<AtomicBool>,
 }
 impl Drop for Feed {
     fn drop(&mut self) {
@@ -39,32 +38,55 @@ impl Feed {
                 .is_ok()
         })
     }
-    pub fn live(&self) -> bool {
-        self.live.load(Ordering::Relaxed)
-    }
-}
-struct Subscription(Arc<AtomicBool>, Context);
-impl Drop for Subscription {
-    fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
-        self.1.request_repaint()
-    }
 }
 const QUIET: Duration = Duration::from_millis(180);
 const MAX_BATCH: Duration = Duration::from_secs(2);
+
+#[derive(Default, Debug)]
+struct WatchDebt {
+    verify: bool,
+    paths: HashSet<PathBuf>,
+}
+impl WatchDebt {
+    fn record_paths(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        self.paths.extend(paths);
+    }
+    fn request_verify(&mut self) {
+        self.verify = true;
+    }
+    fn snapshot(&self) -> (Vec<PathBuf>, bool) {
+        (self.paths.iter().cloned().collect(), self.verify)
+    }
+    fn finish_pass(&mut self, attempted_paths: &[PathBuf], result: Result<&parse::Refresh, &str>) {
+        match result {
+            Ok(report) if report.complete => {
+                if report.verified {
+                    self.verify = false;
+                    self.paths.clear();
+                } else if !self.verify {
+                    for path in attempted_paths {
+                        self.paths.remove(path);
+                    }
+                }
+            }
+            _ => {
+                self.verify = true;
+                self.paths.extend(attempted_paths.iter().cloned());
+            }
+        }
+    }
+}
+
 pub fn start(root: PathBuf, ctx: Context) -> Feed {
     let (tx, rx) = mpsc::sync_channel(512);
     let feed = Feed {
         edits: Some(tx.clone()),
         latest: Default::default(),
         stopped: Default::default(),
-        live: Default::default(),
     };
     let latest = feed.latest.clone();
     let stop = feed.stopped.clone();
-    let status = Subscription(feed.live.clone(), ctx);
     std::thread::spawn(move || {
-        let status = status;
         let overflow = Arc::new(AtomicBool::new(false));
         let lost = overflow.clone();
         let mut watcher =
@@ -77,15 +99,22 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
             .as_mut()
             .is_ok_and(|w| w.watch(&root, RecursiveMode::Recursive).is_ok());
         let mut files = parse::Files::new();
-        let mut changed = Vec::new();
+        let mut debt = WatchDebt::default();
         let mut first = true;
-        let mut verify = false;
         let mut backoff = QUIET;
         let mut healthy = registered;
         while !stop.load(Ordering::Relaxed) {
             let mut update = Update::default();
             let mut partial = false;
-            match parse::refresh_index_cancellable(&root, &mut files, &changed, verify, &stop) {
+            let (attempted_paths, attempted_verify) = debt.snapshot();
+            let pass = parse::refresh_index_cancellable(
+                &root,
+                &mut files,
+                &attempted_paths,
+                attempted_verify,
+                &stop,
+            );
+            match &pass {
                 Ok(report) => {
                     if stop.load(Ordering::Relaxed) {
                         return;
@@ -101,11 +130,12 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                             format!("Incomplete index ({} warnings): {w}", report.warnings.len())
                     }
                 }
-                Err(e) => update.error = e,
+                Err(e) => update.error = e.clone(),
             }
             if stop.load(Ordering::Relaxed) {
                 return;
             }
+            debt.finish_pass(&attempted_paths, pass.as_ref().map_err(String::as_str));
             // A failed pass retries quickly. Warnings (an unreadable file or
             // folder) are usually lasting, so those retry slowly; a change to
             // the file still triggers a pass at once.
@@ -116,9 +146,6 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                 }
                 update.error.push_str("Watch unavailable. Retry indexing.");
             }
-            status
-                .0
-                .store(healthy && !retry && !partial, Ordering::Relaxed);
             {
                 let mut slot = latest.lock().unwrap();
                 if let Some(previous) = slot.take() {
@@ -127,21 +154,19 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                 }
                 *slot = Some(update);
             }
-            status.1.request_repaint();
+            ctx.request_repaint();
             if !registered {
                 return;
             }
             let start = Instant::now();
             let mut deadline = None;
             let mut paths = HashSet::new();
-            changed.clear();
-            verify = false;
             loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
                 }
                 if overflow.swap(false, Ordering::Relaxed) {
-                    verify = true;
+                    debt.request_verify();
                     break;
                 }
                 if deadline.is_some_and(|d| Instant::now() >= d)
@@ -152,7 +177,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                 match rx.recv_timeout(QUIET) {
                     Ok(Ok(event)) => {
                         if event.need_rescan() {
-                            verify = true;
+                            debt.request_verify();
                             break;
                         }
                         if matches!(event.kind, EventKind::Access(_)) {
@@ -182,7 +207,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
                     }
                     Ok(Err(_)) => {
                         healthy = false;
-                        verify = true;
+                        debt.request_verify();
                         break;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -196,7 +221,7 @@ pub fn start(root: PathBuf, ctx: Context) -> Feed {
             } else {
                 QUIET
             };
-            changed.extend(paths);
+            debt.record_paths(paths);
         }
     });
     feed

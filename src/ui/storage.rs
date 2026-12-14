@@ -3,6 +3,8 @@ use crate::cache;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::{BTreeMap, BTreeSet},
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{self, Error, ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -93,6 +95,19 @@ pub(super) struct Draft {
     pub text: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct FailedDraft {
+    pub path: PathBuf,
+    pub claimed_name: Option<String>,
+    pub error: String,
+}
+
+#[derive(Default)]
+pub(super) struct Recovery {
+    pub drafts: Vec<Draft>,
+    pub failed: Vec<FailedDraft>,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Record<'a> {
     name: std::borrow::Cow<'a, str>,
@@ -105,14 +120,34 @@ pub(super) struct Store {
     drafts: PathBuf,
     _lease: File,
     writes: Mutex<()>,
+    blocked: Mutex<BTreeMap<OsString, String>>,
+}
+
+fn draft_file_name(name: &str) -> String {
+    format!("{:x}.json", Sha256::digest(name.as_bytes()))
+}
+
+fn journal_key(path: &Path) -> OsString {
+    let name = path.file_name().unwrap_or(path.as_os_str());
+    #[cfg(windows)]
+    {
+        name.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        name.to_os_string()
+    }
 }
 
 fn invalid(message: &str) -> Error {
     Error::new(ErrorKind::InvalidInput, message.to_owned())
 }
 
-fn validate(name: &str) -> io::Result<()> {
-    for part in name.split('/') {
+pub(super) fn validate(name: &str) -> io::Result<()> {
+    let parts: Vec<&str> = name.split('/').collect();
+    let last = parts.len().saturating_sub(1);
+    for (idx, part) in parts.iter().copied().enumerate() {
+        let is_dir = idx < last;
         let device = part
             .split('.')
             .next()
@@ -126,9 +161,19 @@ fn validate(name: &str) -> io::Result<()> {
             .strip_prefix("COM")
             .or_else(|| device.strip_prefix("LPT"))
             .is_some_and(|n| n.chars().count() == 1 && "123456789¹²³".contains(n));
+        // Share parse::excluded_directory for folders; allow dot-prefixed
+        // Markdown files with a non-empty stem (e.g. `.draft.md`) so authoring
+        // matches indexing, while still rejecting bare `.md` / `..md`.
+        let hidden_dir = is_dir && crate::parse::excluded_directory(std::ffi::OsStr::new(part));
+        let bad_file_stem =
+            !is_dir && part.len() >= 3 && part.to_ascii_lowercase().ends_with(".md") && {
+                let stem = &part[..part.len() - 3];
+                stem.is_empty() || stem.chars().all(|c| c == '.' || c == ' ')
+            };
         if reserved
             || part.is_empty()
-            || part.starts_with('.')
+            || hidden_dir
+            || bad_file_stem
             || part.ends_with(['.', ' '])
             || part
                 .chars()
@@ -146,7 +191,7 @@ fn validate(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn check_entry(meta: fs::Metadata, dir: bool) -> io::Result<()> {
+fn check_entry(meta: &fs::Metadata, dir: bool) -> io::Result<()> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
@@ -157,6 +202,18 @@ fn check_entry(meta: fs::Metadata, dir: bool) -> io::Result<()> {
     }
     if (dir && !meta.is_dir()) || (!dir && !meta.is_file()) {
         return Err(invalid("Expected an ordinary file or directory."));
+    }
+    Ok(())
+}
+
+fn check_visible_entry(meta: &fs::Metadata, dir: bool) -> io::Result<()> {
+    check_entry(meta, dir)?;
+    if crate::parse::is_hidden_metadata(meta) {
+        return Err(invalid(if dir {
+            "Cannot edit inside a hidden folder."
+        } else {
+            "Cannot edit a hidden file."
+        }));
     }
     Ok(())
 }
@@ -176,7 +233,7 @@ impl Store {
 
     pub(super) fn at(root: &Path, local: &Path) -> io::Result<Self> {
         let root = root.canonicalize()?;
-        check_entry(fs::symlink_metadata(&root)?, true)?;
+        check_entry(&fs::symlink_metadata(&root)?, true)?;
         let local = local.canonicalize()?;
         if local.starts_with(&root) {
             return Err(invalid("Recovery storage must be outside the space."));
@@ -186,7 +243,7 @@ impl Store {
         let (lease, _) = cache::acquire(drafts.clone())?;
         match fs::create_dir(&drafts) {
             Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-                check_entry(fs::symlink_metadata(&drafts)?, true)?
+                check_entry(&fs::symlink_metadata(&drafts)?, true)?
             }
             other => other?,
         }
@@ -195,6 +252,7 @@ impl Store {
             drafts,
             _lease: lease,
             writes: Mutex::new(()),
+            blocked: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -203,7 +261,7 @@ impl Store {
         let mut path = self.root.clone();
         #[cfg(windows)]
         let mut directories = Vec::new();
-        for part in name.split('/') {
+        for (depth, part) in name.split('/').enumerate() {
             #[cfg(windows)]
             {
                 use std::os::windows::fs::OpenOptionsExt;
@@ -213,11 +271,23 @@ impl Store {
                     .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
                     .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
                     .open(&path)?;
-                check_entry(file.metadata()?, true)?;
+                let meta = file.metadata()?;
+                if depth == 0 {
+                    check_entry(&meta, true)?;
+                } else {
+                    check_visible_entry(&meta, true)?;
+                }
                 directories.push(file);
             }
             #[cfg(not(windows))]
-            check_entry(fs::symlink_metadata(&path)?, true)?;
+            {
+                let meta = fs::symlink_metadata(&path)?;
+                if depth == 0 {
+                    check_entry(&meta, true)?;
+                } else {
+                    check_visible_entry(&meta, true)?;
+                }
+            }
             path.push(part);
         }
         Ok(Target {
@@ -229,7 +299,7 @@ impl Store {
 
     pub fn load(&self, name: &str) -> io::Result<Snapshot> {
         let target = self.target(name)?;
-        check_entry(fs::symlink_metadata(&target.path)?, false)?;
+        check_visible_entry(&fs::symlink_metadata(&target.path)?, false)?;
         let raw = fs::read_to_string(&target.path).map_err(|e| {
             if e.kind() == ErrorKind::InvalidData {
                 Error::new(
@@ -243,8 +313,26 @@ impl Store {
         Ok(Snapshot::decode(raw))
     }
 
+    pub fn blocked_reason(&self, name: &str) -> Option<String> {
+        validate(name).ok()?;
+        let key = OsString::from(draft_file_name(name));
+        let blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        blocked.get(&key).cloned()
+    }
+
+    fn check_unblocked(&self, name: &str) -> io::Result<()> {
+        validate(name)?;
+        let key = OsString::from(draft_file_name(name));
+        let blocked = self.blocked.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(reason) = blocked.get(&key) {
+            return Err(Error::new(ErrorKind::InvalidData, reason.clone()));
+        }
+        Ok(())
+    }
+
     pub fn create(&self, name: &str, text: &str) -> io::Result<Snapshot> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_unblocked(name)?;
         let target = self.target(name)?;
         let snapshot = Snapshot::decode(text.to_owned());
         stage(&target.path, &snapshot.raw, |tmp| {
@@ -255,9 +343,10 @@ impl Store {
 
     pub fn save(&self, name: &str, base: &Snapshot, text: &str) -> io::Result<Snapshot> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_unblocked(name)?;
         let target = self.target(name)?;
         let path = &target.path;
-        check_entry(fs::symlink_metadata(path)?, false)?;
+        check_visible_entry(&fs::symlink_metadata(path)?, false)?;
         // Check actual write access too: rename rights on a parent directory
         // alone must never let an author bypass a read-only note.
         let mut options = OpenOptions::new();
@@ -271,8 +360,9 @@ impl Store {
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
         let mut current = options.open(path)?;
-        check_entry(current.metadata()?, false)?;
-        if current.metadata()?.permissions().readonly() {
+        let current_meta = current.metadata()?;
+        check_visible_entry(&current_meta, false)?;
+        if current_meta.permissions().readonly() {
             return Err(Error::new(
                 ErrorKind::PermissionDenied,
                 "The note is read-only.",
@@ -295,14 +385,13 @@ impl Store {
 
     fn draft_path(&self, name: &str) -> io::Result<PathBuf> {
         validate(name)?;
-        check_entry(fs::symlink_metadata(&self.drafts)?, true)?;
-        Ok(self
-            .drafts
-            .join(format!("{:x}.json", Sha256::digest(name.as_bytes()))))
+        check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
+        Ok(self.drafts.join(draft_file_name(name)))
     }
 
     pub fn checkpoint(&self, name: &str, base: &Snapshot, text: &str) -> io::Result<()> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_unblocked(name)?;
         let path = self.draft_path(name)?;
         let data = Record {
             name: name.into(),
@@ -318,39 +407,92 @@ impl Store {
 
     pub fn clear(&self, name: &str) -> io::Result<()> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        self.check_unblocked(name)?;
         match fs::remove_file(self.draft_path(name)?) {
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             result => result,
         }
     }
 
-    pub fn recover(&self) -> io::Result<Vec<Draft>> {
+    fn read_record(&self, path: &Path) -> Result<Draft, FailedDraft> {
+        let fail = |claimed_name: Option<String>, error: String| FailedDraft {
+            path: path.to_path_buf(),
+            claimed_name,
+            error,
+        };
+        let meta = fs::symlink_metadata(path).map_err(|e| fail(None, e.to_string()))?;
+        check_entry(&meta, false).map_err(|e| fail(None, e.to_string()))?;
+        let bytes = fs::read(path).map_err(|e| fail(None, e.to_string()))?;
+        let record: Record<'_> = serde_json::from_slice(&bytes).map_err(|_| {
+            fail(
+                None,
+                format!("Unreadable recovery file: {}", path.display()),
+            )
+        })?;
+        if let Err(e) = validate(&record.name) {
+            return Err(fail(None, e.to_string()));
+        }
+        let expected = self.drafts.join(draft_file_name(&record.name));
+        if journal_key(&expected) != journal_key(path) {
+            return Err(fail(
+                Some(record.name.into_owned()),
+                format!("Unexpected recovery filename: {}", path.display()),
+            ));
+        }
+        Ok(Draft {
+            name: record.name.into_owned(),
+            base: Snapshot::decode(record.base.into_owned()),
+            text: record.text.into_owned(),
+        })
+    }
+
+    pub fn recover(&self) -> io::Result<Recovery> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
         let mut drafts = Vec::new();
-        check_entry(fs::symlink_metadata(&self.drafts)?, true)?;
+        let mut failed = Vec::new();
+        let mut recovered_keys = BTreeSet::new();
+        let mut blocked = BTreeMap::new();
+        check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
         for entry in fs::read_dir(&self.drafts)? {
             let path = entry?.path();
-            if path.extension().is_none_or(|ext| ext != "json") {
+            if path
+                .extension()
+                .is_none_or(|ext| !ext.eq_ignore_ascii_case("json"))
+            {
                 continue;
             }
-            check_entry(fs::symlink_metadata(&path)?, false)?;
-            let record: Record<'_> = serde_json::from_slice(&fs::read(&path)?).map_err(|_| {
-                Error::new(
-                    ErrorKind::InvalidData,
-                    format!("Unreadable recovery file: {}", path.display()),
-                )
-            })?;
-            if self.draft_path(&record.name)? != path {
-                return Err(invalid("Unexpected recovery filename."));
+            match self.read_record(&path) {
+                Ok(draft) => {
+                    recovered_keys.insert(journal_key(&path));
+                    drafts.push(draft);
+                }
+                Err(record) => {
+                    let reason = format!(
+                        "Recovery file was preserved and this note is blocked from editing. {}",
+                        record.error
+                    );
+                    blocked.insert(journal_key(&record.path), reason);
+                    failed.push(record);
+                }
             }
-            drafts.push(Draft {
-                name: record.name.into_owned(),
-                base: Snapshot::decode(record.base.into_owned()),
-                text: record.text.into_owned(),
-            });
+        }
+        for record in &failed {
+            if let Some(name) = &record.claimed_name {
+                let key = OsString::from(draft_file_name(name));
+                if !recovered_keys.contains(&key) {
+                    blocked.entry(key).or_insert_with(|| {
+                        format!(
+                            "Recovery file was preserved and this note is blocked from editing. {}",
+                            record.error
+                        )
+                    });
+                }
+            }
         }
         drafts.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(drafts)
+        failed.sort_by(|a, b| a.path.cmp(&b.path));
+        *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
+        Ok(Recovery { drafts, failed })
     }
 }
 
@@ -519,14 +661,17 @@ mod tests {
         assert!(!root.join(name).exists());
         drop(store);
         let store = Store::at(&root, &fixture.0).unwrap();
-        let drafts = store.recover().unwrap();
+        let recovered = store.recover().unwrap();
+        assert!(recovered.failed.is_empty());
+        let drafts = recovered.drafts;
         assert_eq!(drafts.len(), 1);
         assert_eq!(drafts[0].name, name);
         assert_eq!(drafts[0].base, base);
         assert_eq!(drafts[0].text, "mine");
         store.clear(name).unwrap();
         store.clear(name).unwrap();
-        assert!(store.recover().unwrap().is_empty());
+        let recovered = store.recover().unwrap();
+        assert!(recovered.drafts.is_empty() && recovered.failed.is_empty());
     }
 
     #[test]
@@ -634,5 +779,179 @@ mod tests {
             .unwrap();
         assert_eq!(fs::read_to_string(backup).unwrap(), "concurrent edit");
         assert_eq!(fs::read_to_string(path).unwrap(), "mine");
+    }
+
+    #[test]
+    fn corrupt_journal_is_preserved_and_blocks_only_its_identity() {
+        let (fixture, store) = setup();
+        let root = store.root.clone();
+        let good_base = store.create("good.md", "good disk").unwrap();
+        let bad_base = store.create("bad.md", "bad disk").unwrap();
+        let other_base = store.create("other.md", "other disk").unwrap();
+        store
+            .checkpoint("good.md", &good_base, "good draft")
+            .unwrap();
+        store.checkpoint("bad.md", &bad_base, "bad draft").unwrap();
+        let bad_journal = store.draft_path("bad.md").unwrap();
+        fs::write(&bad_journal, "{corrupt").unwrap();
+        drop(store);
+
+        let store = Store::at(&root, &fixture.0).unwrap();
+        let recovered = store.recover().unwrap();
+        assert_eq!(recovered.drafts.len(), 1);
+        assert_eq!(recovered.drafts[0].name, "good.md");
+        assert_eq!(recovered.drafts[0].text, "good draft");
+        assert_eq!(recovered.failed.len(), 1);
+        assert_eq!(recovered.failed[0].path, bad_journal);
+        assert_eq!(fs::read_to_string(&bad_journal).unwrap(), "{corrupt");
+
+        assert!(store.blocked_reason("bad.md").is_some());
+        assert!(store.blocked_reason("good.md").is_none());
+        assert!(store.blocked_reason("other.md").is_none());
+
+        assert_eq!(
+            store
+                .checkpoint("bad.md", &bad_base, "overwrite")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            store.clear("bad.md").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            store
+                .save("bad.md", &bad_base, "overwrite")
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(
+            store.create("bad.md", "recreate").unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+        assert_eq!(fs::read_to_string(&bad_journal).unwrap(), "{corrupt");
+        assert_eq!(store.load("bad.md").unwrap(), bad_base);
+
+        // Unrelated notes remain writable and recoverable.
+        store.save("good.md", &good_base, "good draft").unwrap();
+        store.clear("good.md").unwrap();
+        store
+            .save("other.md", &other_base, "other updated")
+            .unwrap();
+        assert_eq!(store.load("other.md").unwrap().text, "other updated");
+    }
+
+    #[test]
+    fn mismatched_journal_preserves_file_without_hiding_valid_drafts() {
+        let (fixture, store) = setup();
+        let root = store.root.clone();
+        let good_base = store.create("good.md", "good disk").unwrap();
+        store.create("slot.md", "slot disk").unwrap();
+        store.create("claimed.md", "claimed disk").unwrap();
+        store.create("other.md", "other disk").unwrap();
+        store
+            .checkpoint("good.md", &good_base, "good draft")
+            .unwrap();
+
+        let slot_journal = store.draft_path("slot.md").unwrap();
+        fs::write(
+            &slot_journal,
+            r#"{"name":"claimed.md","base":"claimed disk","text":"misplaced"}"#,
+        )
+        .unwrap();
+        let stray_journal = store.drafts.join("stray.json");
+        fs::write(
+            &stray_journal,
+            r#"{"name":"good.md","base":"good disk","text":"stray"}"#,
+        )
+        .unwrap();
+        drop(store);
+
+        let store = Store::at(&root, &fixture.0).unwrap();
+        let recovered = store.recover().unwrap();
+        assert_eq!(recovered.drafts.len(), 1);
+        assert_eq!(recovered.drafts[0].name, "good.md");
+        assert_eq!(recovered.drafts[0].text, "good draft");
+        assert_eq!(recovered.failed.len(), 2);
+
+        assert!(store.blocked_reason("good.md").is_none());
+        assert!(store.blocked_reason("other.md").is_none());
+        assert!(store.blocked_reason("slot.md").is_some());
+        assert!(store.blocked_reason("claimed.md").is_some());
+        assert!(slot_journal.exists());
+        assert!(stray_journal.exists());
+    }
+
+    #[test]
+    fn missing_drafts_directory_fails_recovery_enumeration() {
+        let (_fixture, store) = setup();
+        fs::remove_dir(&store.drafts).unwrap();
+        assert!(store.recover().is_err());
+    }
+
+    #[test]
+    fn hidden_path_policy_matches_indexing_and_authoring() {
+        let (_fixture, store) = setup();
+        // Dot-prefixed Markdown files with non-empty stems are indexed and editable.
+        let dot_base = store.create(".draft.md", "initial").unwrap();
+        let mut files = crate::parse::Files::new();
+        crate::parse::refresh_index(&store.root, &mut files, &[], false).unwrap();
+        assert!(files.contains_key(".draft.md"));
+        let saved = store.save(".draft.md", &dot_base, "updated").unwrap();
+        assert_eq!(store.load(".draft.md").unwrap(), saved);
+
+        // Dot-prefixed directories and bare `.md` remain rejected by both indexing and authoring.
+        assert_eq!(
+            store.create(".hidden/note.md", "").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.create(".md", "").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            store.create("..md", "").unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Storage::FileSystem::{
+                SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN,
+            };
+            let hidden_dir = store.root.join("secret");
+            fs::create_dir(&hidden_dir).unwrap();
+            let hidden_dir_note = hidden_dir.join("inside.md");
+            fs::write(&hidden_dir_note, "hidden dir note").unwrap();
+            let hidden_file = store.root.join("cloaked.md");
+            fs::write(&hidden_file, "hidden file note").unwrap();
+
+            for target in [&hidden_dir, &hidden_file] {
+                let w = wide(target);
+                let ok = unsafe { SetFileAttributesW(w.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
+                assert_ne!(ok, 0);
+            }
+
+            let mut indexed = crate::parse::Files::new();
+            crate::parse::refresh_index(&store.root, &mut indexed, &[], false).unwrap();
+            assert!(!indexed.contains_key("secret/inside.md"));
+            assert!(!indexed.contains_key("cloaked.md"));
+            assert!(indexed.contains_key(".draft.md"));
+
+            assert_eq!(
+                store.load("secret/inside.md").unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                store.create("secret/new.md", "x").unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+            assert_eq!(
+                store.load("cloaked.md").unwrap_err().kind(),
+                ErrorKind::InvalidInput
+            );
+        }
     }
 }

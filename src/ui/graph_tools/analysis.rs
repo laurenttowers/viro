@@ -11,28 +11,41 @@ use std::{
 type GroupMatches = Result<Vec<usize>, String>;
 #[derive(Default)]
 struct Groups {
+    epoch: u64,
     queries: Vec<String>,
     pending: Option<Instant>,
-    job: Option<search::Job<Option<GroupMatches>>>,
+    job: Option<search::Job<(u64, Option<GroupMatches>)>>,
     matched: Vec<usize>,
     error: Option<String>,
 }
 impl Groups {
+    fn apply_reply(&mut self, reply_epoch: u64, result: Option<GroupMatches>) {
+        if reply_epoch != self.epoch {
+            return;
+        }
+        match result {
+            Some(Ok(matches)) => {
+                self.matched = matches;
+                self.error = None;
+            }
+            Some(Err(message)) => {
+                self.matched.clear();
+                self.error = Some(message);
+            }
+            None => {}
+        }
+    }
     fn poll(&mut self, g: &Arc<Graph>, style: &Style, ctx: &Context) {
         if !self.queries.iter().eq(style.groups.iter().map(|(q, _)| q)) {
-            let matched = if self.queries.len() == style.groups.len() {
-                std::mem::take(&mut self.matched)
-            } else {
-                Vec::new()
-            };
-            *self = Self {
-                queries: style.groups.iter().map(|(q, _)| q.clone()).collect(),
-                matched,
-                ..Self::default()
-            };
-            if !self.queries.is_empty() {
-                self.pending = Some(Instant::now());
+            let same_len = self.queries.len() == style.groups.len();
+            self.epoch = self.epoch.wrapping_add(1);
+            self.queries = style.groups.iter().map(|(q, _)| q.clone()).collect();
+            self.job = None;
+            self.error = None;
+            if !same_len || self.queries.is_empty() {
+                self.matched.clear();
             }
+            self.pending = (!self.queries.is_empty()).then(Instant::now);
         }
         if let Some(start) = self.pending {
             if let Some(remaining) = Duration::from_millis(160).checked_sub(start.elapsed()) {
@@ -42,11 +55,12 @@ impl Groups {
             self.pending = None;
             let graph = Arc::clone(g);
             let queries = self.queries.clone();
+            let epoch = self.epoch;
             self.job = Some(search::Job::new(move |cancel| {
                 let mut match_ids = vec![usize::MAX; graph.nodes.len()];
                 for (k, query) in queries.into_iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
-                        return None;
+                        return (epoch, None);
                     }
                     match search::color_matches(&graph, &query) {
                         Ok(bits) => {
@@ -56,19 +70,30 @@ impl Groups {
                                 }
                             }
                         }
-                        Err(message) => return Some(Err(format!("Group {} · {message}", k + 1))),
+                        Err(message) => {
+                            return (epoch, Some(Err(format!("Group {} · {message}", k + 1))));
+                        }
                     }
                 }
-                Some(Ok(match_ids))
+                (epoch, Some(Ok(match_ids)))
             }));
         }
-        if let Some(result) = self.job.as_ref().and_then(|job| job.poll(ctx)) {
-            match result {
-                Some(Ok(matches)) => self.matched = matches,
-                Some(Err(message)) => self.error = Some(message),
-                None => self.error = Some("Group search interrupted".into()),
+        if let Some(status) = self.job.as_ref().map(|job| job.poll_status(ctx)) {
+            match status {
+                search::JobPoll::Pending => {}
+                search::JobPoll::Completed((reply_epoch, result)) => {
+                    self.job = None;
+                    self.apply_reply(reply_epoch, result);
+                }
+                search::JobPoll::Canceled => {
+                    self.job = None;
+                }
+                search::JobPoll::Failed => {
+                    self.job = None;
+                    self.matched.clear();
+                    self.error = Some("Group search worker stopped unexpectedly.".into());
+                }
             }
-            self.job = None;
         }
     }
 }
@@ -80,7 +105,9 @@ pub(in crate::ui) struct Analysis {
     pub(in crate::ui) shift: Vec<Vec2>,
     colors: Vec<Color32>,
     groups: Groups,
-    clustering: Option<search::Job<Vec<usize>>>,
+    clustering_epoch: u64,
+    clustering_started: bool,
+    clustering: Option<(u64, search::Job<Vec<usize>>)>,
     order: Vec<(u64, bool)>,
     rank: Vec<usize>,
     tags: Vec<(String, Vec<usize>)>,
@@ -123,7 +150,12 @@ impl Analysis {
             }
             Mode::Communities => {
                 let graph = Arc::clone(g);
-                self.clustering = Some(search::Job::new(move |cancel| communities(&graph, cancel)));
+                self.clustering_epoch = self.clustering_epoch.wrapping_add(1);
+                self.clustering_started = true;
+                self.clustering = Some((
+                    self.clustering_epoch,
+                    search::Job::new(move |cancel| communities(&graph, cancel)),
+                ));
             }
             Mode::Bridges => {
                 for (i, n) in g.nodes.iter().enumerate().take(g.notes) {
@@ -168,11 +200,34 @@ impl Analysis {
         }
         changed
     }
-    pub(in crate::ui) fn poll_groups(&mut self, g: &Arc<Graph>, style: &Style, ctx: &Context) {
+    pub(in crate::ui) fn take_clustering_started(&mut self) -> bool {
+        std::mem::take(&mut self.clustering_started)
+    }
+    pub(in crate::ui) fn poll_groups(
+        &mut self,
+        g: &Arc<Graph>,
+        style: &Style,
+        ctx: &Context,
+    ) -> bool {
         self.groups.poll(g, style, ctx);
-        if let Some(groups) = self.clustering.as_ref().and_then(|job| job.poll(ctx)) {
-            self.clustering = None;
-            if groups.len() == g.notes {
+        let status = self
+            .clustering
+            .as_ref()
+            .map(|(epoch, job)| (*epoch, job.poll_status(ctx)));
+        let Some((epoch, status)) = status else {
+            return false;
+        };
+        match status {
+            search::JobPoll::Pending => false,
+            search::JobPoll::Canceled | search::JobPoll::Failed => {
+                self.clustering = None;
+                false
+            }
+            search::JobPoll::Completed(groups) => {
+                self.clustering = None;
+                if epoch != self.clustering_epoch || groups.len() != g.notes {
+                    return false;
+                }
                 let mut sizes = HashMap::<usize, usize>::new();
                 for k in &groups {
                     *sizes.entry(*k).or_default() += 1;
@@ -197,6 +252,7 @@ impl Analysis {
                         self.colors[i] = tokens().muted
                     }
                 }
+                true
             }
         }
     }
@@ -352,12 +408,17 @@ mod tests {
         };
         let mut lens = Analysis::default();
         lens.prepare(&g, &style);
+        assert!(lens.take_clustering_started());
+        assert!(!lens.take_clustering_started());
         let start = Instant::now();
+        let mut completed = false;
         while lens.clustering.is_some() {
-            lens.poll_groups(&g, &style, &ctx);
+            completed |= lens.poll_groups(&g, &style, &ctx);
             assert!(start.elapsed() < Duration::from_secs(5));
             std::thread::yield_now();
         }
+        assert!(completed);
+        assert!(!lens.poll_groups(&g, &style, &ctx));
         assert_eq!(lens.shift[0], lens.shift[2]);
         assert_ne!(lens.shift[2], lens.shift[3]);
         assert_eq!(labels[0], labels[2]);
@@ -375,5 +436,29 @@ mod tests {
         assert!(!a.visible(2, 0.5));
         assert_eq!(a.current_stamp(0.5), Some((97, true)));
         assert_eq!(collections::date(951782400), "2000-02-29");
+    }
+
+    #[test]
+    fn invalid_group_query_clears_stale_matches_and_rejects_stale_epochs() {
+        let mut groups = Groups {
+            epoch: 2,
+            matched: vec![0, 0],
+            ..Default::default()
+        };
+        // Stale epoch reply is ignored completely.
+        groups.apply_reply(1, Some(Ok(vec![1, 1])));
+        assert_eq!(groups.matched, [0, 0]);
+        assert!(groups.error.is_none());
+
+        // Current epoch error clears stale membership matches and surfaces error.
+        groups.apply_reply(2, Some(Err("Group 1 · Missing closing )".into())));
+        assert!(groups.matched.is_empty());
+        assert_eq!(groups.error.as_deref(), Some("Group 1 · Missing closing )"));
+
+        // Subsequent valid query restores matches and clears error.
+        groups.epoch = 3;
+        groups.apply_reply(3, Some(Ok(vec![0, usize::MAX])));
+        assert_eq!(groups.matched, [0, usize::MAX]);
+        assert!(groups.error.is_none());
     }
 }

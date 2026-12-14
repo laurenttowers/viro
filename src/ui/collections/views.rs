@@ -13,108 +13,432 @@ pub(super) struct Projection {
     pub freeze: bool,
     pub rules: Group,
 }
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Group {
     any: bool,
-    conditions: Vec<(String, String)>,
+    conditions: Vec<Condition>,
     children: Vec<Group>,
 }
+
+impl Serialize for Group {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Typed<'a> {
+            #[serde(flatten)]
+            rule: &'a Condition,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            position: Option<usize>,
+        }
+        #[derive(Serialize)]
+        struct Wire<'a> {
+            any: bool,
+            conditions: Vec<&'a (String, String)>,
+            #[serde(default, skip_serializing_if = "Vec::is_empty")]
+            typed_conditions: Vec<Typed<'a>>,
+            children: &'a [Group],
+        }
+
+        // Older builds require tuples in conditions. Only interleaved rules need
+        // positions to restore the same editor order after splitting the lists.
+        let mut wire = Wire {
+            any: self.any,
+            conditions: Vec::new(),
+            typed_conditions: Vec::new(),
+            children: &self.children,
+        };
+        let last_legacy = self
+            .conditions
+            .iter()
+            .rposition(|r| matches!(r, Condition::Legacy(_)));
+        for (i, rule) in self.conditions.iter().enumerate() {
+            match rule {
+                Condition::Legacy(pair) => wire.conditions.push(pair),
+                Condition::Typed { .. } => wire.typed_conditions.push(Typed {
+                    rule,
+                    position: last_legacy.is_some_and(|last| i < last).then_some(i),
+                }),
+            }
+        }
+        wire.serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Group {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Default, Deserialize)]
+        #[serde(default)]
+        struct Wire {
+            any: bool,
+            conditions: Vec<serde_json::Value>,
+            typed_conditions: Vec<serde_json::Value>,
+            children: Vec<Group>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        // Decode each entry independently, including typed rules written into
+        // conditions by intermediate builds. A bad rule must not cost the session.
+        let mut original = wire.conditions.into_iter().filter_map(|value| {
+            if value["op"].is_string() || value.as_array().is_some_and(|pair| pair.len() == 2) {
+                serde_json::from_value(value).ok()
+            } else {
+                None
+            }
+        });
+        let mut conditions = Vec::new();
+        for value in wire
+            .typed_conditions
+            .into_iter()
+            .filter(|value| value["op"].is_string())
+        {
+            let position = value
+                .get("position")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|p| usize::try_from(p).ok())
+                .unwrap_or(usize::MAX);
+            if let Ok(rule) = serde_json::from_value::<Condition>(value) {
+                conditions.extend(
+                    original
+                        .by_ref()
+                        .take(position.saturating_sub(conditions.len())),
+                );
+                conditions.push(rule);
+            }
+        }
+        conditions.extend(original);
+        Ok(Self {
+            any: wire.any,
+            conditions,
+            children: wire.children,
+        })
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[serde(untagged)]
+enum Condition {
+    Legacy((String, String)),
+    Typed {
+        key: String,
+        op: RuleOp,
+        operand: String,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum RuleOp {
+    Legacy,
+    Contains,
+    Is,
+    Exists,
+    IsBlank,
+    IsMissing,
+    Greater,
+    AtLeast,
+    Less,
+    AtMost,
+    Before,
+    After,
+    #[serde(other)]
+    Unknown,
+}
+impl RuleOp {
+    const OPTIONS: &'static [(Self, &'static str)] = &[
+        (Self::Contains, "Contains"),
+        (Self::Is, "Is exactly"),
+        (Self::Exists, "Exists"),
+        (Self::IsBlank, "Is blank"),
+        (Self::IsMissing, "Is missing"),
+        (Self::Greater, "Number >"),
+        (Self::AtLeast, "Number ≥"),
+        (Self::Less, "Number <"),
+        (Self::AtMost, "Number ≤"),
+        (Self::Before, "Before date"),
+        (Self::After, "After date"),
+        (Self::Legacy, "Legacy match"),
+    ];
+
+    fn label(self) -> &'static str {
+        Self::OPTIONS
+            .iter()
+            .find(|&&(op, _)| op == self)
+            .map_or("Unsupported", |&(_, label)| label)
+    }
+
+    fn requires_operand(self) -> bool {
+        !matches!(
+            self,
+            Self::Exists | Self::IsBlank | Self::IsMissing | Self::Unknown
+        )
+    }
+
+    fn valid_operand(self, expected: &str) -> bool {
+        match self {
+            Self::Unknown => false,
+            Self::Greater | Self::AtLeast | Self::Less | Self::AtMost => {
+                rule_number(expected).is_some()
+            }
+            Self::Before | Self::After => parse(expected).is_ok(),
+            Self::Is | Self::Contains => !expected.trim().is_empty(),
+            _ => true,
+        }
+    }
+
+    fn matches(self, field: Option<&str>, expected: &str) -> bool {
+        if !self.valid_operand(expected) {
+            return false;
+        }
+        match self {
+            Self::Unknown => false,
+            Self::Legacy => {
+                let field = field.unwrap_or_default();
+                if expected.is_empty() {
+                    field.is_empty()
+                } else {
+                    field.to_lowercase().contains(&expected.to_lowercase())
+                }
+            }
+            Self::Exists => field.is_some(),
+            Self::IsBlank => field.is_some_and(|s| s.trim().is_empty()),
+            Self::IsMissing => field.is_none(),
+            Self::Contains => {
+                field.is_some_and(|s| s.to_lowercase().contains(&expected.to_lowercase()))
+            }
+            Self::Is => {
+                field.is_some_and(|s| s.trim().to_lowercase() == expected.trim().to_lowercase())
+            }
+            Self::Greater | Self::AtLeast | Self::Less | Self::AtMost => {
+                let Some((left, right)) = field.and_then(rule_number).zip(rule_number(expected))
+                else {
+                    return false;
+                };
+                match self {
+                    Self::Greater => left > right,
+                    Self::AtLeast => left >= right,
+                    Self::Less => left < right,
+                    Self::AtMost => left <= right,
+                    _ => false,
+                }
+            }
+            Self::Before | Self::After => {
+                let Some((left, right)) =
+                    field.and_then(|v| parse(v).ok()).zip(parse(expected).ok())
+                else {
+                    return false;
+                };
+                if self == Self::Before {
+                    left < right
+                } else {
+                    left > right
+                }
+            }
+        }
+    }
+}
+
+fn rule_number(text: &str) -> Option<f64> {
+    text.trim().parse::<f64>().ok().filter(|x| x.is_finite())
+}
+
+fn rule_field<'a>(
+    n: &Node,
+    props: &'a [(String, String)],
+    key: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
+    use std::borrow::Cow;
+    match key {
+        "Created" if n.info.created == 0 => None,
+        "Modified" if n.info.modified == 0 => None,
+        "Title" | "Path" | "Domain" | "Tags" | "Words" | "Incoming" | "Outgoing" | "Degree"
+        | "Conflict" | "Created" | "Modified" | "Properties" => {
+            Some(Cow::Owned(value(n, props, key)))
+        }
+        _ => props
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| Cow::Borrowed(v.as_str())),
+    }
+}
+
+impl Condition {
+    fn parts(&self) -> (&str, RuleOp, &str) {
+        match self {
+            Self::Legacy((key, operand)) => (key, RuleOp::Legacy, operand),
+            Self::Typed { key, op, operand } => (key, *op, operand),
+        }
+    }
+
+    fn edit(&mut self, ui: &mut Ui) -> bool {
+        let (key, mut op, operand) = match self {
+            Self::Legacy((key, operand)) => (key, RuleOp::Legacy, operand),
+            Self::Typed { key, op, operand } => (key, *op, operand),
+        };
+        let prior = op;
+        let mut remove = false;
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - CONTROL_SM - SPACE_XS).max(44.);
+                limited_input(ui, key, "Property name", Some(width), 64);
+                remove = icon_button(ui, Icon::Close, "Remove property rule").clicked();
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui_select(ui, "operator", op.label(), 104., &mut op, RuleOp::OPTIONS);
+                if op.requires_operand() {
+                    let hint = match op {
+                        RuleOp::Before | RuleOp::After => "YYYY-MM-DD",
+                        RuleOp::Greater | RuleOp::AtLeast | RuleOp::Less | RuleOp::AtMost => {
+                            "Number"
+                        }
+                        RuleOp::Legacy => "Contains; blank matches blank or missing",
+                        _ => "Value",
+                    };
+                    let width = ui.available_width().clamp(84., 210.);
+                    limited_input(ui, operand, hint, Some(width), 120);
+                }
+            });
+            if !op.valid_operand(operand) && !key.trim().is_empty() {
+                ui.weak("This rule needs a valid value; it currently matches nothing.");
+            }
+        });
+        if op != prior {
+            let pair = (std::mem::take(key), std::mem::take(operand));
+            *self = if op == RuleOp::Legacy {
+                Self::Legacy(pair)
+            } else {
+                Self::Typed {
+                    key: pair.0,
+                    op,
+                    operand: pair.1,
+                }
+            };
+        }
+        !remove
+    }
+}
+
 impl Group {
     pub(super) fn active(&self) -> bool {
         self.conditions
             .iter()
-            .any(|(key, _)| !key.trim().is_empty())
+            .any(|rule| !rule.parts().0.trim().is_empty())
             || self.children.iter().any(Group::active)
     }
+
     pub fn matches(&self, n: &Node, props: &[(String, String)]) -> bool {
-        let mut terms = self
-            .conditions
-            .iter()
-            .filter(|(key, _)| !key.trim().is_empty())
-            .map(|(key, v)| {
-                let field = value(n, props, key.trim());
-                if v.is_empty() {
-                    field.is_empty()
-                } else {
-                    field.to_lowercase().contains(&v.to_lowercase())
-                }
-            })
-            .chain(self.children.iter().map(|g| g.matches(n, props)))
+        let rules = self.conditions.iter().filter_map(|rule| {
+            let (key, op, expected) = rule.parts();
+            let key = key.trim();
+            if key.is_empty() {
+                return None;
+            }
+            if op == RuleOp::Legacy {
+                // Preserve the old field lookup and blank/missing behavior.
+                Some(op.matches(Some(&value(n, props, key)), expected))
+            } else {
+                Some(op.matches(rule_field(n, props, key).as_deref(), expected))
+            }
+        });
+        let mut terms = rules
+            .chain(
+                self.children
+                    .iter()
+                    .filter(|child| child.active())
+                    .map(|child| child.matches(n, props)),
+            )
             .peekable();
         if self.any {
-            terms.peek().is_none() || terms.any(|v| v)
+            terms.peek().is_none() || terms.any(|matches| matches)
         } else {
-            terms.all(|v| v)
+            terms.all(|matches| matches)
         }
     }
+
     fn edit(&mut self, ui: &mut Ui, depth: usize) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.any, false, "AND");
-            ui.selectable_value(&mut self.any, true, "OR");
-            if self.conditions.len() < 8 && ui.small_button("+ Rule").clicked() {
-                self.conditions.push(("Tags".into(), String::new()));
+            ui_segmented(ui, "logic", &mut self.any, &[(false, "AND"), (true, "OR")]);
+        });
+        ui.horizontal_wrapped(|ui| {
+            if self.conditions.len() < 8
+                && ui_icon_text_button(ui, Icon::Plus, "Rule", ButtonVariant::Secondary).clicked()
+            {
+                self.conditions.push(Condition::Typed {
+                    key: String::new(),
+                    op: RuleOp::Contains,
+                    operand: String::new(),
+                });
             }
-            if depth < 3 && self.children.len() < 3 && ui.small_button("+ Group").clicked() {
+            if depth < 3
+                && self.children.len() < 3
+                && ui_icon_text_button(ui, Icon::Plus, "Group", ButtonVariant::Secondary).clicked()
+            {
                 self.children.push(Default::default());
             }
         });
-        self.conditions.retain_mut(|(key, v)| {
-            ui.horizontal(|ui| {
-                ui.add(
-                    TextEdit::singleline(key)
-                        .desired_width(80.)
-                        .char_limit(64)
-                        .hint_text("Property"),
-                );
-                ui.add(
-                    TextEdit::singleline(v)
-                        .desired_width(92.)
-                        .char_limit(120)
-                        .hint_text("Contains"),
-                );
-                !ui.small_button("×").clicked()
-            })
-            .inner
+        let mut rule_index = 0;
+        self.conditions.retain_mut(|rule| {
+            rule_index += 1;
+            ui.push_id(("property-rule", rule_index), |ui| rule.edit(ui))
+                .inner
         });
         let mut index = 0;
         self.children.retain_mut(|g| {
             index += 1;
-            ui.indent(index, |ui| {
+            ui.indent(("rule-group", index), |ui| {
+                let remove = ui
+                    .horizontal(|ui| {
+                        ui.allocate_ui_with_layout(
+                            vec2((ui.available_width() - CONTROL - SPACE_SM).max(1.), CONTROL),
+                            Layout::top_down(Align::Min),
+                            |ui| ui_menu_section(ui, &format!("Group {index}")),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            icon_button(ui, Icon::Close, "Remove group").clicked()
+                        })
+                        .inner
+                    })
+                    .inner;
                 g.edit(ui, depth + 1);
-                !ui.small_button("Remove group").clicked()
+                !remove
             })
             .inner
         });
     }
 }
+fn limited_input(ui: &mut Ui, text: &mut String, hint: &str, width: Option<f32>, limit: usize) {
+    if ui_text_input(ui, text, hint, width).changed() {
+        if let Some((end, _)) = text.char_indices().nth(limit) {
+            text.truncate(end);
+        }
+    }
+}
 impl Projection {
     pub fn edit(&mut self, ui: &mut Ui) {
-        ui.set_max_width(360.);
-        for (caption, v, hint) in [
-            ("Date", &mut self.date_key, "date"),
-            ("Kanban", &mut self.lane_key, "status"),
-            ("Card detail", &mut self.card, "Tags"),
-            ("Then sort by", &mut self.secondary, "Title"),
-        ] {
-            ui.horizontal(|ui| {
-                ui.label(caption);
-                ui.add(
-                    TextEdit::singleline(v)
-                        .hint_text(hint)
-                        .desired_width(140.)
-                        .char_limit(64),
-                );
-            });
-        }
-        if !self.secondary.trim().is_empty() {
-            ui.checkbox(&mut self.secondary_reverse, "Descending secondary sort");
-        }
-        ui.checkbox(&mut self.freeze, "Freeze first table column");
-        ui.label("Match properties · empty value means missing");
+        ui.set_width(268.);
+        ui.spacing_mut().indent = SPACE_SM;
         ScrollArea::vertical()
-            .max_height(280.)
-            .show(ui, |ui| self.rules.edit(ui, 0));
+            .max_height((ui.ctx().content_rect().height() * 0.65).min(520.))
+            .show(ui, |ui| {
+                ui_menu_section(ui, "FIELDS");
+                for (caption, v, hint) in [
+                    ("Date", &mut self.date_key, "date"),
+                    ("Kanban", &mut self.lane_key, "status"),
+                    ("Card detail", &mut self.card, "Tags"),
+                    ("Then sort by", &mut self.secondary, "Title"),
+                ] {
+                    ui.horizontal(|ui| {
+                        ui.add_sized([92., CONTROL_MD], Label::new(caption).halign(Align::Min));
+                        limited_input(ui, v, hint, None, 64);
+                    });
+                }
+                if !self.secondary.trim().is_empty() {
+                    ui_toggle(ui, &mut self.secondary_reverse, "Descending secondary sort");
+                }
+                ui_toggle(ui, &mut self.freeze, "Freeze first table column");
+                ui_menu_separator(ui);
+                ui_menu_section(ui, "MATCH PROPERTIES");
+                ui.weak("Use Exists, Is blank or Is missing to distinguish empty fields.");
+                self.rules.edit(ui, 0);
+            });
     }
 }
 fn days(y: u32, m: u32) -> u32 {
@@ -217,8 +541,12 @@ impl App {
         row_fill(ui, &r, false);
         r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &n.title));
         let inner = rect.shrink2(vec2(8., 0.));
-        ui.painter()
-            .circle_filled(inner.left_center() + vec2(4., 0.), 3., n.color());
+        paint_squircle_filled(
+            ui.painter(),
+            Rect::from_center_size(inner.left_center() + vec2(4., 0.), Vec2::splat(6.)),
+            2.,
+            n.color(),
+        );
         let mut title = inner.with_min_x(inner.left() + 16.);
         if inner.width() >= 310. && !detail.is_empty() {
             let x = inner.left() + (inner.width() * 0.55).min(520.);
@@ -240,97 +568,126 @@ impl App {
             tokens().text,
             false,
         );
-        let r = r.on_hover_ui(|ui| {
-            ui.label(&n.path);
-            if !detail.is_empty() {
-                ui.weak(&detail);
-            }
-        });
+        let r = r
+            .on_hover_cursor(CursorIcon::PointingHand)
+            .on_hover_ui(|ui| {
+                ui.label(&n.path);
+                if !detail.is_empty() {
+                    ui.weak(&detail);
+                }
+            });
         if r.clicked() {
             self.open_note(i, None, commands::open_mode(ui.ctx()));
         }
     }
     fn kanban_lane(&mut self, ui: &mut Ui, key: &str, ids: &[usize]) {
-        surface(tokens().panel, 9).show(ui, |ui| {
-            ui.set_width(236.);
-            ui.horizontal(|ui| {
-                let color = if key.is_empty() {
-                    tokens().secondary
-                } else {
-                    tokens().lavender
-                };
-                let count = ids.len().to_string();
-                let reserved = ui
-                    .painter()
-                    .layout_no_wrap(
-                        count.clone(),
-                        TextStyle::Body.resolve(ui.style()),
-                        tokens().muted,
-                    )
-                    .size()
-                    .x;
-                ui.allocate_ui_with_layout(
-                    vec2(
-                        (ui.available_width() - reserved - ui.spacing().item_spacing.x).max(1.),
-                        22.,
-                    ),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        badge(ui, field(key, "No property value"), color);
-                    },
-                );
-                ui.weak(count);
-            });
-            ui.add_space(4.);
-            let height = ui.available_height().max(80.);
-            ScrollArea::vertical()
-                .id_salt(("lane", key))
-                .max_height(height)
-                .auto_shrink([false, false])
-                .show_rows(ui, 88., ids.len(), |ui, rows| {
-                    for &i in &ids[rows] {
-                        let n = &self.g.nodes[i];
-                        let detail = value(
-                            n,
-                            &self.library.properties[i],
-                            field(&self.ws.db.projection.card, "Tags"),
-                        );
-                        let (rect, r) =
-                            ui.allocate_exact_size(vec2(ui.available_width(), 88.), Sense::click());
-                        ui.painter()
-                            .rect_filled(rect, tokens().radius.min(9), tokens().bg);
-                        row_fill(ui, &r, false);
-                        let center = rect.left_top() + vec2(20., 20.);
-                        ui.painter()
-                            .circle_filled(center, 12., n.color().gamma_multiply(0.15));
-                        draw_scaled(ui, center, Icon::File, n.color(), 0.8);
-                        let text = rect.shrink2(vec2(8., 0.));
-                        search::draw(
-                            ui,
-                            text.with_min_x(center.x + 11.),
-                            10.,
-                            &n.title,
-                            tokens().text,
-                            14.,
-                            1,
-                        );
-                        search::draw(ui, text, 36., &n.path, tokens().muted, 12., 1);
-                        search::draw(ui, text, 60., &detail, tokens().lavender, 12., 1);
-                        r.widget_info(|| {
-                            WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &n.title)
-                        });
-                        if r.on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(format!("{}\n{detail}", n.path))
-                            .clicked()
-                        {
-                            self.open_note(i, None, commands::open_mode(ui.ctx()));
-                        }
-                    }
+        squircle_panel(
+            ui,
+            tokens().panel,
+            Stroke::new(1_f32, tokens().border),
+            radius_lg(),
+            Margin::same(10),
+            |ui| {
+                ui.set_width(236.);
+                ui.horizontal(|ui| {
+                    let color = if key.is_empty() {
+                        tokens().secondary
+                    } else {
+                        tokens().lavender
+                    };
+                    let count = ids.len().to_string();
+                    let reserved = ui
+                        .painter()
+                        .layout_no_wrap(
+                            count.clone(),
+                            TextStyle::Body.resolve(ui.style()),
+                            tokens().muted,
+                        )
+                        .size()
+                        .x;
+                    ui.allocate_ui_with_layout(
+                        vec2(
+                            (ui.available_width() - reserved - ui.spacing().item_spacing.x).max(1.),
+                            22.,
+                        ),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            badge(ui, field(key, "No property value"), color);
+                        },
+                    );
+                    ui.weak(count);
                 });
-        });
+                ui.spacing_mut().item_spacing.y = SPACE_SM;
+                let height = ui.available_height().max(80.);
+                ScrollArea::vertical()
+                    .id_salt(("lane", key))
+                    .max_height(height)
+                    .auto_shrink([false, false])
+                    .show_rows(ui, 88., ids.len(), |ui, rows| {
+                        for &i in &ids[rows] {
+                            let n = &self.g.nodes[i];
+                            let detail = value(
+                                n,
+                                &self.library.properties[i],
+                                field(&self.ws.db.projection.card, "Tags"),
+                            );
+                            let (rect, r) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), 88.),
+                                Sense::click(),
+                            );
+                            records::card_surface(ui, &r, radius_md());
+                            let center = rect.left_top() + vec2(24., 24.);
+                            records::file_mark(ui, center, n);
+                            let text = rect.shrink2(vec2(SPACE_MD, 0.));
+                            let title = text
+                                .with_min_y(rect.top() + 12.)
+                                .with_max_y(rect.top() + 36.);
+                            records::line(
+                                ui,
+                                title.with_min_x(center.x + 22.),
+                                &n.title,
+                                semibold(14.),
+                                tokens().text,
+                                false,
+                            );
+                            records::line(
+                                ui,
+                                title.translate(vec2(0., 25.)),
+                                &n.path,
+                                FontId::proportional(12.),
+                                tokens().muted,
+                                false,
+                            );
+                            records::line(
+                                ui,
+                                title.translate(vec2(0., 46.)),
+                                &detail,
+                                medium(12.),
+                                tokens().lavender,
+                                false,
+                            );
+                            r.widget_info(|| {
+                                WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &n.title)
+                            });
+                            if r.on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!("{}\n{detail}", n.path))
+                                .clicked()
+                            {
+                                self.open_note(i, None, commands::open_mode(ui.ctx()));
+                            }
+                        }
+                    });
+            },
+        );
     }
     fn projected_list(&mut self, ui: &mut Ui, key: &str, ids: &[usize]) {
-        ui.strong(format!("{key}  ·  {}", ids.len()));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(key).font(semibold(14.)));
+            badge(ui, &ids.len().to_string(), tokens().muted);
+        });
+        self.projected_rows(ui, key, ids);
+    }
+    fn projected_rows(&mut self, ui: &mut Ui, key: &str, ids: &[usize]) {
         ScrollArea::vertical()
             .id_salt(key)
             .max_height(330.)
@@ -342,14 +699,21 @@ impl App {
     }
     pub(super) fn projected(&mut self, ui: &mut Ui, mode: usize) {
         if mode == 3 {
-            ScrollArea::vertical().id_salt("compact").show_rows(
+            squircle_panel(
                 ui,
-                CONTROL,
-                self.library.rows.len(),
-                |ui, rows| {
-                    for index in rows {
-                        self.projected_card(ui, self.library.rows[index]);
-                    }
+                tokens().panel,
+                Stroke::new(1_f32, tokens().border),
+                radius_lg(),
+                Margin::same(6),
+                |ui| {
+                    ScrollArea::vertical()
+                        .id_salt("compact")
+                        .auto_shrink([false, true])
+                        .show_rows(ui, CONTROL, self.library.rows.len(), |ui, rows| {
+                            for index in rows {
+                                self.projected_card(ui, self.library.rows[index]);
+                            }
+                        });
                 },
             );
             return;
@@ -377,36 +741,128 @@ impl App {
             if months.is_empty() {
                 ui.weak("No valid dates. Choose a date field in Fields & rules.");
             } else {
-                ComboBox::from_label("Month")
-                    .selected_text(month.as_str())
-                    .show_ui(ui, |ui| {
-                        for m in months {
-                            ui.selectable_value(month, m.into(), m);
-                        }
-                    });
+                let options = months.into_iter().map(|m| (m, m)).collect::<Vec<_>>();
+                let index = options
+                    .iter()
+                    .position(|(m, _)| *m == month.as_str())
+                    .unwrap_or_default();
+                let mut selected = options[index].0;
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_enabled_ui(index > 0, |ui| {
+                            icon_button(ui, Icon::Back, "Previous month")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        selected = options[index - 1].0;
+                    }
+                    ui_select(ui, "month", selected, 150., &mut selected, &options);
+                    if ui
+                        .add_enabled_ui(index + 1 < options.len(), |ui| {
+                            icon_button(ui, Icon::Forward, "Next month")
+                        })
+                        .inner
+                        .clicked()
+                    {
+                        selected = options[index + 1].0;
+                    }
+                });
+                if selected != month {
+                    *month = selected.to_owned();
+                }
             }
             let month = month.clone();
             ScrollArea::vertical().id_salt("month").show(ui, |ui| {
                 if let Ok((y, m, _)) = parse(&format!("{month}-01")) {
                     let start = first_weekday(y, m);
+                    ui.columns(7, |cols| {
+                        for (col, label) in cols
+                            .iter_mut()
+                            .zip(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"])
+                        {
+                            col.vertical_centered(|ui| {
+                                ui.label(
+                                    RichText::new(label).font(medium(12.)).color(tokens().muted),
+                                )
+                            });
+                        }
+                    });
                     for week in 0..(start + days(y, m)).div_ceil(7) {
                         ui.columns(7, |cols| {
                             for (idx, col) in cols.iter_mut().enumerate() {
-                                if week == 0 {
-                                    col.weak(["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"][idx]);
-                                }
                                 let day = (week * 7 + idx as u32 + 1).saturating_sub(start);
                                 if !(1..=days(y, m)).contains(&day) {
                                     continue;
                                 }
                                 let key = format!("{month}-{day:02}");
-                                if let Some(ids) = buckets.get(&key) {
-                                    col.menu_button(format!("{day} ({})", ids.len()), |ui| {
-                                        ui.set_width(220.);
-                                        self.projected_list(ui, &key, ids);
+                                let ids = buckets.get(&key);
+                                let (rect, r) = col.allocate_exact_size(
+                                    vec2(col.available_width(), 58.),
+                                    if ids.is_some() {
+                                        Sense::click()
+                                    } else {
+                                        Sense::hover()
+                                    },
+                                );
+                                let t = tokens();
+                                let hover = ink(
+                                    col,
+                                    r.id.with("day"),
+                                    ids.is_some() && r.hovered(),
+                                    if t.motion_hover_glow { HOVER_TIME } else { 0. },
+                                );
+                                let base = if ids.is_some() { t.elevated } else { t.panel };
+                                paint_squircle(
+                                    col.painter(),
+                                    rect,
+                                    radius_md(),
+                                    base.lerp_to_gamma(t.hover, hover),
+                                    Stroke::new(1_f32, t.border.lerp_to_gamma(t.accent, hover)),
+                                );
+                                col.painter().text(
+                                    rect.center_top() + vec2(0., 6.),
+                                    Align2::CENTER_TOP,
+                                    day.to_string(),
+                                    medium(13.),
+                                    if ids.is_some() { t.text } else { t.muted },
+                                );
+                                if let Some(ids) = ids {
+                                    let pill = Rect::from_center_size(
+                                        rect.center() + vec2(0., 12.),
+                                        vec2((rect.width() - 4.).min(48.), 20.),
+                                    );
+                                    paint_squircle_filled(
+                                        col.painter(),
+                                        pill,
+                                        radius_xs(),
+                                        t.purple_bg,
+                                    );
+                                    col.painter_at(pill).text(
+                                        pill.center(),
+                                        Align2::CENTER_CENTER,
+                                        ids.len().to_string(),
+                                        medium(11.5),
+                                        t.lavender,
+                                    );
+                                    r.widget_info(|| {
+                                        WidgetInfo::labeled(
+                                            WidgetType::Button,
+                                            col.is_enabled(),
+                                            format!("{key} · {} notes", ids.len()),
+                                        )
                                     });
-                                } else {
-                                    col.weak(day.to_string());
+                                    let r = r
+                                        .on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(format!("{key} · {} notes", ids.len()));
+                                    ui_popup_menu(
+                                        &r,
+                                        Some(262.),
+                                        PopupCloseBehavior::CloseOnClick,
+                                        |ui| {
+                                            self.projected_list(ui, &key, ids);
+                                        },
+                                    );
                                 }
                             }
                         });
@@ -419,9 +875,49 @@ impl App {
         } else {
             ScrollArea::vertical().id_salt("timeline").show(ui, |ui| {
                 for (key, ids) in &buckets {
-                    ui.collapsing(format!("{key}   ·   {}", ids.len()), |ui| {
-                        self.projected_list(ui, key, ids)
+                    let mut state = collapsing_header::CollapsingState::load_with_default_open(
+                        ui.ctx(),
+                        ui.make_persistent_id(("date", key)),
+                        false,
+                    );
+                    let icon = if state.is_open() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    };
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(ui.available_width(), CONTROL_MD),
+                        Sense::click(),
+                    );
+                    row_fill(ui, &response, false);
+                    let mut count = ui.new_child(
+                        UiBuilder::new()
+                            .max_rect(rect.shrink2(vec2(SPACE_SM, 0.)))
+                            .layout(Layout::right_to_left(Align::Center)),
+                    );
+                    badge(&mut count, &ids.len().to_string(), tokens().secondary);
+                    draw_icon(
+                        ui,
+                        rect.left_center() + vec2(16., 0.),
+                        icon,
+                        tokens().secondary,
+                    );
+                    ellipsis(
+                        ui,
+                        rect.with_min_x(rect.left() + 34.)
+                            .with_max_x(count.min_rect().left() - SPACE_SM),
+                        key,
+                        medium(13.),
+                        tokens().text,
+                        Align::Min,
+                    );
+                    response.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), key)
                     });
+                    if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
+                        state.toggle(ui);
+                    }
+                    state.show_body_unindented(ui, |ui| self.projected_rows(ui, key, ids));
                 }
             });
         }
@@ -431,6 +927,136 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn rule_test_graph() -> Graph {
+        let files = [(
+            "A.md".into(),
+            crate::parse::File {
+                stamp: (std::time::UNIX_EPOCH, 0),
+                data: Some(crate::parse::scan("A")),
+            },
+        )]
+        .into_iter()
+        .collect();
+        Graph::build(&files)
+    }
+
+    #[test]
+    fn collection_typed_rules_preserve_legacy_and_distinguish_missing() {
+        let raw = r#"{"any":false,"conditions":[["status","done"],["owner",""]]}"#;
+        let legacy: Group = serde_json::from_str(raw).unwrap();
+        let graph = rule_test_graph();
+        let node = &graph.nodes[0];
+        let props = vec![("status".to_owned(), "undone".to_owned())];
+        assert!(legacy.matches(node, &props));
+        let disk = serde_json::to_value(&legacy).unwrap();
+        assert!(disk["conditions"][0].is_array());
+        assert!(disk.get("typed_conditions").is_none());
+        assert!(!RuleOp::Is.matches(Some("undone"), "done"));
+        assert!(RuleOp::Is.matches(Some(" Done "), "done"));
+        assert!(RuleOp::Exists.matches(Some(""), ""));
+        assert!(!RuleOp::Exists.matches(None, ""));
+        assert!(RuleOp::IsBlank.matches(Some(" "), ""));
+        assert!(!RuleOp::IsBlank.matches(None, ""));
+        assert!(RuleOp::IsMissing.matches(None, ""));
+        assert!(!RuleOp::IsMissing.matches(Some(""), ""));
+    }
+
+    #[test]
+    fn collection_typed_rules_serialize_separately_for_legacy_readers() {
+        #[derive(Deserialize)]
+        struct LegacyGroup {
+            conditions: Vec<(String, String)>,
+        }
+        let raw = serde_json::json!({"conditions": [
+            ["status", "draft"], {"key": "score", "op": "greater", "operand": "7"},
+            ["owner", "Ada"]
+        ]});
+        let group: Group = serde_json::from_value(raw).unwrap();
+        let disk = serde_json::to_value(&group).unwrap();
+        let legacy: LegacyGroup = serde_json::from_value(disk.clone()).unwrap();
+        assert_eq!(
+            legacy.conditions,
+            [
+                ("status".into(), "draft".into()),
+                ("owner".into(), "Ada".into())
+            ]
+        );
+        assert_eq!(disk["typed_conditions"].as_array().unwrap().len(), 1);
+        assert_eq!(disk["typed_conditions"][0]["key"], "score");
+        assert_eq!(disk["typed_conditions"][0]["op"], "greater");
+        assert_eq!(disk["typed_conditions"][0]["operand"], "7");
+        assert!(serde_json::from_value::<Group>(disk).unwrap() == group);
+    }
+
+    #[test]
+    fn collection_typed_rules_skip_damage_and_keep_workspace_tabs() {
+        let raw = serde_json::json!({
+            "tabs": [{"page":{"view":"Note","path":"Draft.md"}}, {"page":{"view":"Library"}}],
+            "active": 1,
+            "db": {"projection": {"rules": {
+                "conditions": [
+                    null, ["broken"], ["bad", "is", "tuple"], ["status", "done"],
+                    {"key":"owner","op":"exists","operand":""}
+                ],
+                "typed_conditions": [
+                    {"key":"score","op":"future_op","operand":"3"},
+                    {"key":"bad","op":5,"operand":""}, ["bad", "tuple"], {"op":"is"}
+                ]
+            }}}
+        });
+        let (ws, repairs) = Workspace::decode_repaired(raw.to_string().as_bytes()).unwrap();
+        assert!(repairs.is_empty());
+        assert_eq!(ws.tabs.len(), 2);
+        assert_eq!(ws.tabs[0].page.view, View::Note);
+        assert_eq!(ws.tabs[0].page.path, "Draft.md");
+        assert_eq!(ws.view(), View::Library);
+        let group = &ws.db.projection.rules;
+        assert_eq!(group.conditions.len(), 3);
+        assert_eq!(
+            group.conditions[0].parts(),
+            ("status", RuleOp::Legacy, "done")
+        );
+        assert_eq!(group.conditions[1].parts(), ("owner", RuleOp::Exists, ""));
+        let (_, op, operand) = group.conditions[2].parts();
+        assert_eq!(op, RuleOp::Unknown);
+        assert!(!op.valid_operand(operand));
+        assert_eq!(op.label(), "Unsupported");
+        assert!(!op.requires_operand());
+        assert!(!op.matches(Some("3"), operand));
+        assert!(!op.matches(None, operand));
+        assert!(!RuleOp::OPTIONS.iter().any(|&(option, _)| option == op));
+        let graph = rule_test_graph();
+        let props = [
+            ("status".into(), "done".into()),
+            ("owner".into(), "Ada".into()),
+            ("score".into(), "3".into()),
+        ];
+        assert!(!group.matches(&graph.nodes[0], &props));
+    }
+
+    #[test]
+    fn collection_typed_rules_compare_finite_numbers_and_dates() {
+        assert!(RuleOp::Greater.matches(Some("12"), "7"));
+        assert!(!RuleOp::Greater.matches(Some("3"), "7"));
+        assert!(!RuleOp::Greater.matches(Some("inf"), "7"));
+        assert!(RuleOp::AtLeast.matches(Some("-7.25"), "-7.25"));
+        assert!(RuleOp::Before.matches(Some("2024-02-29"), "2024-03-01"));
+        assert!(!RuleOp::Before.matches(Some("02/03/2024"), "2024-03-01"));
+        assert!(!RuleOp::After.matches(Some("2024-02-29"), "2024-02-30"));
+    }
+
+    #[test]
+    fn collection_empty_or_child_does_not_widen_active_rules() {
+        let rule: Group = serde_json::from_str(
+            r#"{"any":true,"conditions":[{"key":"status","op":"is","operand":"done"}],"children":[{}]}"#,
+        ).unwrap();
+        let graph = rule_test_graph();
+        let node = &graph.nodes[0];
+        assert!(!rule.matches(node, &[("status".into(), "undone".into())]));
+        assert!(rule.matches(node, &[("status".into(), "done".into())]));
+        assert!(Group::default().matches(node, &[]));
+    }
+
     #[test]
     fn dates_are_unambiguous_and_leap_years_are_gregorian() {
         assert_eq!(parse("2024-02-29"), Ok((2024, 2, 29)));
@@ -519,8 +1145,8 @@ mod tests {
         a.ws.db.projection.rules.children.push(Group {
             any: true,
             conditions: vec![
-                ("status".into(), "done".into()),
-                ("Title".into(), "X".into()),
+                Condition::Legacy(("status".into(), "done".into())),
+                Condition::Legacy(("Title".into(), "X".into())),
             ],
             ..Default::default()
         });

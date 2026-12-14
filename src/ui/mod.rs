@@ -7,7 +7,9 @@ mod editor;
 mod extensions;
 mod folio;
 mod platform;
+mod squircle;
 mod storage;
+use squircle::*;
 mod theme;
 #[cfg(test)]
 mod verification;
@@ -44,6 +46,32 @@ use crate::{
 };
 use eframe::egui::*;
 use std::{path::PathBuf, sync::Arc};
+const INDEX_ATTENTION_WARNING: &str =
+    "Index needs attention. Choose Retry indexing in the space warning.";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CatalogExit {
+    Close,
+    Restart,
+    Switch,
+}
+
+#[derive(PartialEq)]
+struct SessionMirror {
+    sidebar: bool,
+    frozen: bool,
+    selected: Option<usize>,
+    reader_offset: u32,
+    reader_mark: Option<usize>,
+    reader_source: bool,
+    active_tab: usize,
+    tab_count: usize,
+    section: usize,
+    restore_error: bool,
+    pins_dirty: bool,
+    font_size: u32,
+}
+
 pub struct App {
     author: author::Desk,
     folio: folio::Folio,
@@ -51,6 +79,12 @@ pub struct App {
     lua: extensions::lua::Engine,
     platform: platform::Platform,
     pending_root: Option<PathBuf>,
+    catalog_exit: Option<CatalogExit>,
+    media_epoch: u64,
+    session_epoch: u64,
+    saved_session_epoch: u64,
+    #[cfg(test)]
+    session_serializations: usize,
     inspector_docks: bool,
     nav_popup: bool,
     inspector_popup: bool,
@@ -79,6 +113,8 @@ pub struct App {
     feed: watch::Feed,
     g: Arc<Graph>,
     worker: Option<Worker>,
+    layout_worker_id: u64,
+    layout_requested_seq: u64,
     frame: Frame,
     filters: Filters,
     forces: Forces,
@@ -218,6 +254,12 @@ impl App {
             lua: Default::default(),
             platform,
             pending_root: None,
+            catalog_exit: None,
+            media_epoch: 0,
+            session_epoch: 1,
+            saved_session_epoch: 0,
+            #[cfg(test)]
+            session_serializations: 0,
             inspector_docks: true,
             nav_popup: false,
             inspector_popup: false,
@@ -235,11 +277,9 @@ impl App {
             root,
             g: Default::default(),
             worker: None,
-            frame: Frame {
-                pos: vec![],
-                pinned: vec![],
-                active: false,
-            },
+            layout_worker_id: 0,
+            layout_requested_seq: 0,
+            frame: Frame::default(),
             filters: ws.filters.clone(),
             forces: ws.forces,
             frozen: ws.frozen,
@@ -276,6 +316,48 @@ impl App {
             reader: Default::default(),
         }
     }
+    pub(super) fn mark_session_dirty(&mut self) {
+        self.session_epoch = self.session_epoch.wrapping_add(1);
+    }
+    fn session_mirror(&self) -> SessionMirror {
+        SessionMirror {
+            sidebar: self.sidebar,
+            frozen: self.frozen,
+            selected: self.selected,
+            reader_offset: self.reader.offset.to_bits(),
+            reader_mark: self.reader.mark,
+            reader_source: self.reader.source,
+            active_tab: self.ws.active,
+            tab_count: self.ws.tabs.len(),
+            section: self.ws.section,
+            restore_error: self.restore_error,
+            pins_dirty: self.pins_dirty,
+            font_size: self.prefs.size.to_bits(),
+        }
+    }
+    pub(super) fn invalidate_media(&mut self, ctx: &Context) {
+        self.media_epoch = self.media_epoch.wrapping_add(1);
+        reader::invalidate_media(ctx);
+    }
+    pub(super) fn repair_workspace(&mut self) {
+        self.recover_workspace();
+        if self.restore_error {
+            return;
+        }
+        self.mark_session_dirty();
+        if let Err(err) = self.save_session() {
+            self.restore_error = true;
+            self.platform.backup_error = format!("Reset failed · {err}");
+            return;
+        }
+        self.save_error.clear();
+        if self.writer.is_some() && !self.author.is_open() {
+            self.author.reopen(&self.root);
+            if !self.author.warning().is_empty() {
+                self.platform.warning(self.author.warning());
+            }
+        }
+    }
     fn saved(&self) -> Saved {
         self.g
             .nodes
@@ -287,18 +369,24 @@ impl App {
     }
     fn pin(&mut self, i: usize, point: Option<Vec2>) {
         self.pins_dirty = true;
+        self.mark_session_dirty();
         self.frame.pinned[i] = point.is_some();
         if let Some(p) = point {
             self.frame.pos[i] = p;
         }
         self.send(Cmd::Pin(i, point));
     }
-    fn send(&self, c: Cmd) {
+    fn send(&mut self, c: Cmd) {
         if let Some(w) = &self.worker {
-            w.send(c);
+            let is_barrier = matches!(c, Cmd::Pin(..) | Cmd::Reset);
+            let seq = w.send_seq(c);
+            if is_barrier {
+                self.layout_requested_seq = seq;
+            }
         }
     }
     fn select(&mut self, id: Option<usize>, fly: bool) {
+        self.mark_session_dirty();
         if self.route.start.is_some() && id.is_none_or(|i| !self.route.contains(i)) {
             self.route = Default::default();
         }
@@ -342,14 +430,17 @@ impl App {
     }
     fn load(&mut self, ctx: &Context) {
         if let Some(update) = self.feed.take() {
+            let was_rebuilding = self.platform.rebuilding;
             self.platform.rebuilding = false;
-            if self.worker.is_some() && !update.error.is_empty() && update.error != self.error {
-                self.platform
-                    .warning("Index needs attention. See the status bar for recovery.");
+            let error_changed = update.error != self.error;
+            let uncertain_media = was_rebuilding
+                || (error_changed && (!update.error.is_empty() || !self.error.is_empty()));
+            if self.worker.is_some() && !update.error.is_empty() && error_changed {
+                self.platform.warning(INDEX_ATTENTION_WARNING);
             }
             self.error = update.error;
-            if update.media_changed {
-                reader::invalidate_media(ctx);
+            if update.media_changed || uncertain_media {
+                self.invalidate_media(ctx);
             }
             if let Some(g) = update.graph {
                 let old = if self.worker.is_some() {
@@ -380,9 +471,8 @@ impl App {
                 self.graph_runtime.isolate = false;
                 self.platform.theme.observe_graph(&g);
                 self.author.index_changed(&g);
-                self.g = g;
-                self.nav = Default::default();
-                self.nav.index(&self.g);
+                let old_g = std::mem::replace(&mut self.g, g);
+                self.nav.rebind(&old_g, &self.g);
                 self.library = Default::default();
                 let section = self.ws.section;
                 self.bind();
@@ -391,17 +481,82 @@ impl App {
                 }
                 let (w, f) =
                     layout::spawn(self.g.clone(), old, ctx.clone(), self.forces, self.frozen);
+                self.layout_worker_id = w.worker_id();
+                self.layout_requested_seq = 0;
                 self.worker = Some(w);
                 self.frame = f;
                 self.dirty = true;
             }
         }
         if let Some(w) = &self.worker {
-            if let Some(f) = w.frame.lock().unwrap().take() {
-                self.frame = f
+            if let Some(vf) = w.take_versioned(self.layout_requested_seq) {
+                if vf.is_current(self.layout_worker_id, self.layout_requested_seq) {
+                    self.frame = vf.frame;
+                }
             }
         }
         self.sync();
+    }
+    fn handle_close_request(&mut self, ctx: &Context) {
+        let restarting = update::RESTART
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some();
+        let author_ready = self.author.ready_to_leave(ctx);
+        let updater_ready = self.update.ready_to_close(ctx);
+        if !author_ready || !updater_ready {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        } else if self.platform.catalog.dirty() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.catalog_exit = Some(if restarting {
+                CatalogExit::Restart
+            } else {
+                CatalogExit::Close
+            });
+        } else if let Err(reason) = self.checkpoint_forced() {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            self.save_error = reason;
+            self.platform.close_failed = true;
+        }
+    }
+    fn catalog_exit_decision(&mut self, ctx: &Context, exit: CatalogExit, choice: u8) -> bool {
+        match choice {
+            0 => match self.platform.catalog.save() {
+                Ok(()) => {
+                    self.catalog_exit = None;
+                    match exit {
+                        CatalogExit::Switch => return true,
+                        CatalogExit::Close | CatalogExit::Restart => {
+                            ctx.send_viewport_cmd(ViewportCommand::Close);
+                        }
+                    }
+                }
+                Err(e) => self.platform.notify(e, true),
+            },
+            1 => {
+                self.platform.catalog.discard();
+                self.catalog_exit = None;
+                match exit {
+                    CatalogExit::Switch => return true,
+                    CatalogExit::Close | CatalogExit::Restart => {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+            }
+            _ => {
+                self.catalog_exit = None;
+                match exit {
+                    CatalogExit::Switch => {
+                        self.pending_root = None;
+                        self.platform.pending_profile = None;
+                    }
+                    CatalogExit::Close | CatalogExit::Restart => {
+                        *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    }
+                }
+            }
+        }
+        false
     }
 }
 impl Drop for App {
@@ -419,71 +574,136 @@ impl Drop for App {
     }
 }
 impl eframe::App for App {
-    fn clear_color(&self, visuals: &Visuals) -> [f32; 4] {
-        visuals.panel_fill.to_normalized_gamma_f32()
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        // The window is transparent outside the squircle `chrome::ground` paints.
+        [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        let had_input = ctx.input(|i| {
+            !i.events.is_empty()
+                || i.pointer.any_down()
+                || i.pointer.any_pressed()
+                || i.pointer.any_released()
+                || i.raw_scroll_delta != Vec2::ZERO
+                || i.smooth_scroll_delta != Vec2::ZERO
+        });
+        let before_mirror = self.session_mirror();
         self.author
             .tick(ctx, &mut self.feed, &self.root, &self.ws.tabs);
-        if ctx.input(|i| i.viewport().close_requested()) && !self.author.ready_to_leave(ctx) {
-            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-        } else if ctx.input(|i| i.viewport().close_requested()) {
-            if let Err(reason) = self.checkpoint() {
-                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                self.save_error = reason;
-                self.platform.close_failed = true;
-            }
+        self.update.tick(ctx);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.handle_close_request(ctx);
         }
+        // Close/switch dialogs precede the regular frame's appearance scope.
+        let dialog_theme = (self.platform.close_failed
+            || self.pending_root.is_some()
+            || self.catalog_exit.is_some())
+        .then(|| {
+            let mut p = self.plugin_theme(self.base_theme(ctx));
+            p.font_delta = self.ws.layout.appearance.font_size;
+            theme::scope(p)
+        });
         if self.platform.close_failed {
-            Modal::new(Id::new("failed-close")).show(ctx, |ui| {
-                ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 440.));
-                ui.heading("Changes could not be saved");
-                ui.colored_label(tokens().warning, &self.save_error);
-                ui.label("The previous layout is intact. Check storage before retrying.");
-                if ui.button("Keep working").clicked() {
-                    self.platform.close_failed = false;
-                    *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) = None;
-                }
-                if ui.button("Retry and close").clicked() {
-                    self.platform.close_failed = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-                if ui.button("Discard unsaved changes and close").clicked() {
-                    self.writer = None;
-                    self.platform.close_failed = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            });
+            ui_modal(
+                ctx,
+                Id::new("failed-close"),
+                "Changes could not be saved",
+                500.,
+                |ui| {
+                    ui.colored_label(tokens().warning, &self.save_error);
+                    ui.label("The previous layout is intact. Check storage before retrying.");
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), CONTROL_MD),
+                        Layout::right_to_left(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            if ui_button(ui, "Keep working", ButtonVariant::Secondary).clicked() {
+                                self.platform.close_failed = false;
+                                *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                            }
+                            if ui_button(ui, "Retry and close", ButtonVariant::Primary).clicked() {
+                                self.platform.close_failed = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                            if ui_button(ui, "Discard and close", ButtonVariant::Danger).clicked() {
+                                self.writer = None;
+                                self.platform.close_failed = false;
+                                ctx.send_viewport_cmd(ViewportCommand::Close);
+                            }
+                        },
+                    );
+                },
+            );
         }
         let mut switch_ready = self.pending_root.is_some() && self.author.ready_to_leave(ctx);
         if self.author.cancel_switch {
             self.pending_root = None;
             self.platform.pending_profile = None;
             self.author.cancel_switch = false;
+            if self.catalog_exit == Some(CatalogExit::Switch) {
+                self.catalog_exit = None;
+            }
             switch_ready = false;
         }
         if switch_ready && self.platform.catalog.dirty() {
             switch_ready = false;
-            let confirm = Modal::new(Id::new("catalog-switch")).show(ctx, |ui| {
-                ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 420.));
-                ui.heading("Save changes to the space catalog?");
-                ui.label("Switching spaces will discard unsaved catalog edits.");
-                if ui.button("Save and continue").clicked() {
-                    match self.platform.catalog.save() {
-                        Ok(()) => switch_ready = true,
-                        Err(e) => self.platform.notify(e, true),
+            self.catalog_exit = Some(CatalogExit::Switch);
+        }
+        if !self.platform.catalog.dirty()
+            || (self.catalog_exit == Some(CatalogExit::Switch) && self.pending_root.is_none())
+        {
+            self.catalog_exit = None;
+        }
+        if let Some(exit) = self.catalog_exit {
+            let (prompt, save_label) = match exit {
+                CatalogExit::Close => (
+                    "Closing Viro will discard unsaved catalog edits.",
+                    "Save and close",
+                ),
+                CatalogExit::Restart => (
+                    "Restarting Viro will discard unsaved catalog edits.",
+                    "Save and restart",
+                ),
+                CatalogExit::Switch => (
+                    "Switching spaces will discard unsaved catalog edits.",
+                    "Save and continue",
+                ),
+            };
+            let mut decision = None;
+            let confirm = ui_modal(
+                ctx,
+                Id::new("catalog-switch"),
+                "Save changes to the space catalog?",
+                440.,
+                |ui| {
+                    ui.label(prompt);
+                    if let Some(error) = self.platform.catalog.error() {
+                        ui.colored_label(tokens().warning, error);
                     }
-                }
-                if ui.button("Discard edits and continue").clicked() {
-                    switch_ready = true;
-                }
-                ui.button("Cancel").clicked()
-            });
-            if confirm.inner || confirm.should_close() {
-                self.pending_root = None;
-                self.platform.pending_profile = None;
+                    ui.allocate_ui_with_layout(
+                        vec2(ui.available_width(), CONTROL_MD),
+                        Layout::right_to_left(Align::Center).with_main_wrap(true),
+                        |ui| {
+                            if ui_button(ui, save_label, ButtonVariant::Primary).clicked() {
+                                decision = Some(0u8);
+                            }
+                            if ui_button(ui, "Discard edits", ButtonVariant::Danger).clicked() {
+                                decision = Some(1u8);
+                            }
+                            if ui_button(ui, "Cancel", ButtonVariant::Ghost).clicked() {
+                                decision = Some(2u8);
+                            }
+                        },
+                    );
+                },
+            );
+            if decision.is_none() && confirm.should_close() {
+                decision = Some(2u8);
+            }
+            if let Some(choice) = decision {
+                switch_ready |= self.catalog_exit_decision(ctx, exit, choice);
             }
         }
+        drop(dialog_theme);
         if switch_ready {
             if let Some(root) = self.pending_root.take() {
                 let profile = self
@@ -495,10 +715,10 @@ impl eframe::App for App {
                     || profile != self.platform.profile
                     || self.root.canonicalize().ok() != root.canonicalize().ok()
                 {
-                    if let Err(e) = self.checkpoint() {
+                    if let Err(e) = self.checkpoint_forced() {
                         self.save_error = e
                     } else {
-                        reader::invalidate_media(ctx);
+                        self.invalidate_media(ctx);
                         ctx.memory_mut(|m| m.data.clear());
                         self.author.release();
                         // Keep the update state across vault and profile switches.
@@ -512,6 +732,7 @@ impl eframe::App for App {
         self.load(ctx);
         self.lua_frame(ctx);
         let _scope = self.apply_appearance(ctx);
+        chrome::ground(ctx);
         self.extension_frame(ctx);
         if self.platform.host.tick(ctx) {
             self.platform.notify("Focus session complete", false);
@@ -525,6 +746,7 @@ impl eframe::App for App {
         }
         if !self.platform.close_failed
             && self.pending_root.is_none()
+            && self.catalog_exit.is_none()
             && !self.platform.confirm_reload
             && !self.author.modal()
             && !reader::viewer(ctx)
@@ -535,14 +757,16 @@ impl eframe::App for App {
         let search_displayed = self.panels(ctx);
         self.sync();
         if !search_displayed {
-            CentralPanel::default()
-                .frame(surface(tokens().bg, 0).outer_margin(GAP))
-                .show(ctx, |ui| self.desktop(ui));
+            chrome::main_pane(ctx, |ui| self.desktop(ui));
         }
         chrome::caption(ctx);
         self.palette(ctx);
         self.author_dialogs(ctx);
         chrome::resize_edges(ctx);
+        chrome::outline(ctx);
+        if had_input || self.session_mirror() != before_mirror {
+            self.mark_session_dirty();
+        }
         let now = ctx.input(|i| i.time);
         if !self.platform.close_failed && now - self.saved_at > 5. {
             self.saved_at = now;
@@ -853,5 +1077,185 @@ mod interaction_tests {
         assert_eq!(app.reader.offset, 177.);
         app.travel(true);
         assert_eq!(app.selected, Some(1));
+    }
+
+    #[test]
+    fn b7_media_invalidates_on_rebuild_and_uncertainty_not_markdown_save() {
+        let fixture = crate::fixture::Fixture::new();
+        let ctx = Context::default();
+        let mut app = App::new(fixture.0.clone(), &ctx);
+        let (worker, frame) = layout::spawn(
+            app.g.clone(),
+            Default::default(),
+            ctx.clone(),
+            app.forces,
+            true,
+        );
+        app.worker = Some(worker);
+        app.frame = frame;
+        let initial_epoch = app.media_epoch;
+
+        // Explicit Rebuild immediately invalidates media and starts rebuilding.
+        app.execute(Action::Rebuild, &ctx);
+        assert_eq!(app.media_epoch, initial_epoch + 1);
+        assert!(app.platform.rebuilding);
+
+        // Wait for the rebuild's first update to arrive and verify completion invalidates media.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.platform.rebuilding {
+            app.load(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let epoch_after_rebuild = app.media_epoch;
+        assert!(epoch_after_rebuild >= initial_epoch + 2);
+
+        // Normal Markdown-only save must NOT invalidate media.
+        let note = fixture.0.join("Note.md");
+        std::fs::write(&note, "# Hello").unwrap();
+        let _ = app.feed.written(note);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while app.g.notes == 0 {
+            app.load(&ctx);
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(app.media_epoch, epoch_after_rebuild);
+        assert!(INDEX_ATTENTION_WARNING.contains("Retry indexing"));
+        assert!(!INDEX_ATTENTION_WARNING.contains("status bar"));
+    }
+
+    #[test]
+    fn b10_idle_checkpoint_skips_serialization_until_mutation_or_pin() {
+        let fixture = crate::fixture::Fixture::new();
+        let ctx = Context::default();
+        let mut app = App::new(fixture.0.clone(), &ctx);
+        let (lock, ws_path) = cache::lease(&app.root, &app.platform.profile).unwrap();
+        app.writer = Some(lock);
+
+        // First checkpoint serializes once.
+        app.checkpoint().unwrap();
+        assert_eq!(app.session_serializations, 1);
+
+        // Repeated idle checkpoints skip redundant serialization.
+        app.checkpoint().unwrap();
+        app.checkpoint().unwrap();
+        assert_eq!(app.session_serializations, 1);
+
+        // Real state mutation bumps epoch and triggers serialization.
+        app.execute(Action::Sidebar, &ctx);
+        app.checkpoint().unwrap();
+        assert_eq!(app.session_serializations, 2);
+
+        // Subsequent idle checkpoint skips again.
+        app.checkpoint().unwrap();
+        assert_eq!(app.session_serializations, 2);
+
+        // Forced checkpoint (exit path) always serializes even without epoch bump.
+        app.checkpoint_forced().unwrap();
+        assert_eq!(app.session_serializations, 3);
+
+        app.writer = None;
+        let _ = std::fs::remove_file(&ws_path);
+        let _ = std::fs::remove_file(ws_path.with_extension("lock"));
+    }
+
+    #[test]
+    fn f5_catalog_gate_protects_close_restart_and_switch_paths() {
+        let fixture = crate::fixture::Fixture::new();
+        let catalog_file = fixture.0.join("catalog.json");
+        let ctx = Context::default();
+        let mut app = App::new(fixture.0.clone(), &ctx);
+        app.platform.catalog = catalog::Editor::open_at_for_test(catalog_file.clone(), &fixture.0);
+        assert!(app.platform.catalog.dirty());
+
+        // Window Close with dirty catalog sets CatalogExit::Close.
+        *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        app.handle_close_request(&ctx);
+        assert_eq!(app.catalog_exit, Some(CatalogExit::Close));
+
+        // Cancel clears catalog_exit without discarding edits.
+        assert!(!app.catalog_exit_decision(&ctx, CatalogExit::Close, 2));
+        assert_eq!(app.catalog_exit, None);
+        assert!(app.platform.catalog.dirty());
+
+        // Update Restart with dirty catalog sets CatalogExit::Restart and Cancel clears RESTART.
+        *update::RESTART.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((PathBuf::from("viro.exe"), vec![]));
+        app.handle_close_request(&ctx);
+        assert_eq!(app.catalog_exit, Some(CatalogExit::Restart));
+        assert!(!app.catalog_exit_decision(&ctx, CatalogExit::Restart, 2));
+        assert!(update::RESTART
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_none());
+
+        // Save persists the catalog and clears dirty state on Close/Restart.
+        app.handle_close_request(&ctx);
+        assert_eq!(app.catalog_exit, Some(CatalogExit::Close));
+        assert!(!app.catalog_exit_decision(&ctx, CatalogExit::Close, 0));
+        assert!(!app.platform.catalog.dirty());
+        assert_eq!(app.catalog_exit, None);
+        assert!(catalog_file.exists());
+
+        // Space Switch with Discard clears dirty state and allows switch to proceed.
+        app.platform.catalog = catalog::Editor::open_at_for_test(catalog_file, &fixture.0);
+        assert!(app.platform.catalog.dirty());
+        app.pending_root = Some(fixture.0.clone());
+        app.catalog_exit = Some(CatalogExit::Switch);
+        assert!(app.catalog_exit_decision(&ctx, CatalogExit::Switch, 1));
+        assert!(!app.platform.catalog.dirty());
+        assert_eq!(app.catalog_exit, None);
+    }
+
+    #[test]
+    fn f6_workspace_repair_reopens_author_only_with_writer_lease() {
+        let fixture = crate::fixture::Fixture::new();
+        let root = fixture.0.join("space");
+        std::fs::create_dir(&root).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        app.restore_error = true;
+        app.last_saved = b"{corrupt".to_vec();
+        assert!(!app.author.is_open());
+
+        // Without writer lease, repair_workspace does not reopen authoring.
+        app.writer = None;
+        app.repair_workspace();
+        assert!(!app.restore_error);
+        assert!(!app.author.is_open());
+
+        // With writer lease, repair_workspace backs up, persists repaired session, and reopens author.
+        let (lock, ws_path) = cache::lease(&app.root, &app.platform.profile).unwrap();
+        app.writer = Some(lock);
+        app.restore_error = true;
+        app.last_saved = b"{corrupt".to_vec();
+        app.repair_workspace();
+        assert!(!app.restore_error);
+        assert!(app.save_error.is_empty());
+        assert!(app.author.is_open());
+
+        // Author reopen failure surfaces a clear warning without panicking.
+        app.author.release();
+        app.author
+            .reopen_from(Err(std::io::Error::other("simulated lock held")));
+        assert!(!app.author.is_open());
+        assert!(app.author.warning().contains("simulated lock held"));
+
+        app.writer = None;
+        let _ = std::fs::remove_file(&ws_path);
+        let _ = std::fs::remove_file(ws_path.with_extension("lock"));
+        if let Some(parent) = ws_path.parent() {
+            if let Ok(entries) = std::fs::read_dir(parent) {
+                let stem = ws_path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                for entry in entries.flatten() {
+                    if let Some(name) = entry.file_name().to_str() {
+                        if !stem.is_empty() && name.starts_with(stem) && name.ends_with(".bak") {
+                            let _ = std::fs::remove_file(entry.path());
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -244,30 +244,68 @@ pub(super) fn optional(path: &Path, max: u64) -> Result<String> {
     }
     read(path, max)
 }
-#[derive(Clone, Default, Deserialize, Serialize)]
+fn is_zero(v: &u64) -> bool {
+    *v == 0
+}
+#[derive(Clone, Default, Deserialize, Serialize, PartialEq, Eq, Debug)]
 #[serde(default, deny_unknown_fields)]
 pub(super) struct Data {
     pub storage: BTreeMap<String, Json>,
     pub settings: BTreeMap<String, Json>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub revision: u64,
 }
 use std::sync::{mpsc, OnceLock};
-type Ack = mpsc::Sender<std::result::Result<(), String>>;
-type WriteJob = (PathBuf, Vec<u8>, Ack);
+struct WriteDelta {
+    base_revision: u64,
+    storage: BTreeMap<String, Json>,
+    settings: BTreeMap<String, Json>,
+}
+type WriteReply = std::result::Result<Data, String>;
+type Ack = mpsc::Sender<WriteReply>;
+type WriteJob = (PathBuf, WriteDelta, Ack);
+fn persist_merged(dir: &Path, delta: &WriteDelta) -> Result<Data> {
+    check_dir(dir)?;
+    let lock_target = cache::plugin_data_lock(dir)?;
+    let (_lease, _) = cache::acquire_wait(lock_target, Duration::from_secs(2))?;
+    check_dir(dir)?;
+    let data_path = dir.join("data.json");
+    let mut disk: Data = serde_json::from_str(&optional(&data_path, DATA)?)?;
+    for (k, v) in &delta.storage {
+        disk.storage.insert(k.clone(), v.clone());
+    }
+    for (k, v) in &delta.settings {
+        disk.settings.insert(k.clone(), v.clone());
+    }
+    disk.revision = disk.revision.max(delta.base_revision).saturating_add(1);
+    let bytes = serde_json::to_vec(&disk)?;
+    if bytes.len() > DATA as usize {
+        return Err("data.json exceeds 128 KiB".into());
+    }
+    cache::replace(&data_path, |f| f.write_all(&bytes))?;
+    Ok(disk)
+}
 fn writer(rx: mpsc::Receiver<WriteJob>) {
     while let Ok(first) = rx.recv() {
-        let mut batch = BTreeMap::new();
-        for (dir, bytes, ack) in std::iter::once(first).chain(rx.try_iter()) {
-            let (latest, acks) = batch.entry(dir).or_insert_with(|| (Vec::new(), Vec::new()));
-            *latest = bytes;
+        let mut batch: BTreeMap<PathBuf, (WriteDelta, Vec<Ack>)> = BTreeMap::new();
+        for (dir, delta, ack) in std::iter::once(first).chain(rx.try_iter()) {
+            let (merged, acks) = batch.entry(dir).or_insert_with(|| {
+                (
+                    WriteDelta {
+                        base_revision: 0,
+                        storage: BTreeMap::new(),
+                        settings: BTreeMap::new(),
+                    },
+                    Vec::new(),
+                )
+            });
+            merged.base_revision = merged.base_revision.max(delta.base_revision);
+            merged.storage.extend(delta.storage);
+            merged.settings.extend(delta.settings);
             acks.push(ack);
         }
-        for (dir, (bytes, acks)) in batch {
-            let result = check_dir(&dir)
-                .and_then(|_| {
-                    cache::replace(&dir.join("data.json"), |f| f.write_all(&bytes))?;
-                    Ok(())
-                })
-                .map_err(|e| e.to_string());
+        for (dir, (delta, acks)) in batch {
+            let result = persist_merged(&dir, &delta).map_err(|e| e.to_string());
             for ack in acks {
                 let _ = ack.send(result.clone());
             }
@@ -277,43 +315,159 @@ fn writer(rx: mpsc::Receiver<WriteJob>) {
 #[derive(Default)]
 pub(super) struct Pending {
     pub dirty_since: Option<Instant>,
-    ack: Option<mpsc::Receiver<std::result::Result<(), String>>>,
+    latest_revision: u64,
+    persisted_revision: u64,
+    in_flight: Option<(u64, mpsc::Receiver<WriteReply>)>,
+    storage_deltas: BTreeMap<String, (u64, Json)>,
+    settings_deltas: BTreeMap<String, (u64, Json)>,
+    failures: u32,
+    retry_after: Option<Instant>,
     #[cfg(test)]
     pub writes: usize,
 }
 impl Pending {
-    pub fn mark(&mut self) {
-        self.dirty_since.get_or_insert_with(Instant::now);
+    pub fn is_dirty(&self) -> bool {
+        self.latest_revision > self.persisted_revision || self.in_flight.is_some()
     }
-    pub fn flush(&mut self, p: &Package, ctx: Option<&Context>) -> Result<()> {
-        if let Some(rx) = &self.ack {
-            let result = if let Some(ctx) = ctx {
+    #[cfg(test)]
+    pub fn latest_revision(&self) -> u64 {
+        self.latest_revision
+    }
+    #[cfg(test)]
+    pub fn persisted_revision(&self) -> u64 {
+        self.persisted_revision
+    }
+    #[cfg(test)]
+    pub fn retry_after(&self) -> Option<Instant> {
+        self.retry_after
+    }
+    pub fn mark_storage(&mut self, key: String, value: Json) {
+        self.latest_revision = self.latest_revision.saturating_add(1);
+        self.storage_deltas
+            .insert(key, (self.latest_revision, value));
+        self.dirty_since.get_or_insert_with(Instant::now);
+        self.retry_after = None;
+    }
+    pub fn mark_setting(&mut self, key: String, value: Json) {
+        self.latest_revision = self.latest_revision.saturating_add(1);
+        self.settings_deltas
+            .insert(key, (self.latest_revision, value));
+        self.dirty_since.get_or_insert_with(Instant::now);
+        self.retry_after = None;
+    }
+    fn backoff(failures: u32) -> Duration {
+        let shift = failures.saturating_sub(1).min(5);
+        Duration::from_millis(250u64.saturating_mul(1u64 << shift))
+    }
+    fn apply_ack(&mut self, sent_rev: u64, reply: WriteReply, p: &mut Package) -> Result<()> {
+        match reply {
+            Ok(disk) => {
+                self.persisted_revision = self.persisted_revision.max(sent_rev);
+                self.failures = 0;
+                self.retry_after = None;
+                self.storage_deltas.retain(|_, (rev, _)| *rev > sent_rev);
+                self.settings_deltas.retain(|_, (rev, _)| *rev > sent_rev);
+                p.data.revision = disk.revision;
+                for (k, v) in disk.storage {
+                    if !self.storage_deltas.contains_key(&k) {
+                        p.data.storage.insert(k, v);
+                    }
+                }
+                for (k, v) in disk.settings {
+                    if !self.settings_deltas.contains_key(&k) {
+                        p.data.settings.insert(k, v);
+                    }
+                }
+                if self.persisted_revision >= self.latest_revision {
+                    self.dirty_since = None;
+                } else {
+                    self.dirty_since.get_or_insert_with(Instant::now);
+                }
+                Ok(())
+            }
+            Err(err) => {
+                // Keep dirty state until a write ack confirms persistence.
+                self.dirty_since.get_or_insert_with(Instant::now);
+                self.failures = self.failures.saturating_add(1);
+                self.retry_after = Some(Instant::now() + Self::backoff(self.failures));
+                Err(err.into())
+            }
+        }
+    }
+    pub fn flush(&mut self, p: &mut Package, ctx: Option<&Context>) -> Result<()> {
+        if let Some((sent_rev, rx)) = self.in_flight.take() {
+            if let Some(ctx) = ctx {
                 match rx.try_recv() {
-                    Ok(r) => r,
+                    Ok(reply) => {
+                        if let Err(e) = self.apply_ack(sent_rev, reply, p) {
+                            if let Some(at) = self.retry_after {
+                                ctx.request_repaint_after(
+                                    at.saturating_duration_since(Instant::now()),
+                                );
+                            }
+                            return Err(e);
+                        }
+                    }
                     Err(mpsc::TryRecvError::Empty) => {
+                        self.in_flight = Some((sent_rev, rx));
                         ctx.request_repaint_after(Duration::from_millis(100));
                         return Ok(());
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let res = self.apply_ack(sent_rev, Err("writer stopped".into()), p);
+                        if let Some(at) = self.retry_after {
+                            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+                        }
+                        return res;
+                    }
                 }
             } else {
-                rx.recv()?
-            };
-            self.ack = None;
-            result?;
+                let reply = rx
+                    .recv()
+                    .map_err(|_| "writer stopped".to_string())
+                    .and_then(|r| r);
+                self.apply_ack(sent_rev, reply, p)?;
+            }
         }
-        let Some(since) = self.dirty_since else {
+        if self.latest_revision <= self.persisted_revision {
+            self.dirty_since = None;
             return Ok(());
-        };
-        let wait = Duration::from_millis(500).saturating_sub(since.elapsed());
-        if let Some(ctx) = ctx.filter(|_| !wait.is_zero()) {
-            ctx.request_repaint_after(wait);
-            return Ok(());
+        }
+        if let Some(ctx) = ctx {
+            if let Some(at) = self.retry_after {
+                let wait = at.saturating_duration_since(Instant::now());
+                if !wait.is_zero() {
+                    ctx.request_repaint_after(wait);
+                    return Ok(());
+                }
+            }
+            if self.failures == 0 {
+                let since = self.dirty_since.get_or_insert_with(Instant::now);
+                let wait = Duration::from_millis(500).saturating_sub(since.elapsed());
+                if !wait.is_zero() {
+                    ctx.request_repaint_after(wait);
+                    return Ok(());
+                }
+            }
         }
         let bytes = serde_json::to_vec(&p.data)?;
         if bytes.len() > DATA as usize {
             return Err("data.json exceeds 128 KiB".into());
         }
+        let target_rev = self.latest_revision;
+        let delta = WriteDelta {
+            base_revision: p.data.revision,
+            storage: self
+                .storage_deltas
+                .iter()
+                .map(|(k, (_, v))| (k.clone(), v.clone()))
+                .collect(),
+            settings: self
+                .settings_deltas
+                .iter()
+                .map(|(k, (_, v))| (k.clone(), v.clone()))
+                .collect(),
+        };
         static TX: OnceLock<std::result::Result<mpsc::Sender<WriteJob>, String>> = OnceLock::new();
         let tx = TX
             .get_or_init(|| {
@@ -327,20 +481,26 @@ impl Pending {
             .as_ref()
             .map_err(Clone::clone)?;
         let (ack, rx) = mpsc::channel();
-        tx.send((p.dir.clone(), bytes, ack))
-            .map_err(|_| "writer stopped")?;
-        self.dirty_since = None;
+        if tx.send((p.dir.clone(), delta, ack)).is_err() {
+            self.failures = self.failures.saturating_add(1);
+            self.retry_after = Some(Instant::now() + Self::backoff(self.failures));
+            return Err("writer stopped".into());
+        }
         #[cfg(test)]
         {
             self.writes += 1;
         }
         if let Some(ctx) = ctx {
-            self.ack = Some(rx);
+            self.in_flight = Some((target_rev, rx));
             ctx.request_repaint_after(Duration::from_millis(100));
+            Ok(())
         } else {
-            rx.recv()??;
+            let reply = rx
+                .recv()
+                .map_err(|_| "writer stopped".to_string())
+                .and_then(|r| r);
+            self.apply_ack(target_rev, reply, p)
         }
-        Ok(())
     }
 }
 // Reject junctions as well as symlinks, including redirected parent folders.

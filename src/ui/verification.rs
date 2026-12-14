@@ -110,19 +110,19 @@ fn render(ctx: &Context, app: &mut App, width: f32) -> FullOutput {
     )
 }
 #[test]
-fn sidebar_status_follows_settings_and_respects_visibility() {
+fn sidebar_omits_status_row_and_keeps_settings_anchored() {
     let ctx = Context::default();
     let mut app = loaded(&ctx);
     app.sidebar = true;
     app.ws.reduced_motion = true;
-    app.error = "Index unavailable".into();
-    for (width, height, hidden, visible) in [
-        (1360., 870., false, true),
-        (1360., 680., false, true),
-        (760., 870., false, false),
-        (1360., 870., true, false),
-    ] {
-        app.ws.navigation.hide_status = hidden;
+
+    for (width, height) in [(1360., 870.), (1360., 680.), (760., 870.)] {
+        app.error = if height < 800. {
+            "Index unavailable".into()
+        } else {
+            String::new()
+        };
+        let mut bottom = height;
         let frame = ctx.run(
             RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, height))),
@@ -131,6 +131,7 @@ fn sidebar_status_follows_settings_and_respects_visibility() {
             |ctx| {
                 let _scope = app.apply_appearance(ctx);
                 app.panels(ctx);
+                bottom = ctx.available_rect().bottom();
             },
         );
         let row = |label: &str| {
@@ -139,12 +140,21 @@ fn sidebar_status_follows_settings_and_respects_visibility() {
                 _ => None,
             })
         };
-        let status = row("Check index");
+        for label in ["Check index", "Indexing\u{2026}", "Watch inactive"] {
+            assert!(row(label).is_none());
+        }
+        assert!(!frame
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape,Shape::Text(t) if t.galley.text().starts_with("Live ") )));
         let settings = row("Settings");
-        assert_eq!(status.is_some(), visible);
+
         assert_eq!(settings.is_some(), width >= 820.);
-        if let Some(y) = status {
-            assert!(y > settings.unwrap() && y < height);
+        if let Some(y) = settings {
+            assert!(
+                (bottom - 46. ..bottom - 12.).contains(&y),
+                "Settings at {y} of {bottom}"
+            );
         }
     }
 }
@@ -319,6 +329,50 @@ fn command_palette_rejects_empty_enter_without_losing_typing_focus() {
 }
 
 #[test]
+fn quick_open_footer_predicts_the_actual_target() {
+    for (mods, verb, more, split, preview) in [
+        (Modifiers::NONE, "Open", 0, false, false),
+        (Modifiers::COMMAND, "New tab", 1, false, false),
+        (Modifiers::SHIFT, "Split", 1, true, false),
+        (Modifiers::ALT, "Preview", 1, false, true),
+        (
+            Modifiers::COMMAND | Modifiers::SHIFT | Modifiers::ALT,
+            "Preview",
+            1,
+            false,
+            true,
+        ),
+    ] {
+        let ctx = Context::default();
+        let mut app = loaded(&ctx);
+        let before = app.ws.tabs.len();
+        app.execute(Action::Open, &ctx);
+        let frame = |app: &mut App, modifiers, events| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(640., 360.))),
+                    modifiers,
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.palette(ctx),
+            )
+        };
+        let _ = frame(&mut app, Modifiers::NONE, vec![]);
+        let _ = frame(&mut app, Modifiers::NONE, vec![Event::Text("Beta".into())]);
+        let out = frame(&mut app, mods, vec![]);
+        assert!(out.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t)
+            if t.galley.text() == verb && s.clip_rect.contains(t.pos))));
+        let _ = frame(&mut app, mods, vec![key_event(Key::Enter, mods)]);
+        assert!(!app.commands.is_open());
+        assert_eq!(app.ws.current().page.path, "Beta.md");
+        assert_eq!(app.ws.tabs.len(), before + more);
+        assert_eq!(app.ws.dock.has_columns(), split);
+        assert_eq!(app.ws.current().preview, preview);
+    }
+}
+
+#[test]
 fn shell_and_collections_render_across_desktop_sizes_and_scaling() {
     let ctx = Context::default();
     let mut app = loaded(&ctx);
@@ -415,4 +469,64 @@ fn clear_button_stays_inside_a_populated_filter() {
             });
         },
     );
+}
+
+#[test]
+fn studio_controls_accept_pointer_and_keyboard_input() {
+    let ctx = Context::default();
+    install(&ctx);
+    let mut enabled = false;
+    let mut selected = 0;
+    let mut number = 2;
+    let mut frame = |events: Vec<Event>| {
+        let mut centers = [Pos2::ZERO; 3];
+        let output = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    centers[0] = ui_toggle(ui, &mut enabled, "Enabled").rect.center();
+                    centers[1] = ui
+                        .scope(|ui| {
+                            ui_segmented(
+                                ui,
+                                "test-choices",
+                                &mut selected,
+                                &[(0, "One"), (1, "Two")],
+                            );
+                        })
+                        .response
+                        .rect
+                        .right_center()
+                        - vec2(14., 0.);
+                    centers[2] =
+                        ui_slider_u8(ui, &mut number, 0..=10, "").rect.left_center() + vec2(8., 0.);
+                });
+            },
+        );
+        assert!(!ctx
+            .tessellate(output.shapes, output.pixels_per_point)
+            .is_empty());
+        (centers, enabled, selected, number)
+    };
+    let positions = frame(vec![]).0;
+    for pos in positions {
+        for pressed in [true, false] {
+            frame(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+    }
+    let (_, enabled, selected, number) = frame(vec![key_event(Key::ArrowRight, Modifiers::NONE)]);
+    assert!(enabled);
+    assert_eq!(selected, 1);
+    assert_eq!(number, 1);
 }

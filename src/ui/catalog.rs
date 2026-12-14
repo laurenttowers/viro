@@ -144,6 +144,22 @@ impl Editor {
     pub(super) fn dirty(&self) -> bool {
         self.previous != self.draft
     }
+    pub(super) fn error(&self) -> Option<&'static str> {
+        self.error
+    }
+    pub(super) fn discard(&mut self) {
+        self.draft = self.previous.clone();
+        self.error = None;
+    }
+    #[cfg(test)]
+    pub(super) fn open_at_for_test(file: PathBuf, root: &Path) -> Self {
+        let mut editor = Self {
+            file,
+            ..Default::default()
+        };
+        editor.draft.remember(root);
+        editor
+    }
     pub(super) fn available(&self) -> bool {
         !self.draft.entries.is_empty()
     }
@@ -170,6 +186,11 @@ impl Editor {
         editor
     }
     pub(super) fn save(&mut self) -> Result<(), &'static str> {
+        let result = self.save_inner();
+        self.error = result.err();
+        result
+    }
+    fn save_inner(&mut self) -> Result<(), &'static str> {
         if !self.draft.valid() {
             if self.draft.entries.iter().enumerate().any(|(i, e)| {
                 self.draft.entries[..i]
@@ -197,92 +218,162 @@ impl Editor {
 }
 impl App {
     pub(super) fn vault_catalog(&mut self, ui: &mut Ui) {
-        ui.separator();
-        ui.heading("Spaces");
-        ui.small("Global · Recent folders, favorite spaces and startup preferences");
-        let editor = &mut self.platform.catalog;
-        if let Some(error) = editor.error {
-            ui.colored_label(tokens().warning, error);
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Default profile");
-            ui.add(
-                TextEdit::singleline(&mut editor.draft.default_profile)
-                    .char_limit(40)
-                    .desired_width(120.),
-            );
-            if ui.button("Save catalog").clicked() {
-                editor.error = editor.save().err();
-            }
-            if editor.dirty() {
-                ui.colored_label(tokens().warning, "Unsaved changes");
-            }
-            if ui
-                .button(if editor.dirty() {
-                    "Discard edits and reload"
-                } else {
-                    "Reload"
-                })
-                .clicked()
-            {
-                *editor = Editor::open(&self.root, false);
-            }
-        });
-        let mut open = None;
-        let mut ordered = editor.draft.entries.iter_mut().collect::<Vec<_>>();
-        ordered.sort_by_key(|e| !e.favorite);
-        for e in ordered {
-            ui.push_id(e.path.clone(), |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    let [r, g, b] = e.color;
-                    ui.colored_label(Color32::from_rgb(r, g, b), &e.icon);
-                    if ui
-                        .button(&e.name)
-                        .on_hover_text(e.path.display().to_string())
-                        .clicked()
-                    {
-                        if e.path.is_dir() {
-                            open = Some((e.path.clone(), e.profile.clone()))
-                        } else {
-                            editor.error = Some("folder missing. Locate it under Edit")
-                        }
-                    }
-                    ui.checkbox(&mut e.favorite, "Favorite");
-                    let mut startup = editor.draft.startup.as_ref() == Some(&e.path);
-                    if ui.checkbox(&mut startup, "Startup").changed() {
-                        editor.draft.startup = startup.then(|| e.path.clone());
-                    }
-                    ui.menu_button("Edit", |ui| {
-                        ui.label("Display name, icon and color");
-                        ui.add(TextEdit::singleline(&mut e.name).char_limit(80));
-                        ui.add(TextEdit::singleline(&mut e.icon).char_limit(4));
-                        ui.color_edit_button_srgb(&mut e.color);
-                        ui.label("Associated profile");
-                        ui.add(TextEdit::singleline(&mut e.profile).char_limit(40));
-                        if ui.button("Locate folder…").clicked() {
-                            if let Some(path) = rfd::FileDialog::new()
-                                .pick_folder()
-                                .and_then(|p| p.canonicalize().ok())
-                            {
-                                if startup {
-                                    editor.draft.startup = Some(path.clone())
-                                }
-                                e.path = path;
-                            }
-                        }
-                    });
-                });
-            });
-        }
-        if let Some((root, name)) = open {
-            match name.parse() {
-                Ok(profile) => {
-                    self.platform.pending_profile = Some(profile);
-                    self.pending_root = Some(root);
+        ui_section_card(
+            ui,
+            "Spaces Catalog",
+            Some("Global · Recent folders, favorite spaces and startup preferences"),
+            |_| {},
+            |ui| {
+                let editor = &mut self.platform.catalog;
+                if let Some(error) = editor.error {
+                    ui.colored_label(tokens().warning, error);
                 }
-                Err(e) => editor.error = Some(e),
-            }
-        }
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Default profile");
+                    if ui_text_input(ui, &mut editor.draft.default_profile, "Profile", Some(140.))
+                        .changed()
+                    {
+                        editor.draft.default_profile.truncate(
+                            editor
+                                .draft
+                                .default_profile
+                                .char_indices()
+                                .nth(40)
+                                .map_or(editor.draft.default_profile.len(), |(i, _)| i),
+                        );
+                    }
+                    if ui_button(
+                        ui,
+                        "Save catalog",
+                        if editor.dirty() {
+                            ButtonVariant::Primary
+                        } else {
+                            ButtonVariant::Secondary
+                        },
+                    )
+                    .clicked()
+                    {
+                        editor.error = editor.save().err();
+                    }
+                    if editor.dirty() {
+                        ui.colored_label(tokens().warning, "Unsaved changes");
+                    }
+                    if ui_button(
+                        ui,
+                        if editor.dirty() {
+                            "Discard edits and reload"
+                        } else {
+                            "Reload"
+                        },
+                        ButtonVariant::Ghost,
+                    )
+                    .clicked()
+                    {
+                        *editor = Editor::open(&self.root, false);
+                    }
+                });
+                let mut open = None;
+                let mut ordered = editor.draft.entries.iter_mut().collect::<Vec<_>>();
+                ordered.sort_by_key(|e| !e.favorite);
+                for e in ordered {
+                    ui.push_id(e.path.clone(), |ui| {
+                        ui.painter().hline(
+                            ui.available_rect_before_wrap().x_range(),
+                            ui.cursor().top() - ui.spacing().item_spacing.y * 0.5,
+                            Stroke::new(1_f32, tokens().subtle),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            let [r, g, b] = e.color;
+                            ui.colored_label(Color32::from_rgb(r, g, b), &e.icon);
+                            if ui_chip_button(ui, &e.name, e.path == self.root)
+                                .on_hover_text(e.path.display().to_string())
+                                .clicked()
+                            {
+                                if e.path.is_dir() {
+                                    open = Some((e.path.clone(), e.profile.clone()))
+                                } else {
+                                    editor.error = Some("folder missing. Locate it under Edit")
+                                }
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let mut startup = editor.draft.startup.as_ref() == Some(&e.path);
+                                ui_menu_button_open_close(
+                                    ui,
+                                    None,
+                                    "Edit",
+                                    ButtonVariant::Ghost,
+                                    PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        ui.set_width(304.);
+                                        ui.label("Icon, color and display name");
+                                        ui.horizontal(|ui| {
+                                            if ui_text_input(ui, &mut e.icon, "Icon", Some(56.))
+                                                .changed()
+                                            {
+                                                e.icon.truncate(
+                                                    e.icon
+                                                        .char_indices()
+                                                        .nth(4)
+                                                        .map_or(e.icon.len(), |(i, _)| i),
+                                                );
+                                            }
+                                            ui_color_swatch(ui, &mut e.color);
+                                            if ui_text_input(ui, &mut e.name, "Display name", None)
+                                                .changed()
+                                            {
+                                                e.name.truncate(
+                                                    e.name
+                                                        .char_indices()
+                                                        .nth(80)
+                                                        .map_or(e.name.len(), |(i, _)| i),
+                                                );
+                                            }
+                                        });
+                                        ui.label("Associated profile");
+                                        if ui_text_input(ui, &mut e.profile, "Profile", Some(140.))
+                                            .changed()
+                                        {
+                                            e.profile.truncate(
+                                                e.profile
+                                                    .char_indices()
+                                                    .nth(40)
+                                                    .map_or(e.profile.len(), |(i, _)| i),
+                                            );
+                                        }
+                                        if ui_button(ui, "Locate folder…", ButtonVariant::Ghost)
+                                            .clicked()
+                                        {
+                                            if let Some(path) = rfd::FileDialog::new()
+                                                .pick_folder()
+                                                .and_then(|p| p.canonicalize().ok())
+                                            {
+                                                if startup {
+                                                    editor.draft.startup = Some(path.clone())
+                                                }
+                                                e.path = path;
+                                            }
+                                        }
+                                    },
+                                );
+                                if ui_toggle(ui, &mut startup, "Startup").changed() {
+                                    editor.draft.startup = startup.then(|| e.path.clone());
+                                }
+                                ui_toggle(ui, &mut e.favorite, "Favorite");
+                            });
+                        });
+                    });
+                }
+                if let Some((root, name)) = open {
+                    match name.parse() {
+                        Ok(profile) => {
+                            self.platform.pending_profile = Some(profile);
+                            self.pending_root = Some(root);
+                        }
+                        Err(e) => editor.error = Some(e),
+                    }
+                }
+            },
+        );
     }
 }
 #[cfg(test)]

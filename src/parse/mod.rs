@@ -33,6 +33,8 @@ pub struct Refresh {
     pub changed: usize,
     pub warnings: Vec<String>,
     pub media_changed: bool,
+    pub complete: bool,
+    pub verified: bool,
 }
 
 /// Decodes a note: UTF-8 (with or without a BOM), UTF-16 with a BOM, or
@@ -69,8 +71,26 @@ pub fn decode(bytes: Vec<u8>) -> String {
     }
 }
 
+/// Hidden-path visibility policy shared by indexing and authoring:
+/// - Dot-prefixed directories (e.g. `.git`, `.obsidian`, `.hidden`) are excluded.
+/// - Entries with the Windows hidden file attribute (both subdirectories and files
+///   inside the space root, never the space root itself) are excluded.
+/// - Dot-prefixed Markdown files with a non-empty stem (e.g. `.draft.md`) inside
+///   visible directories remain indexed and editable so existing dot-notes stay
+///   accessible and recoverable.
 pub fn excluded_directory(name: &std::ffi::OsStr) -> bool {
     name.to_string_lossy().starts_with('.')
+}
+
+#[cfg(windows)]
+pub fn is_hidden_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 2 != 0
+}
+
+#[cfg(not(windows))]
+pub fn is_hidden_metadata(_: &std::fs::Metadata) -> bool {
+    false
 }
 
 pub fn refresh_index(
@@ -119,8 +139,7 @@ pub fn refresh_index_cancellable(
     };
     for entry in walkdir::WalkDir::new(root).into_iter().filter_entry(|e| {
         e.depth() == 0
-            || !e.file_type().is_dir()
-            || (!excluded_directory(e.file_name()) && !hidden(e))
+            || (!hidden(e) && (!e.file_type().is_dir() || !excluded_directory(e.file_name())))
     }) {
         if cancelled() {
             return Err("Indexing canceled".into());
@@ -155,13 +174,18 @@ pub fn refresh_index_cancellable(
             continue;
         };
         let name = name.replace('\\', "/");
-        match e
-            .metadata()
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())))
-        {
-            Some(stamp) => {
-                seen.insert(name, stamp);
+        let seconds = |t: SystemTime| {
+            t.duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        match e.metadata().ok().and_then(|m| {
+            let modified = m.modified().ok()?;
+            let created = m.created().ok().map_or(0, seconds);
+            Some(((modified, m.len()), created))
+        }) {
+            Some(meta) => {
+                seen.insert(name, meta);
             }
             None => {
                 report
@@ -171,9 +195,13 @@ pub fn refresh_index_cancellable(
             }
         }
     }
+    enum FileDelta {
+        Updated(File),
+        StampOnly((SystemTime, u64)),
+    }
     let delta: Vec<_> = seen
         .par_iter()
-        .filter_map(|(n, &stamp)| {
+        .filter_map(|(n, &(stamp, created))| {
             if cancelled() {
                 return None;
             }
@@ -188,14 +216,27 @@ pub fn refresh_index_cancellable(
                     Ok(raw) => decode(raw),
                     Err(e) => return Some((n, Err(format!("{n}: {e}")))),
                 };
-                if !dirty {
-                    if let Some((info, _)) = old.and_then(|f| f.data.as_ref()) {
-                        let text = bytes.trim_start_matches('\u{feff}');
-                        if text == info.source.as_ref()
-                            || (text.contains("\r\n")
-                                && text.replace("\r\n", "\n") == info.source.as_ref())
-                        {
-                            return None;
+                let seconds = |t: SystemTime| {
+                    t.duration_since(SystemTime::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs()
+                };
+                let modified = seconds(stamp.0);
+                // Proven no-op save deduplication: if an existing Markdown note has the
+                // exact same normalized text and relevant timestamps, skip re-parsing and
+                // graph rebuilding (updating only the raw stamp if sub-second/byte metadata shifted).
+                if let Some(prev) = old {
+                    if let Some((info, _)) = prev.data.as_ref() {
+                        let same_meta = info.modified == modified && info.created == created;
+                        if same_meta {
+                            let text = bytes.trim_start_matches('\u{feff}');
+                            let same_text = text == info.source.as_ref()
+                                || (text.contains("\r\n")
+                                    && text.replace("\r\n", "\n") == info.source.as_ref());
+                            if same_text {
+                                return (prev.stamp != stamp)
+                                    .then_some((n, Ok(FileDelta::StampOnly(stamp))));
+                            }
                         }
                     }
                 }
@@ -203,22 +244,13 @@ pub fn refresh_index_cancellable(
                     .split('/')
                     .any(|part| part.eq_ignore_ascii_case("_templates"));
                 let (mut info, refs) = scan_document(&bytes, template);
-                let seconds = |t: SystemTime| {
-                    t.duration_since(SystemTime::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs()
-                };
-                info.created = root
-                    .join(n)
-                    .metadata()
-                    .and_then(|m| m.created())
-                    .map_or(0, seconds);
-                info.modified = seconds(stamp.0);
+                info.created = created;
+                info.modified = modified;
                 Some((info, refs))
             } else {
                 None
             };
-            Some((n, Ok(File { stamp, data })))
+            Some((n, Ok(FileDelta::Updated(File { stamp, data }))))
         })
         .collect();
     if cancelled() {
@@ -241,7 +273,12 @@ pub fn refresh_index_cancellable(
     }
     for (name, result) in delta {
         match result {
-            Ok(file) => {
+            Ok(FileDelta::StampOnly(stamp)) => {
+                if let Some(entry) = files.get_mut(name) {
+                    entry.stamp = stamp;
+                }
+            }
+            Ok(FileDelta::Updated(file)) => {
                 if file.data.is_none() && files.contains_key(name) {
                     report.media_changed = true
                 } else {
@@ -256,6 +293,8 @@ pub fn refresh_index_cancellable(
             }
         }
     }
+    report.complete = complete && unknown.is_empty() && report.warnings.is_empty();
+    report.verified = verify_content && report.complete;
     Ok(report)
 }
 pub fn frontmatter(src: &str) -> Option<(&str, &str)> {
@@ -378,12 +417,6 @@ fn tag(t: &str) -> String {
 }
 #[cfg(test)]
 mod tests;
-#[cfg(windows)]
 fn hidden(e: &walkdir::DirEntry) -> bool {
-    use std::os::windows::fs::MetadataExt;
-    e.metadata().is_ok_and(|m| m.file_attributes() & 2 != 0)
-}
-#[cfg(not(windows))]
-fn hidden(_: &walkdir::DirEntry) -> bool {
-    false
+    e.metadata().is_ok_and(|m| is_hidden_metadata(&m))
 }

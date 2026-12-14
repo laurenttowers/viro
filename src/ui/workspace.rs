@@ -567,25 +567,39 @@ impl App {
         let mut next = None;
         ui.horizontal_wrapped(|ui| {
             if let Some(previous) = &self.ws.previous_layout {
-                if ui.button("Undo layout change").clicked() {
+                if ui_button_sized(
+                    ui,
+                    "Undo layout change",
+                    ButtonVariant::Secondary,
+                    CONTROL_SM,
+                )
+                .clicked()
+                {
                     next = Some(previous.clone());
                 }
             }
             if let Some(previous) = &self.ws.previous_session {
-                if ui.button("Last session").clicked() {
+                if ui_button_sized(ui, "Last session", ButtonVariant::Secondary, CONTROL_SM)
+                    .clicked()
+                {
                     next = Some(previous.clone());
                 }
             }
-            ui.menu_button("Templates", |ui| {
-                for (name, first, second, side, right) in TEMPLATES {
-                    if ui.button(name).clicked() {
-                        next = Some(self.template(first, second, side, right));
-                        ui.close();
+            ui_menu_button(
+                ui,
+                Some(Icon::Layers),
+                "Templates",
+                ButtonVariant::Secondary,
+                |ui| {
+                    for (name, first, second, side, right) in TEMPLATES {
+                        if ui_menu_item(ui, Some(Icon::Layers), name, "", false, true).clicked() {
+                            next = Some(self.template(first, second, side, right));
+                            ui.close();
+                        }
                     }
-                }
-            });
-            if ui
-                .button("Export layout")
+                },
+            );
+            if ui_button_sized(ui, "Export layout", ButtonVariant::Ghost, CONTROL_SM)
                 .on_hover_text("Includes tab paths, history, appearance and dashboard")
                 .clicked()
             {
@@ -599,7 +613,7 @@ impl App {
                     },
                 );
             }
-            if ui.button("Import layout…").clicked() {
+            if ui_button_sized(ui, "Import layout…", ButtonVariant::Ghost, CONTROL_SM).clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .pick_file()
@@ -645,6 +659,8 @@ impl App {
         }
     }
     pub(super) fn bind(&mut self) {
+        self.mark_session_dirty();
+        self.author.clear_jump();
         self.ws.fix();
         let p = self.ws.current().page.clone();
         self.ws.section = p.view.section(self.ws.section);
@@ -747,6 +763,13 @@ impl App {
             ..Default::default()
         };
         self.visit(p, mode);
+        if let Some(offset) = mark {
+            let node = &self.g.nodes[i];
+            if node.info.source.is_char_boundary(offset) {
+                self.author
+                    .queue_jump(node.path.clone(), offset, node.info.source.clone());
+            }
+        }
         self.reader.scroll = mark.is_some();
         if self.reader.scroll {
             self.reader.restore = false
@@ -788,7 +811,7 @@ impl App {
         if self.writer.is_none() || self.restore_error {
             return Ok(());
         }
-        self.save_session()?;
+        self.save_session_if_needed(false)?;
         if self.worker.is_some() && self.pins_dirty && self.drag.is_none() {
             cache::save(&self.root, &self.platform.profile, self.saved())
                 .map_err(|e| e.to_string())?;
@@ -796,8 +819,18 @@ impl App {
         }
         Ok(())
     }
+    pub(super) fn checkpoint_forced(&mut self) -> Result<(), String> {
+        self.mark_session_dirty();
+        self.checkpoint()
+    }
     pub(super) fn save_session(&mut self) -> Result<(), String> {
+        self.save_session_if_needed(true)
+    }
+    fn save_session_if_needed(&mut self, force: bool) -> Result<(), String> {
         if self.restore_error || self.writer.is_none() {
+            return Ok(());
+        }
+        if !force && self.session_epoch == self.saved_session_epoch && self.save_error.is_empty() {
             return Ok(());
         }
         self.capture();
@@ -808,10 +841,15 @@ impl App {
         self.ws.filters = self.filters.clone();
         self.ws.prefs = self.prefs.clone();
         let data = serde_json::to_vec(&self.ws).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        {
+            self.session_serializations += 1;
+        }
         if data != self.last_saved {
             cache::store(&self.root, &self.platform.profile, &data).map_err(|e| e.to_string())?;
             self.last_saved = data;
         }
+        self.saved_session_epoch = self.session_epoch;
         Ok(())
     }
 }

@@ -111,83 +111,97 @@ impl Find {
             return None;
         }
         let mut jump = None;
-        egui_frame(tokens().panel, 8).show(ui, |ui| {
-            ui.set_min_width(ui.available_width());
-            ui.horizontal_wrapped(|ui| {
-                let r = ui
-                    .allocate_ui_with_layout(
-                        vec2(ui.available_width().min(254.), 34.),
-                        Layout::top_down(Align::Min),
-                        |ui| filter_field(ui, &mut self.query, "Find in Markdown"),
-                    )
-                    .inner;
-                let mut changed = r.changed()
-                    || !self.focused
-                    || self.source.as_ref().is_none_or(|s| !Arc::ptr_eq(s, source));
-                if !self.focused {
-                    r.request_focus();
-                    self.focused = true
-                }
-                changed |= ui
-                    .toggle_value(&mut self.case, "Aa")
-                    .on_hover_text("Case sensitive")
-                    .changed();
-                changed |= ui
-                    .toggle_value(&mut self.word, "W")
-                    .on_hover_text("Whole words")
-                    .changed();
-                changed |= ui
-                    .toggle_value(&mut self.regex, ".*")
-                    .on_hover_text("Regular expression")
-                    .changed();
-                if changed {
-                    self.update(source)
-                }
-                let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                if enter {
-                    r.request_focus()
-                }
-                let shift = ui.input(|i| i.modifiers.shift);
-                let n = self.total;
-                let prev = ui
-                    .add_enabled_ui(n > 0, |ui| {
-                        icon_button(ui, Icon::ChevronUp, "Previous match   Shift+Enter").clicked()
-                    })
-                    .inner
-                    || (enter && shift);
-                let next = ui
-                    .add_enabled_ui(n > 0, |ui| {
-                        icon_button(ui, Icon::ChevronDown, "Next match   Enter").clicked()
-                    })
-                    .inner
-                    || (enter && !shift);
-                if n > 0 && (changed || prev || next) {
-                    if prev {
-                        self.current = (self.current + n - 1) % n
+        squircle_panel(
+            ui,
+            tokens().panel,
+            Stroke::new(1_f32, tokens().border),
+            radius_md(),
+            Margin::symmetric(12, 4),
+            |ui| {
+                ui.set_min_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    let r = ui
+                        .allocate_ui_with_layout(
+                            vec2((ui.available_width() - 340.).clamp(110., 254.), CONTROL_MD),
+                            Layout::top_down(Align::Min),
+                            |ui| filter_field(ui, &mut self.query, "Find in Markdown"),
+                        )
+                        .inner;
+                    let mut changed = r.changed()
+                        || !self.focused
+                        || self.source.as_ref().is_none_or(|s| !Arc::ptr_eq(s, source));
+                    if !self.focused {
+                        r.request_focus();
+                        self.focused = true
                     }
-                    if next {
-                        self.current = (self.current + 1) % n
+                    for (flag, label, tip) in [
+                        (&mut self.case, "Aa", "Case sensitive"),
+                        (&mut self.word, "W", "Whole words"),
+                        (&mut self.regex, ".*", "Regular expression"),
+                    ] {
+                        if ui_chip_button(ui, label, *flag)
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            *flag = !*flag;
+                            changed = true;
+                        }
                     }
-                    jump = self.current_offset()
-                }
-                if !self.error.is_empty() {
-                    ui.colored_label(tokens().warning, "Invalid pattern")
-                        .on_hover_text(&self.error);
-                } else {
-                    ui.weak(format!(
-                        "{} / {n}",
-                        if n > 0 { self.current + 1 } else { 0 }
-                    ));
-                }
-                if icon_button(ui, Icon::Close, "Close find   Esc").clicked()
-                    || ui.input(|i| i.key_pressed(Key::Escape))
-                {
-                    *open = false;
-                    self.focused = false;
-                    r.surrender_focus();
-                }
-            });
-        });
+                    if changed {
+                        self.update(source)
+                    }
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    if enter {
+                        r.request_focus()
+                    }
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let n = self.total;
+                    let prev = ui
+                        .add_enabled_ui(n > 0, |ui| {
+                            icon_button(ui, Icon::ChevronUp, "Previous match   Shift+Enter")
+                                .clicked()
+                        })
+                        .inner
+                        || (enter && shift);
+                    let next = ui
+                        .add_enabled_ui(n > 0, |ui| {
+                            icon_button(ui, Icon::ChevronDown, "Next match   Enter").clicked()
+                        })
+                        .inner
+                        || (enter && !shift);
+                    if n > 0 && (changed || prev || next) {
+                        if prev {
+                            self.current = (self.current + n - 1) % n
+                        }
+                        if next {
+                            self.current = (self.current + 1) % n
+                        }
+                        jump = self.current_offset()
+                    }
+                    if ui.available_size_before_wrap().x < 132. {
+                        ui.end_row();
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, Icon::Close, "Close find   Esc").clicked()
+                            || ui.input(|i| i.key_pressed(Key::Escape))
+                        {
+                            *open = false;
+                            self.focused = false;
+                            r.surrender_focus();
+                        }
+                        if !self.error.is_empty() {
+                            ui.colored_label(tokens().warning, "Invalid pattern")
+                                .on_hover_text(&self.error);
+                        } else {
+                            ui.weak(format!(
+                                "{} / {n}",
+                                if n > 0 { self.current + 1 } else { 0 }
+                            ));
+                        }
+                    });
+                });
+            },
+        );
         jump
     }
 }

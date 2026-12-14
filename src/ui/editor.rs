@@ -1,6 +1,7 @@
 //! A source editor owns interaction state only. The caller owns the committed LF buffer.
 mod format;
 mod links;
+mod smart;
 #[cfg(test)]
 mod tests;
 use super::theme::tokens;
@@ -9,6 +10,7 @@ use eframe::egui::{
     text::{CCursor, CCursorRange as Selection},
     *,
 };
+pub(super) use format::owns_shortcut;
 use format::Action;
 use std::{
     collections::VecDeque,
@@ -91,21 +93,45 @@ pub(super) struct Editor {
     links: links::Links,
     // TextEdit writes Preedit into its working string. Keep it off disk and out of undo.
     composition: Option<String>,
+    deferred: Vec<Event>,
     reveal: bool,
     restore_focus: bool,
 }
 
+fn is_input_event(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Key { .. }
+            | Event::Text(_)
+            | Event::Paste(_)
+            | Event::Cut
+            | Event::Copy
+            | Event::Ime(_)
+    )
+}
+
 impl Editor {
-    pub(super) fn select_match(&mut self, text: &str, found: std::ops::Range<usize>) {
+    pub(super) fn select_match(&mut self, text: &str, found: std::ops::Range<usize>) -> bool {
+        if found.start > found.end
+            || found.end > text.len()
+            || !text.is_char_boundary(found.start)
+            || !text.is_char_boundary(found.end)
+        {
+            return false;
+        }
         let start = text[..found.start].chars().count();
         self.sel = range(start, start + text[found].chars().count());
         self.reveal = true;
+        true
     }
     pub(super) fn focused(&self, ctx: &Context) -> bool {
         self.id.is_some_and(|id| ctx.memory(|m| m.has_focus(id)))
     }
     pub(super) fn completing(&self) -> bool {
         self.links.open()
+    }
+    pub(super) fn composing(&self) -> bool {
+        self.composition.is_some()
     }
 
     pub(super) fn toggle_task(&mut self, text: &mut String, offset: usize) -> bool {
@@ -152,11 +178,14 @@ impl Editor {
         }
     }
 
-    fn keys(&mut self, ui: &Ui, text: &mut String, out: &mut EditResult) {
-        let mut events = ui.input_mut(|i| std::mem::take(&mut i.events));
+    fn keys(&mut self, ui: &Ui, text: &mut String, out: &mut EditResult) -> bool {
+        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+        let mut keep = Vec::with_capacity(events.len());
         let mut pending = false;
-        events.retain_mut(|event| {
-            if let Event::Paste(value) = event {
+        let mut finish_enter = false;
+        let mut iter = events.into_iter();
+        while let Some(mut event) = iter.next() {
+            if let Event::Paste(value) = &mut event {
                 if value.contains('\r') {
                     *value = value.replace("\r\n", "\n").replace('\r', "\n");
                 }
@@ -166,27 +195,58 @@ impl Editor {
                 key,
                 modifiers: m,
                 ..
-            } = *event
+            } = event
             else {
                 if matches!(event, Event::Paste(_) | Event::Cut | Event::Text(_)) {
                     pending = true;
                 }
-                return true;
+                keep.push(event);
+                continue;
             };
-            if !pending && key == Key::A && m.command && !m.alt && !m.shift {
+            let is_select_all = key == Key::A && (m.command || m.ctrl) && !m.alt && !m.shift;
+            let is_link_nav = self.links.open()
+                && m.is_none()
+                && matches!(
+                    key,
+                    Key::ArrowDown | Key::ArrowUp | Key::Enter | Key::Tab | Key::Escape
+                );
+            let format_action = format::shortcut(key, m);
+            let plain_enter = key == Key::Enter && m.is_none();
+            if pending && (is_select_all || is_link_nav || format_action.is_some() || plain_enter) {
+                // Commit queued native input before interpreting the Enter.
+                if plain_enter {
+                    finish_enter = true;
+                } else {
+                    self.deferred.push(event);
+                }
+                for rest in iter {
+                    if is_input_event(&rest) {
+                        self.deferred.push(rest);
+                    } else {
+                        keep.push(rest);
+                    }
+                }
+                ui.ctx().request_repaint();
+                break;
+            }
+            if is_select_all {
                 self.sel = range(0, text.chars().count());
                 self.reveal = true;
-                return false;
+                continue;
             }
-            if !pending && self.links.open() && m.is_none() {
+            if is_link_nav {
                 match key {
                     Key::ArrowDown => self.links.step(1),
                     Key::ArrowUp => self.links.step(-1),
                     Key::Enter | Key::Tab => self.accept(text, out),
                     Key::Escape => self.links.dismiss(),
-                    _ => return true,
+                    _ => unreachable!(),
                 }
-                return false;
+                continue;
+            }
+            if plain_enter && self.enter(text, false) {
+                out.changed = true;
+                continue;
             }
             if (m.ctrl || m.command)
                 && !m.alt
@@ -194,11 +254,11 @@ impl Editor {
                 && matches!(key, Key::K | Key::W | Key::Tab)
             {
                 // Silence egui's paragraph/word deletion when a global command is unavailable.
-                return false;
+                continue;
             }
-            if let Some(action) = format::shortcut(key, m) {
+            if let Some(action) = format_action {
                 out.changed |= self.apply(text, action);
-                return false;
+                continue;
             }
             if !pending
                 && !m.command
@@ -217,7 +277,8 @@ impl Editor {
                     if matches!(key, Key::Backspace | Key::Delete) {
                         self.sel = range(at, end);
                         pending = true;
-                        return true;
+                        keep.push(event);
+                        continue;
                     }
                     self.sel = range(
                         if m.shift {
@@ -228,13 +289,56 @@ impl Editor {
                         end,
                     );
                     self.reveal = true;
-                    return false;
+                    continue;
                 }
             }
             pending = true;
-            true
-        });
-        ui.input_mut(|i| i.events = events);
+            keep.push(event);
+        }
+        ui.input_mut(|i| i.events = keep);
+        finish_enter
+    }
+
+    fn defer_post_ime(&mut self, ui: &Ui) {
+        let events = ui.input_mut(|i| std::mem::take(&mut i.events));
+        let last_commit = events
+            .iter()
+            .rposition(|e| matches!(e, Event::Ime(ImeEvent::Commit(_))));
+        let Some(commit_idx) = last_commit else {
+            ui.input_mut(|i| i.events = events);
+            return;
+        };
+        let split_at = events
+            .iter()
+            .enumerate()
+            .skip(commit_idx + 1)
+            .find_map(|(idx, event)| match *event {
+                Event::Key {
+                    pressed: true,
+                    key,
+                    modifiers: m,
+                    ..
+                } if (key == Key::A && (m.command || m.ctrl) && !m.alt && !m.shift)
+                    || format::shortcut(key, m).is_some() =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            });
+        let Some(split) = split_at else {
+            ui.input_mut(|i| i.events = events);
+            return;
+        };
+        let mut keep = Vec::with_capacity(events.len());
+        for (idx, event) in events.into_iter().enumerate() {
+            if idx >= split && is_input_event(&event) {
+                self.deferred.push(event);
+            } else {
+                keep.push(event);
+            }
+        }
+        ui.ctx().request_repaint();
+        ui.input_mut(|i| i.events = keep);
     }
 
     pub(super) fn show(
@@ -258,9 +362,17 @@ impl Editor {
             ui.memory_mut(|m| m.request_focus(id));
         }
         let focused = self.focused(ui.ctx());
+        if focused && !self.deferred.is_empty() {
+            let mut deferred = std::mem::take(&mut self.deferred);
+            ui.input_mut(|i| {
+                deferred.append(&mut i.events);
+                i.events = deferred;
+            });
+        }
         let mut commit = false;
         let mut cancel = false;
         let mut ime = false;
+        let mut preedit_after_commit = false;
         if focused {
             ui.input(|i| {
                 for event in &i.events {
@@ -269,9 +381,13 @@ impl Editor {
                         match e {
                             ImeEvent::Preedit(_) => {
                                 self.composition.get_or_insert_with(|| text.clone());
+                                if commit {
+                                    preedit_after_commit = true;
+                                }
                             }
                             ImeEvent::Commit(s) => {
                                 commit = !s.is_empty();
+                                preedit_after_commit = false;
                             }
                             ImeEvent::Disabled => cancel = true,
                             ImeEvent::Enabled => {}
@@ -279,15 +395,18 @@ impl Editor {
                     }
                 }
             });
+            if commit && !preedit_after_commit {
+                self.defer_post_ime(ui);
+            }
         } else {
             self.composition = None;
+            self.deferred.clear();
         }
         if let Some(action) = toolbar {
             out.changed |= self.apply(text, action);
         }
-        if focused && self.composition.is_none() && !ime {
-            self.keys(ui, text, &mut out);
-        }
+        let finish_enter =
+            focused && self.composition.is_none() && !ime && self.keys(ui, text, &mut out);
         let composing = self.composition.is_some();
         let editing = ui.input(|i| {
             i.events.iter().any(|event| {
@@ -311,14 +430,6 @@ impl Editor {
                         }
                 )
             })
-        });
-        // Text and Enter can arrive during the same native frame.
-        let trailing_enter = focused && !ime && editing && ui.input(|i| {
-            let mut events = i.events.iter().rev().filter(|event| {
-                matches!(event, Event::Text(_) | Event::Paste(_) | Event::Key { pressed: true, .. })
-            });
-            matches!(events.next(), Some(Event::Key { key: Key::Enter, modifiers, .. }) if modifiers.is_none())
-                && matches!(events.next(), Some(Event::Text(_) | Event::Paste(_)))
         });
         let before = editing.then(|| (text.clone(), self.sel));
         let mut state = TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
@@ -400,20 +511,6 @@ impl Editor {
                 *text = draft;
             }
             self.sel = cursor;
-            let mut confirm = false;
-            if trailing_enter && response.changed() && cursor.is_empty() && cursor.primary.index > 0
-            {
-                let index = cursor.primary.index - 1;
-                let pos = byte(text, index);
-                if text.as_bytes().get(pos) == Some(&b'\n') {
-                    self.links.update(text, range(index, index), graph, path);
-                    if self.links.open() {
-                        self.sel = range(index, index);
-                        text.remove(pos);
-                        confirm = true;
-                    }
-                }
-            }
             if let Some(before) = before.filter(|s| s.0 != *text) {
                 let typing = ui.input(|i| {
                     if ime
@@ -438,26 +535,31 @@ impl Editor {
                 self.history.record(before, self.sel, typing);
                 out.changed = true;
             }
-            if confirm {
-                self.accept(text, &mut out);
+            if finish_enter && response.has_focus() {
+                self.links.update(text, self.sel, graph, path);
+                if self.links.open() {
+                    self.accept(text, &mut out);
+                } else {
+                    out.changed |= self.enter(text, true);
+                }
                 ui.ctx().request_repaint();
             }
         }
         if response.has_focus() && self.composition.is_none() {
             self.links.update(text, self.sel, graph, path);
-            if self.links.open() {
-                ui.memory_mut(|m| {
-                    m.set_focus_lock_filter(
-                        id,
-                        EventFilter {
-                            tab: true,
-                            vertical_arrows: true,
-                            horizontal_arrows: true,
-                            escape: true,
-                        },
-                    )
-                });
-            }
+        }
+        if response.has_focus() && (self.links.open() || self.composition.is_some()) {
+            ui.memory_mut(|m| {
+                m.set_focus_lock_filter(
+                    id,
+                    EventFilter {
+                        tab: true,
+                        vertical_arrows: true,
+                        horizontal_arrows: true,
+                        escape: true,
+                    },
+                )
+            });
         }
         if self.links.open() && visible && self.links.draw(ui.ctx(), id, caret) {
             self.accept(text, &mut out);

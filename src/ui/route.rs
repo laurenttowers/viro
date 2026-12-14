@@ -10,8 +10,10 @@ pub(super) struct Route {
     policy: Policy,
     alternative: bool,
     unavailable: bool,
+    failed: bool,
+    generation: u64,
     last_visible: Vec<bool>,
-    job: Option<search::Job<Vec<usize>>>,
+    job: Option<(u64, search::Job<Vec<usize>>)>,
 }
 #[derive(Clone, Copy, Default, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(default)]
@@ -80,6 +82,12 @@ impl Route {
     pub fn edge(&self, a: usize, b: usize) -> bool {
         matches!((self.steps[a],self.steps[b]),(Some(x),Some(y)) if x.abs_diff(y)==1)
     }
+    pub fn hidden_steps(&self, visible: &[bool]) -> usize {
+        self.path
+            .iter()
+            .filter(|&&i| !visible.get(i).copied().unwrap_or(false))
+            .count()
+    }
     pub fn refresh(&mut self, g: &Arc<Graph>, shown: &[bool]) {
         if let (Some(a), Some(b)) = (self.start, self.end) {
             if self.last_visible == shown {
@@ -89,29 +97,35 @@ impl Route {
             self.last_visible.extend_from_slice(shown);
             self.path = find(g, shown, a, b, self.policy, None);
             self.unavailable = false;
+            self.failed = false;
+            self.generation = self.generation.wrapping_add(1);
             self.job = None;
             if self.alternative && !self.path.is_empty() {
                 let graph = g.clone();
                 let shown = self.last_visible.clone();
                 let path = self.path.clone();
                 let policy = self.policy;
-                self.job = Some(search::Job::new(move |cancel| {
-                    // Any different simple path omits at least one edge of the shortest.
-                    let mut best = Vec::new();
-                    for pair in path.windows(2) {
-                        if cancel.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        let alt = find(&graph, &shown, a, b, policy, Some((pair[0], pair[1])));
-                        if !alt.is_empty() && (best.is_empty() || alt.len() < best.len()) {
-                            best = alt;
-                            if best.len() == path.len() {
+                let generation = self.generation;
+                self.job = Some((
+                    generation,
+                    search::Job::new(move |cancel| {
+                        // Any different simple path omits at least one edge of the shortest.
+                        let mut best = Vec::new();
+                        for pair in path.windows(2) {
+                            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
                                 break;
                             }
+                            let alt = find(&graph, &shown, a, b, policy, Some((pair[0], pair[1])));
+                            if !alt.is_empty() && (best.is_empty() || alt.len() < best.len()) {
+                                best = alt;
+                                if best.len() == path.len() {
+                                    break;
+                                }
+                            }
                         }
-                    }
-                    best
-                }));
+                        best
+                    }),
+                ));
             }
             self.index_steps(g.nodes.len());
         }
@@ -123,29 +137,56 @@ impl Route {
         }
     }
     pub fn poll(&mut self, ctx: &Context) -> bool {
-        let Some(path) = self.job.as_ref().and_then(|job| job.poll(ctx)) else {
+        let Some((generation, job)) = &self.job else {
             return false;
         };
-        self.job = None;
-        if path.is_empty() {
-            self.unavailable = true;
-            self.alternative = false;
-            return false;
+        let generation = *generation;
+        match job.poll_status(ctx) {
+            search::JobPoll::Pending => false,
+            search::JobPoll::Canceled => {
+                self.job = None;
+                false
+            }
+            search::JobPoll::Failed => {
+                self.job = None;
+                if generation == self.generation {
+                    self.failed = true;
+                    self.alternative = false;
+                }
+                false
+            }
+            search::JobPoll::Completed(path) => {
+                self.job = None;
+                if generation != self.generation {
+                    return false;
+                }
+                if path.is_empty() {
+                    self.unavailable = true;
+                    self.alternative = false;
+                    return false;
+                }
+                self.path = path;
+                self.index_steps(self.last_visible.len());
+                true
+            }
         }
-        self.path = path;
-        self.index_steps(self.last_visible.len());
-        true
     }
     pub fn rebind(&mut self, old: &Graph, g: &Graph) {
         let map = |i: usize| g.path_id(&old.nodes[i].path).filter(|&j| j < g.notes);
         self.start = self.start.and_then(map);
         self.end = self.end.and_then(map);
+        self.generation = self.generation.wrapping_add(1);
         self.job = None;
+        self.failed = false;
         self.path.clear();
         self.steps.clear();
         self.last_visible.clear();
         if self.start.is_none() {
-            *self = Self::default()
+            let generation = self.generation;
+            *self = Self {
+                generation,
+                ..Self::default()
+            };
         }
     }
 }
@@ -177,6 +218,27 @@ impl App {
         self.fit = true;
         self.fly = None;
     }
+    fn effective_route_visibility(&self) -> Vec<bool> {
+        let base = if self.shown.len() == self.g.nodes.len() {
+            &self.shown
+        } else {
+            &self.route.last_visible
+        };
+        let analysis = &self.graph_runtime.analysis;
+        let progress = self.ws.graph.style.progress;
+        base.iter()
+            .enumerate()
+            .map(|(i, &v)| {
+                v && analysis.visible(i, progress)
+                    && (!self.graph_runtime.isolate
+                        || self.graph_runtime.selection.is_empty()
+                        || self.graph_runtime.selection.contains(&i)
+                        || self.g.nodes[i]
+                            .neighbors()
+                            .any(|j| self.graph_runtime.selection.contains(&j)))
+            })
+            .collect()
+    }
     pub(super) fn route_bar(&mut self, ui: &mut Ui) {
         if self.drawing_other {
             return;
@@ -185,9 +247,20 @@ impl App {
             return;
         };
         let mut clear = false;
+        let mut reveal_hidden = false;
         let mut chosen = None;
         let active = self.route.active();
         let waiting = self.route.waiting();
+        let effective = if active {
+            self.effective_route_visibility()
+        } else {
+            Vec::new()
+        };
+        let hidden_steps = if active {
+            self.route.hidden_steps(&effective)
+        } else {
+            0
+        };
         let step = self
             .selected
             .and_then(|i| self.route.steps.get(i).copied().flatten());
@@ -283,23 +356,53 @@ impl App {
                                 ui.add_space(5.);
                                 ui.separator();
                                 ui.add_space(5.);
-                                self.path_content(ui, start, &mut chosen);
+                                self.path_content(ui, start, &effective, &mut chosen);
                             });
                         }
                     });
                 });
                 if stacked {
-                    ui.horizontal(|ui| self.path_content(ui, start, &mut chosen));
+                    ui.horizontal(|ui| self.path_content(ui, start, &effective, &mut chosen));
+                }
+                if active && hidden_steps > 0 {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{hidden_steps} {} hidden by Timeline or isolation.",
+                                if hidden_steps == 1 { "step" } else { "steps" }
+                            ))
+                            .size(META)
+                            .color(tokens().warning),
+                        );
+                        if ui_button_sized(ui, "Reveal steps", ButtonVariant::Secondary, CONTROL_SM)
+                            .clicked()
+                        {
+                            reveal_hidden = true;
+                        }
+                    });
                 }
                 if self.route.job.is_some() {
                     ui.horizontal(|ui| {
                         ui.spinner();
                         ui.small("Finding an alternative…");
                     });
+                } else if self.route.failed && active {
+                    ui.colored_label(
+                        tokens().error,
+                        "Alternative path search failed. Showing the shortest path.",
+                    );
                 } else if self.route.unavailable && active {
                     ui.weak("No alternative found. Showing the shortest path.");
                 }
             });
+        if reveal_hidden {
+            if self.ws.graph.style.mode == graph_tools::Mode::Timeline {
+                self.ws.graph.style.progress = 1.;
+                self.graph_runtime.playing = false;
+            }
+            self.graph_runtime.isolate = false;
+            self.fit = true;
+        }
         if clear {
             self.route = Route::default();
             self.dirty = true;
@@ -323,25 +426,27 @@ impl App {
                 tokens().lavender,
             );
         }
-        Popup::menu(&options)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .show(|ui| {
-                ui.set_width(216.);
-                caption(ui, "PATH OPTIONS");
-                ui.add_space(3.);
-                ui.checkbox(&mut policy.directed, "Follow link direction");
-                ui.add_enabled(
-                    self.route.active(),
-                    Checkbox::new(&mut self.route.alternative, "Find an alternative"),
-                );
-                ui.separator();
+        ui_popup_menu(
+            &options,
+            Some(228.),
+            PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                ui_menu_section(ui, "PATH OPTIONS");
+                ui_menu_toggle(ui, "Follow link direction", &mut policy.directed);
+                ui.add_enabled_ui(self.route.active(), |ui| {
+                    ui_menu_toggle(ui, "Find an alternative", &mut self.route.alternative);
+                });
+                ui_menu_separator(ui);
                 ui.horizontal(|ui| {
                     let label = ui.label("Maximum hops");
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        egui_frame(tokens().input, 0)
-                            .corner_radius(tokens().radius.min(6))
-                            .stroke(Stroke::new(1_f32, tokens().strong))
-                            .show(ui, |ui| {
+                        squircle::squircle_panel(
+                            ui,
+                            tokens().input,
+                            Stroke::new(1_f32, tokens().strong),
+                            radius_sm(),
+                            Margin::symmetric(6, 2),
+                            |ui| {
                                 ui.add(
                                     DragValue::new(&mut policy.hops)
                                         .range(0..=999)
@@ -353,14 +458,16 @@ impl App {
                                             }
                                         }),
                                 )
-                            })
-                            .inner
-                            .labelled_by(label.id)
-                            .on_hover_text("Drag or type a number. Zero removes the limit.");
+                            },
+                        )
+                        .inner
+                        .labelled_by(label.id)
+                        .on_hover_text("Drag or type a number. Zero removes the limit.");
                     });
                 });
                 ui.small("Enter 0 for unlimited hops. Network filters still apply.");
-            });
+            },
+        );
         // A restored graph configuration or Reset can change the policy with the popup closed.
         if previous_alternative != self.route.alternative || *policy != self.route.policy {
             self.route.policy = *policy;
@@ -370,7 +477,13 @@ impl App {
         }
     }
 
-    fn path_content(&self, ui: &mut Ui, start: usize, chosen: &mut Option<usize>) {
+    fn path_content(
+        &self,
+        ui: &mut Ui,
+        start: usize,
+        effective: &[bool],
+        chosen: &mut Option<usize>,
+    ) {
         if self.route.waiting() {
             ui.add(
                 Label::new(
@@ -437,8 +550,11 @@ impl App {
                         }
                         let n = &self.g.nodes[i];
                         let current = selected == Some(i);
+                        let step_hidden = !effective.get(i).copied().unwrap_or(true);
                         let ink = if current {
                             tokens().text
+                        } else if step_hidden {
+                            tokens().muted
                         } else {
                             tokens().secondary
                         };
@@ -482,8 +598,13 @@ impl App {
                         if current && reveal {
                             r.scroll_to_me(Some(Align::Center));
                         }
+                        let tip = if step_hidden {
+                            format!("{}\nHidden by active Timeline or isolation", n.path)
+                        } else {
+                            n.path.clone()
+                        };
                         if r.on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_text(&n.path)
+                            .on_hover_text(tip)
                             .clicked()
                         {
                             *chosen = Some(i);
@@ -630,5 +751,98 @@ mod tests {
         assert!(route.edge(1, 2));
         route.rebind(&next, &graph(&[("B.md", "")]));
         assert!(route.waiting() && !route.active())
+    }
+
+    #[test]
+    fn hidden_route_steps_are_disclosed_and_revealed() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        app.g = Arc::new(graph(&[("A.md", "[[B]]"), ("B.md", "[[C]]"), ("C.md", "")]));
+        app.shown = vec![true; 3];
+        app.begin_route(0);
+        app.finish_route(2);
+        app.route.refresh(&app.g, &app.shown);
+        assert_eq!(app.route.path, [0, 1, 2]);
+        assert_eq!(app.route.hidden_steps(&[true, false, true]), 1);
+
+        // Isolating node 0 hides node 2 (not adjacent to 0).
+        app.graph_runtime.selection.insert(0);
+        app.graph_runtime.isolate = true;
+        let effective = app.effective_route_visibility();
+        assert_eq!(app.route.hidden_steps(&effective), 1);
+
+        // Render route_bar and verify the disclosure and Reveal steps button appear.
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(900., 300.));
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.route_bar(ui));
+            },
+        );
+        let reveal_pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == "Reveal steps" => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .expect("Reveal steps button must be shown when steps are hidden");
+        assert!(output.shapes.iter().any(|s| matches!(
+            &s.shape,
+            Shape::Text(t) if t.galley.text().contains("1 step hidden")
+        )));
+
+        // Clicking Reveal steps clears isolation and makes all route steps visible.
+        for pressed in [None, Some(true), Some(false)] {
+            let mut events = vec![Event::PointerMoved(reveal_pos)];
+            if let Some(pressed) = pressed {
+                events.push(Event::PointerButton {
+                    pos: reveal_pos,
+                    button: PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                });
+            }
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| app.route_bar(ui));
+                },
+            );
+        }
+        assert!(!app.graph_runtime.isolate);
+        assert_eq!(app.route.hidden_steps(&app.effective_route_visibility()), 0);
+    }
+
+    #[test]
+    fn alternative_worker_failure_sets_failed_distinctly_from_unavailable() {
+        let ctx = Context::default();
+        let mut route = Route {
+            start: Some(0),
+            end: Some(2),
+            path: vec![0, 1, 2],
+            alternative: true,
+            generation: 5,
+            job: Some((5, search::Job::new(|_| panic!("route worker failed")))),
+            ..Default::default()
+        };
+        let start = std::time::Instant::now();
+        while route.job.is_some() {
+            assert!(!route.poll(&ctx));
+            assert!(start.elapsed() < std::time::Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+        assert!(route.failed);
+        assert!(!route.unavailable);
+        assert!(!route.alternative);
     }
 }

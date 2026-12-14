@@ -105,7 +105,7 @@ struct Plugin {
 }
 impl Drop for Plugin {
     fn drop(&mut self) {
-        let _ = self.pending.flush(&self.package, None);
+        let _ = self.pending.flush(&mut self.package, None);
     }
 }
 impl Plugin {
@@ -113,10 +113,15 @@ impl Plugin {
         self.stale.extend(self.cache.keys().cloned())
     }
     fn exhausted(&self) -> bool {
-        self.vm
-            .as_ref()
-            .and_then(|v| v.frame.get())
-            .is_some_and(|t| Instant::now() >= t)
+        self.vm.as_ref().is_some_and(Vm::exhausted)
+    }
+    fn flush_sync(&mut self) -> Result<()> {
+        if let Some(vm) = &self.vm {
+            let mut h = vm.host.try_borrow_mut()?;
+            h.flush(None)?;
+            self.package.data = h.package.data.clone();
+        }
+        self.pending.flush(&mut self.package, None)
     }
     fn check<T>(&mut self, result: mlua::Result<T>) -> Option<T> {
         if self.vm.as_ref().is_some_and(|v| v.overrun.get()) {
@@ -179,6 +184,18 @@ impl Plugin {
         self.slot_mask = 0;
         self.vm = None;
     }
+    fn revoke(&mut self) {
+        self.start = false;
+        self.events = Default::default();
+        if let Some(vm) = &mut self.vm {
+            vm.unload = false;
+            if let Ok(mut h) = vm.host.try_borrow_mut() {
+                h.revoked = true;
+                h.effects.clear();
+            }
+        }
+        self.stop();
+    }
     fn fail(&mut self, e: impl ToString) {
         self.error = e.to_string().chars().take(512).collect();
         if let Some(vm) = &mut self.vm {
@@ -203,7 +220,7 @@ impl Plugin {
                     .and_then(|t| Widget::parse(t, 1, &mut 256));
                 {
                     let h = vm.host.borrow();
-                    if !h.effects.is_empty() || h.pending.dirty_since.is_some() {
+                    if !h.effects.is_empty() || h.pending.is_dirty() {
                         ui.ctx().request_repaint()
                     }
                 }
@@ -246,6 +263,51 @@ impl Plugin {
 }
 
 #[derive(Default)]
+struct WatchState {
+    touched: BTreeSet<String>,
+    rescan_all: bool,
+}
+
+enum WatchImpact {
+    Ignore,
+    Plugins(BTreeSet<String>),
+    RescanAll,
+}
+
+fn record_watch_event(
+    roots: &[PathBuf],
+    state: &std::sync::Mutex<WatchState>,
+    dirty: &AtomicU64,
+    event: notify::Result<notify::Event>,
+) -> bool {
+    let impact = match event {
+        Ok(e) => watch_impact(roots, &e),
+        Err(_) => WatchImpact::RescanAll,
+    };
+    match impact {
+        WatchImpact::Ignore => return false,
+        WatchImpact::RescanAll => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.rescan_all = true;
+            guard.touched.clear();
+        }
+        WatchImpact::Plugins(ids) => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.rescan_all {
+                if guard.touched.len() + ids.len() > 128 {
+                    guard.rescan_all = true;
+                    guard.touched.clear();
+                } else {
+                    guard.touched.extend(ids);
+                }
+            }
+        }
+    }
+    dirty.store(tick(), Ordering::Release);
+    true
+}
+
+#[derive(Default)]
 pub(in crate::ui) struct Engine {
     plugins: BTreeMap<String, Plugin>,
     errors: Vec<String>,
@@ -253,6 +315,7 @@ pub(in crate::ui) struct Engine {
     safe: bool,
     watcher: Option<notify::RecommendedWatcher>,
     dirty: Arc<AtomicU64>,
+    watch_state: Arc<std::sync::Mutex<WatchState>>,
     roots: Vec<PathBuf>,
     selected: Option<usize>,
     view: Option<View>,
@@ -265,6 +328,10 @@ pub(in crate::ui) struct Engine {
     query: String,
     pub(super) community: bool,
     remote: registry::Community,
+    session_stopped: BTreeSet<String>,
+    registry_draft: Option<String>,
+    registry_draft_source: String,
+    registry_notice: String,
 }
 impl Engine {
     pub(in crate::ui) fn invalidate(&mut self) {
@@ -285,6 +352,12 @@ impl Engine {
         }
     }
     fn scan(&mut self, roots: &[PathBuf], s: &Extensions, safe: bool) {
+        let (rescan_all, touched) = {
+            let mut guard = self.watch_state.lock().unwrap_or_else(|e| e.into_inner());
+            let rescan = std::mem::take(&mut guard.rescan_all);
+            let touched = std::mem::take(&mut guard.touched);
+            (rescan, touched)
+        };
         self.theme.set(None);
         self.errors.clear();
         if safe {
@@ -299,7 +372,6 @@ impl Engine {
             if check_dir(root).is_err() {
                 continue;
             }
-            registry::cleanup(root);
             let Ok(entries) = fs::read_dir(root) else {
                 continue;
             };
@@ -324,32 +396,88 @@ impl Engine {
                 }
                 let scope = format!("{index}:{name}");
                 let grant = s.grants.get(&scope);
+                let session_stopped = self.session_stopped.contains(&scope);
+                let force_rehash = rescan_all || touched.contains(&name);
+                let mut reloaded_package = None;
                 if let Some(prev) = old
                     .get(&name)
                     .filter(|p| p.scope == scope && p.package.dir == dir && check_dir(&dir).is_ok())
                 {
-                    let enabled = !safe && prev.package.approved(grant);
-                    if prev.stamp == metadata(&dir, &prev.package.manifest.entry)
-                        && (prev.vm.is_some() || prev.start || !prev.error.is_empty()) == enabled
+                    let prev_enabled = !safe && !session_stopped && prev.package.approved(grant);
+                    let prev_active = prev.vm.is_some() || prev.start || !prev.error.is_empty();
+                    if !force_rehash
+                        && prev.stamp == metadata(&dir, &prev.package.manifest.entry)
+                        && prev_active == prev_enabled
                     {
                         if let Some(mut p) = old.remove(&name) {
                             p.shadow = false;
                             self.plugins.insert(name, p);
                             continue;
                         }
+                    } else if force_rehash {
+                        match Package::load(&dir, &name) {
+                            Ok(reloaded) => {
+                                let new_enabled =
+                                    !safe && !session_stopped && reloaded.approved(grant);
+                                let new_source =
+                                    registry::Entry::source(&dir).filter(|e| e.id == name);
+                                let source_same = new_source.as_ref().map(|e| &e.digest)
+                                    == prev.source.as_ref().map(|e| &e.digest);
+                                if reloaded.digest == prev.package.digest
+                                    && reloaded.manifest == prev.package.manifest
+                                    && source_same
+                                    && prev_active == new_enabled
+                                {
+                                    if let Some(mut p) = old.remove(&name) {
+                                        p.stamp = metadata(&dir, &reloaded.manifest.entry);
+                                        p.source = new_source;
+                                        p.shadow = false;
+                                        self.plugins.insert(name, p);
+                                        continue;
+                                    }
+                                }
+                                reloaded_package = Some(reloaded);
+                            }
+                            Err(e) => {
+                                if let Some(mut prev) = old.remove(&name) {
+                                    prev.revoke();
+                                }
+                                self.errors.push(format!("{name}: {e}"));
+                                continue;
+                            }
+                        }
                     }
                 }
-                drop(old.remove(&name));
-                let package = match Package::load(&dir, &name) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        self.errors.push(format!("{name}: {e}"));
-                        continue;
+                let mut had_prev = false;
+                if let Some(mut prev) = old.remove(&name) {
+                    had_prev = true;
+                    if grant.is_none() {
+                        prev.revoke();
                     }
+                    drop(prev);
+                }
+                let package = match reloaded_package {
+                    Some(mut p) => {
+                        if had_prev {
+                            if let Ok(raw) = optional(&dir.join("data.json"), DATA) {
+                                if let Ok(data) = serde_json::from_str(&raw) {
+                                    p.data = data;
+                                }
+                            }
+                        }
+                        p
+                    }
+                    None => match Package::load(&dir, &name) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            self.errors.push(format!("{name}: {e}"));
+                            continue;
+                        }
+                    },
                 };
                 let p = Plugin {
                     stamp: metadata(&dir, &package.manifest.entry),
-                    start: !safe && package.approved(grant),
+                    start: !safe && !session_stopped && package.approved(grant),
                     shadow: false,
                     style_rejected: Default::default(),
                     slot_mask: 0,
@@ -368,8 +496,34 @@ impl Engine {
                 self.plugins.insert(name, p);
             }
         }
+        for mut leftover in old.into_values() {
+            if !s.grants.contains_key(&leftover.scope) {
+                leftover.revoke();
+            }
+        }
         self.initialized = true;
         self.safe = safe;
+    }
+    fn revoke_plugin(&mut self, id: &str, settings: &mut Extensions) -> bool {
+        let Some(p) = self.plugins.get_mut(id) else {
+            return false;
+        };
+        p.revoke();
+        self.session_stopped.remove(&p.scope);
+        let removed = settings.grants.remove(&p.scope).is_some();
+        self.theme.set(None);
+        self.initialized = false;
+        removed
+    }
+    fn stop_for_session(&mut self, id: &str) -> bool {
+        let Some(p) = self.plugins.get_mut(id) else {
+            return false;
+        };
+        let was_active = p.vm.is_some() || p.start;
+        p.revoke();
+        let newly_stopped = self.session_stopped.insert(p.scope.clone());
+        self.theme.set(None);
+        was_active || newly_stopped
     }
     fn watch(&mut self, roots: &[PathBuf], ctx: &Context) {
         let available = roots
@@ -381,13 +535,13 @@ impl Engine {
             return;
         }
         let dirty = self.dirty.clone();
+        let watch_state = self.watch_state.clone();
         let ctx = ctx.clone();
         self.watched.clear();
         self.watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
-            if event.is_ok_and(|e| !watch_event(&available, &e)) {
+            if !record_watch_event(&available, &watch_state, &dirty, event) {
                 return;
             }
-            dirty.store(tick(), Ordering::Release);
             ctx.request_repaint_after(Duration::from_millis(200));
         })
         .ok();
@@ -403,38 +557,57 @@ impl Engine {
         }
     }
 }
-fn watch_event(roots: &[PathBuf], e: &notify::Event) -> bool {
+fn watch_impact(roots: &[PathBuf], e: &notify::Event) -> WatchImpact {
     use notify::{event::ModifyKind, EventKind};
-    if matches!(e.kind, EventKind::Access(_)) {
-        return false;
+    if e.need_rescan() {
+        return WatchImpact::RescanAll;
     }
-    e.paths.iter().any(|p| {
-        roots.iter().any(|root| {
+    if matches!(e.kind, EventKind::Access(_)) {
+        return WatchImpact::Ignore;
+    }
+    let mut ids = BTreeSet::new();
+    for p in &e.paths {
+        for root in roots {
             let Ok(rel) = p.strip_prefix(root) else {
-                return false;
+                continue;
             };
             let mut parts = rel.iter();
             let Some(folder) = parts.next() else {
-                return true;
+                return WatchImpact::RescanAll;
             };
-            if !folder.to_str().is_some_and(id) {
-                return false;
-            }
+            let Some(folder_name) = folder.to_str().filter(|s| id(s)) else {
+                continue;
+            };
             let Some(file) = parts.next() else {
-                return matches!(
+                if matches!(
                     e.kind,
                     EventKind::Create(_)
                         | EventKind::Remove(_)
                         | EventKind::Modify(ModifyKind::Name(_))
-                );
+                ) {
+                    ids.insert(folder_name.to_owned());
+                }
+                continue;
             };
-            parts.next().is_none()
+            if parts.next().is_none()
                 && file.to_str().is_some_and(|n| {
                     matches!(n, "manifest.json" | "styles.json" | "source.json")
                         || n.ends_with(".lua")
                 })
-        })
-    })
+            {
+                ids.insert(folder_name.to_owned());
+            }
+        }
+    }
+    if ids.is_empty() {
+        WatchImpact::Ignore
+    } else {
+        WatchImpact::Plugins(ids)
+    }
+}
+#[cfg(test)]
+fn watch_event(roots: &[PathBuf], e: &notify::Event) -> bool {
+    !matches!(watch_impact(roots, e), WatchImpact::Ignore)
 }
 impl App {
     fn lua_safe(&self) -> bool {
@@ -497,7 +670,7 @@ impl App {
         let mut effects = Vec::new();
         let view_name = changed.then(|| format!("{:?}", page.view));
         for plugin in engine.plugins.values_mut() {
-            if let Err(e) = plugin.pending.flush(&plugin.package, Some(ctx)) {
+            if let Err(e) = plugin.pending.flush(&mut plugin.package, Some(ctx)) {
                 plugin.error = e.to_string()
             }
             let launched = plugin.start;
@@ -520,7 +693,9 @@ impl App {
                 engine.theme.set(None);
             }
             let Some(vm) = &plugin.vm else { continue };
-            vm.frame.set(Some(deadline));
+            if !launched {
+                vm.begin_frame(deadline);
+            }
             if launched || graph_changed || selected_changed || changed || searched {
                 if graph_changed {
                     vm.update_graph(&self.g)

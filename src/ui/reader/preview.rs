@@ -177,7 +177,9 @@ impl Preview {
         self.receive(&version);
         if self.failed.as_ref().is_some_and(|v| v.matches(&version)) {
             ui.weak("Preview unavailable. You can still edit and save the Markdown.");
-            if ui.button("Retry preview").clicked() {
+            if ui_icon_text_button(ui, Icon::Refresh, "Retry preview", ButtonVariant::Secondary)
+                .clicked()
+            {
                 self.failed = None;
                 ui.ctx().request_repaint();
             }
@@ -199,9 +201,11 @@ impl Preview {
             self.request(ui.ctx(), &app.g, version, text);
         }
         let (_, doc) = self.shown.as_ref()?;
+        let prefs = app.note_prefs(&app.g.nodes[id].path);
         let mut page = render::Page {
             layout: &mut self.layout,
             app,
+            prefs,
             mark: None,
             scroll: false,
             pattern: None,
@@ -215,22 +219,16 @@ impl Preview {
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let available = ui.available_width();
-                let side = (available * 0.05).clamp(24., 48.);
-                let width = (available - side * 2.).max(40.);
-                let width = if app.prefs.full {
-                    width
-                } else {
-                    width.min(app.prefs.width)
-                };
+                let width = prefs.manuscript_width(available);
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 0.;
                     ui.add_space(((available - width) * 0.5).max(0.));
                     ui.vertical(|ui| {
                         ui.set_width(width);
                         ui.set_max_width(width);
-                        ui.spacing_mut().item_spacing.y = app.prefs.gap;
+                        ui.spacing_mut().item_spacing.y = prefs.gap;
                         ui.add_space(10.);
-                        page.layout.prepare(ui, &app.prefs, doc, false);
+                        page.layout.prepare(ui, prefs, doc, false);
                         page.document(ui, doc);
                         ui.add_space(60.);
                     });

@@ -91,23 +91,53 @@ impl ReadingFace {
     }
 }
 impl Preferences {
+    pub(super) fn manuscript_width(&self, pane: f32) -> f32 {
+        let pane = pane.max(0.0);
+        // Heading fold hit box reaches 22.5 points into the left gutter.
+        let gutter = (pane * 0.055).clamp(24.0, 48.0);
+        let available = (pane - 2.0 * gutter).max(pane.min(40.0));
+        if self.full {
+            available
+        } else {
+            available.min(self.width)
+        }
+    }
+
     pub(super) fn typography(&mut self, ui: &mut Ui) {
-        ComboBox::from_label("Reading font")
-            .selected_text(self.face.name())
-            .show_ui(ui, |ui| {
-                let fonts = ui.fonts(|f| f.families());
-                for face in [
-                    ReadingFace::System,
-                    ReadingFace::Georgia,
-                    ReadingFace::Cambria,
-                    ReadingFace::Arial,
-                    ReadingFace::Mono,
-                ] {
-                    if fonts.contains(&face.family()) {
-                        ui.selectable_value(&mut self.face, face, face.name());
-                    }
-                }
-            });
+        let fonts = ui.fonts(|f| f.families());
+        let options: Vec<_> = [
+            ReadingFace::System,
+            ReadingFace::Georgia,
+            ReadingFace::Cambria,
+            ReadingFace::Arial,
+            ReadingFace::Mono,
+        ]
+        .into_iter()
+        .filter(|face| fonts.contains(&face.family()))
+        .map(|face| (face, face.name()))
+        .collect();
+        ui.horizontal_wrapped(|ui| {
+            ui.allocate_ui_with_layout(
+                vec2(112., CONTROL_MD),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_min_width(112.);
+                    ui.label("Reading font");
+                },
+            );
+            ui_select(
+                ui,
+                "reading-font",
+                self.face.name(),
+                if ui.available_width() < 160. {
+                    126.
+                } else {
+                    200.
+                },
+                &mut self.face,
+                &options,
+            );
+        });
     }
     pub(super) fn valid(&self) -> bool {
         (10.0..=36.).contains(&self.size)
@@ -120,14 +150,21 @@ impl Preferences {
     }
 
     pub fn ui(&mut self, ui: &mut Ui) {
-        ui.add(Slider::new(&mut self.size, 11.0..=32.).text("Text size"));
-        ui.add(Slider::new(&mut self.line, 1.0..=2.).text("Line height"));
-        ui.add(Slider::new(&mut self.gap, 2.0..=30.).text("Paragraph spacing"));
-        ui.add(Slider::new(&mut self.width, 400.0..=1600.).text("Reading width"));
-        ui.checkbox(&mut self.full, "Full width");
-        ui.checkbox(&mut self.numbers, "Code line numbers");
-        ui.checkbox(&mut self.wrap, "Wrap code");
-        if ui.button("Reset reader").clicked() {
+        ui.spacing_mut().item_spacing.y = 6.;
+        self.typography(ui);
+        ui.label("Text size");
+        ui_slider_f32(ui, &mut self.size, 10.0..=36., " pt");
+        ui.label("Line height");
+        ui_slider_f32(ui, &mut self.line, 1.0..=2., "×");
+        ui.label("Paragraph spacing");
+        ui_slider_f32(ui, &mut self.gap, 0.0..=40., " px");
+        ui.label("Reading width");
+        ui_slider_f32(ui, &mut self.width, 400.0..=1600., " px");
+        ui_toggle(ui, &mut self.full, "Full width");
+        ui_toggle(ui, &mut self.numbers, "Code line numbers");
+        ui_toggle(ui, &mut self.wrap, "Wrap code");
+        ui_menu_separator(ui);
+        if ui_button(ui, "Reset reader", ButtonVariant::Ghost).clicked() {
             *self = Self::default()
         }
     }
@@ -147,6 +184,7 @@ impl Presentation {
 #[derive(Default)]
 pub(super) struct Reader {
     layout: render::LayoutCache,
+    links_cache: [inspector::LinksHeightCache; 2],
     pub offset: f32,
     pub restore: bool,
     pub find_open: bool,
@@ -360,7 +398,7 @@ fn heading(s: &str) -> &str {
         .trim_end_matches('#')
         .trim()
 }
-fn section(g: &Graph, id: usize, fragment: &str) -> Option<Range<usize>> {
+pub(super) fn section(g: &Graph, id: usize, fragment: &str) -> Option<Range<usize>> {
     section_in(&g.nodes[id].info, fragment)
 }
 fn section_in(info: &crate::parse::Info, fragment: &str) -> Option<Range<usize>> {
@@ -947,6 +985,7 @@ impl App {
         let mut page = render::Page {
             layout: &mut layout,
             app: self,
+            prefs: &self.prefs,
             mark,
             scroll,
             pattern: if self.reader.find_open {
@@ -957,7 +996,7 @@ impl App {
             visible: None,
             next: None,
             toggle: None,
-            edit_revision: (self.author.writable()
+            edit_revision: (self.author.can_edit(&n.path)
                 && !self.drawing_other
                 && self.ws.view() == View::Note
                 && self.ws.current().page.path == n.path)
@@ -1034,65 +1073,165 @@ impl App {
         let mut custom = presentation.custom.is_some();
         let g = self.g.clone();
         let info = &g.nodes[i].info;
-        ui.menu_button(
-            RichText::new("Reading tools").color(tokens().secondary),
+        ui_menu_button_open_close(
+            ui,
+            Some(Icon::Book),
+            "Reading tools",
+            ButtonVariant::Ghost,
+            PopupCloseBehavior::CloseOnClickOutside,
             |ui| {
-                ui.checkbox(&mut custom, "Separate typography for this note");
-                ui.checkbox(&mut presentation.map, "Heading minimap");
-                ui.checkbox(
-                    &mut presentation.typewriter,
-                    "Typewriter · center active paragraph",
+                ui.set_width(272.);
+                ui_menu_section(ui, "READING MODE");
+                ui_menu_toggle_icon(
+                    ui,
+                    Some(Icon::Book),
+                    "Separate note typography",
+                    &mut custom,
                 );
-                if ui.button("Copy Markdown").clicked() {
+                ui_menu_toggle_icon(
+                    ui,
+                    Some(Icon::Layers),
+                    "Heading minimap",
+                    &mut presentation.map,
+                );
+                ui_menu_toggle_icon(
+                    ui,
+                    Some(Icon::Eye),
+                    "Typewriter focus",
+                    &mut presentation.typewriter,
+                );
+                ui_menu_separator(ui);
+                ui_menu_section(ui, "ACTIONS");
+                if ui_menu_item(ui, Some(Icon::Copy), "Copy Markdown", "", false, true).clicked() {
                     ui.ctx().copy_text(info.source.to_string());
                     ui.close();
                 }
-                if ui.button("Copy reference").clicked() {
+                if ui_menu_item(
+                    ui,
+                    Some(Icon::Link),
+                    "Copy wikilink reference",
+                    "",
+                    false,
+                    true,
+                )
+                .clicked()
+                {
                     ui.ctx()
                         .copy_text(format!("[[{}]]", path.trim_end_matches(".md")));
                     ui.close();
                 }
-                ui.collapsing("Personal annotation", |ui| {
+                let mut annotation = collapsing_header::CollapsingState::load_with_default_open(
+                    ui.ctx(),
+                    ui.make_persistent_id(("annotation", &path)),
+                    false,
+                );
+                if ui_menu_item(
+                    ui,
+                    Some(if annotation.is_open() {
+                        Icon::ChevronDown
+                    } else {
+                        Icon::ChevronRight
+                    }),
+                    "Personal annotation",
+                    "",
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    annotation.toggle(ui);
+                }
+                annotation.show_body_unindented(ui, |ui| {
                     ui.small("Private to this space. Stored outside Markdown.");
                     let note = self.ws.annotations.entry(path.clone()).or_default();
-                    ui.add(
-                        TextEdit::multiline(note)
-                            .desired_width(258.)
-                            .desired_rows(3)
-                            .char_limit(4096),
+                    let id = ui.make_persistent_id(("annotation-text", &path));
+                    let focus = ui
+                        .ctx()
+                        .animate_bool(id.with("focus"), ui.memory(|m| m.has_focus(id)));
+                    squircle_panel(
+                        ui,
+                        tokens().input,
+                        Stroke::new(1_f32, tokens().border.lerp_to_gamma(tokens().accent, focus)),
+                        radius_sm(),
+                        Margin::same(8),
+                        |ui| {
+                            ui.add(
+                                TextEdit::multiline(note)
+                                    .id(id)
+                                    .frame(false)
+                                    .hint_text("Add a private note…")
+                                    .desired_width(f32::INFINITY)
+                                    .desired_rows(3)
+                                    .char_limit(4096),
+                            )
+                        },
                     );
                     if note.is_empty() {
                         self.ws.annotations.remove(&path);
                     }
                 });
-                ui.separator();
-                if self.enabled(Contribution::Words) {
-                    ui.small(format!(
-                        "{} min read  ·  {} words",
-                        info.words.div_ceil(self.reading_speed()).max(1),
-                        info.words
-                    ));
-                }
-                if info.modified != 0 {
-                    ui.small(format!("Updated {}", collections::date(info.modified)));
-                }
-                if !info.tags.is_empty() {
-                    ScrollArea::vertical().max_height(112.).show(ui, |ui| {
-                        ui.set_max_width(260.);
-                        ui.horizontal_wrapped(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(6., 4.);
-                            for tag in &info.tags {
-                                badge(ui, tag, tokens().lavender);
+                if self.enabled(Contribution::Words) || info.modified != 0 || !info.tags.is_empty()
+                {
+                    ui_menu_separator(ui);
+                    squircle_panel(
+                        ui,
+                        tokens().panel,
+                        Stroke::NONE,
+                        radius_sm(),
+                        Margin::same(8),
+                        |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 6.;
+                            if self.enabled(Contribution::Words) {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{} min read  ·  {} words",
+                                        info.words.div_ceil(self.reading_speed()).max(1),
+                                        info.words
+                                    ))
+                                    .size(12.5)
+                                    .color(tokens().secondary),
+                                );
                             }
-                        });
-                    });
+                            if info.modified != 0 {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Updated {}",
+                                        collections::date(info.modified)
+                                    ))
+                                    .size(12.)
+                                    .color(tokens().muted),
+                                );
+                            }
+                            if !info.tags.is_empty() {
+                                ScrollArea::vertical().max_height(112.).show(ui, |ui| {
+                                    ui.set_max_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = vec2(6., 4.);
+                                        for tag in &info.tags {
+                                            badge(ui, tag, tokens().lavender);
+                                        }
+                                    });
+                                });
+                            }
+                        },
+                    );
                 }
-                ui.separator();
-                if ui.button("Focus · Esc to leave").clicked() {
+                ui_menu_separator(ui);
+                if ui_menu_item(ui, Some(Icon::Eye), "Focus mode", "Esc", false, true).clicked() {
                     self.zen = true;
                     ui.close();
                 }
-                if ui.button("Clear temporary highlight").clicked() {
+                if ui_menu_item(
+                    ui,
+                    Some(Icon::Close),
+                    "Clear highlight",
+                    "",
+                    false,
+                    self.reader.mark.is_some() || self.reader.find_open,
+                )
+                .clicked()
+                {
                     self.reader.mark = None;
                     self.reader.close_find();
                     ui.close();
@@ -1111,6 +1250,14 @@ impl App {
         }
     }
 
+    pub(super) fn note_prefs(&self, path: &str) -> &Preferences {
+        self.ws
+            .presentation
+            .get(path)
+            .and_then(|item| item.custom.as_ref())
+            .unwrap_or(&self.prefs)
+    }
+
     pub(super) fn full_note(&mut self, ui: &mut Ui, i: usize) {
         let path = self.g.nodes[i].path.clone();
         let mut presentation = self.ws.presentation.remove(&path).unwrap_or_default();
@@ -1124,7 +1271,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if presentation.typewriter {
                 for (name, forward) in [("Previous paragraph", false), ("Next paragraph", true)] {
-                    if ui.small_button(name).clicked() {
+                    if ui_chip_button(ui, name, false).clicked() {
                         let current = self
                             .reader
                             .mark
@@ -1208,9 +1355,6 @@ impl App {
         if finding && (!self.reader.find_open || self.reader.find.pattern.is_none()) {
             self.reader.clear_source_match();
         }
-        if self.reader.find_open {
-            ui.separator();
-        }
         if self.reader.offset > 90. {
             if let Some(line) = self
                 .reader
@@ -1241,14 +1385,9 @@ impl App {
         let mut next = None;
         let out = area.show(ui, |ui| {
             let available = ui.available_width();
-            let side = (available * 0.055).clamp(24., 48.);
-            let width = (available - 2. * side).max(80.);
-            let width = if self.prefs.full {
-                width
-            } else {
-                width.min(self.prefs.width)
-            };
+            let width = self.prefs.manuscript_width(available);
             ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(((available - width) * 0.5).max(0.));
                 ui.vertical(|ui| {
                     ui.set_width(width);
@@ -1314,11 +1453,17 @@ impl App {
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.menu_button(RichText::new("Aa").font(medium(13.)), |ui| {
-                                ui.set_min_width(236.);
-                                self.prefs.ui(ui)
-                            })
-                            .response
+                            ui_menu_button_open_close(
+                                ui,
+                                None,
+                                "Aa",
+                                ButtonVariant::Ghost,
+                                PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui.set_width(256.);
+                                    self.prefs.ui(ui)
+                                },
+                            )
                             .on_hover_text("Reading preferences");
                             if icon_button(ui, Icon::Search, &self.ws.keys.hint(Action::Find))
                                 .clicked()
@@ -1339,20 +1484,22 @@ impl App {
                             }
                         });
                     });
+                    let body = self.prefs.size;
+                    let display = (body * 2.25 * self.prefs.heading_scale)
+                        .min((width * 0.095).max(body * 1.625));
+                    let face = semibold(display);
+                    let tracking = (-0.018 * face.size).clamp(-0.8, -0.2);
                     ui.add(
                         Label::new(
                             RichText::new(&n.title)
-                                .font(semibold(
-                                    (self.prefs.size * 2.24 * self.prefs.heading_scale)
-                                        .min((width * 0.09).max(self.prefs.size * 1.5)),
-                                ))
-                                .extra_letter_spacing(-0.65)
+                                .font(face)
+                                .extra_letter_spacing(tracking)
                                 .color(tokens().text),
                         )
                         .wrap()
                         .selectable(true),
                     );
-                    ui.add_space(10.);
+                    ui.add_space((body * 0.75).clamp(8.0, 20.0));
                     if typewriter {
                         ui.add_space(ui.clip_rect().height() * 0.42);
                     }
@@ -1398,6 +1545,23 @@ impl App {
 mod tests {
     use super::*;
     use crate::parse::{File, Info};
+    #[test]
+    fn manuscript_caps_only_when_requested_and_stays_inside_the_pane() {
+        let mut p = Preferences {
+            width: 620.0,
+            ..Default::default()
+        };
+        assert_eq!(p.manuscript_width(1440.0), 620.0);
+        assert!((p.manuscript_width(640.0) - 569.6).abs() < 0.01);
+        assert_eq!(p.manuscript_width(320.0), 272.0);
+        p.full = true;
+        assert_eq!(p.manuscript_width(1440.0), 1344.0);
+        for pane in [0.0, 24.0, 80.0, 320.0, 1440.0] {
+            assert!((0.0..=pane).contains(&p.manuscript_width(pane)));
+        }
+        assert_eq!(p.width, 620.0);
+    }
+
     #[test]
     fn full_text_aliases_markdown_and_inert_destinations() {
         let files = ["A.md", "B.md", "Some Note.md"]
@@ -1502,6 +1666,92 @@ mod rich_tests {
             .find(|s| s.format.color == tokens().error)
             .unwrap();
         assert_eq!(&line.job.text[missing.byte_range.clone()], "Missing");
+    }
+    #[test]
+    fn reading_tools_stay_open_for_per_note_changes() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        app.g = Arc::new(graph("# A\n\n#optics", ""));
+        let mut frame = |events| {
+            ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(740., 720.))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| app.reading_tools(ui, 0));
+                    });
+                },
+            )
+        };
+        for label in ["Reading tools", "Heading minimap", "Typewriter focus"] {
+            let output = frame(vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("Missing {label}"));
+            for pressed in [true, false] {
+                frame(vec![
+                    eframe::egui::Event::PointerMoved(pos),
+                    eframe::egui::Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+        }
+        let presentation = &app.ws.presentation[&app.g.nodes[0].path];
+        assert!(presentation.map && presentation.typewriter);
+        assert!(!app.ws.presentation.contains_key(&app.g.nodes[1].path));
+    }
+
+    #[test]
+    fn table_keeps_column_alignment_and_following_paragraph_gap() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        app.g=Arc::new(graph("| Left | Center | Right |\n|:---|:---:|---:|\n| a | b | c |\n\nFirst paragraph\n\nSecond paragraph",""));
+        app.open_note(0, None, 0);
+        app.prefs.gap = 32.;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800., 600.))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| app.read_note(ui, 0));
+            },
+        );
+        let rect = |label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        assert!(rect("1 row").bottom() < rect("Left").top());
+        assert!(rect("Left").left() < 60.);
+        assert!((rect("Center").center().x - 385.).abs() < 30.);
+        assert!(rect("Right").right() > 720.);
+        assert!(
+            (rect("Second paragraph").top() - rect("First paragraph").bottom() - app.prefs.gap)
+                .abs()
+                < 2.
+        );
     }
     #[test]
     fn reader_preserves_height_when_culling_and_reflows_on_resize() {

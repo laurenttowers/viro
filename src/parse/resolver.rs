@@ -51,7 +51,13 @@ impl Index {
             .copied()
     }
     pub fn resolve(&self, src: usize, wiki: bool, target: &str) -> Option<usize> {
-        let folder = dir(&self.lower[src]);
+        self.resolve_in_folder(dir(&self.lower[src]), wiki, target)
+    }
+    pub fn resolve_from(&self, source_path: &str, wiki: bool, target: &str) -> Option<usize> {
+        let source = source_path.to_lowercase().replace('\\', "/");
+        self.resolve_in_folder(dir(&source), wiki, target)
+    }
+    fn resolve_in_folder(&self, folder: &str, wiki: bool, target: &str) -> Option<usize> {
         let t = target.to_lowercase().replace('\\', "/");
         // Explicitly relative paths resolve only from the linking note.
         if t.starts_with("../") || t.starts_with("./") {
@@ -81,5 +87,37 @@ impl Index {
                 let p = &self.lower[i];
                 (dir(p) != folder, p.len(), i)
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_from_matches_all_file_index_including_unlinked_attachments() {
+        let files = vec![
+            "Drafts/Signal.md".to_owned(),
+            "History/Diagram.md".to_owned(),
+            "Drafts/Diagram".to_owned(),
+        ];
+        let index = Index::new(&files);
+        assert_eq!(
+            index.resolve_from("Drafts/Signal.md", true, "Diagram"),
+            Some(2),
+            "sibling attachment wins short spelling"
+        );
+        assert_eq!(
+            index.resolve_from("Drafts/Signal.md", true, "History/Diagram"),
+            Some(1)
+        );
+        assert_eq!(
+            index.resolve_from("Drafts/Unsaved.md", true, "History/Diagram"),
+            Some(1)
+        );
+        assert_eq!(
+            index.resolve_from("Drafts/Unsaved.md", false, "../History/Diagram.md"),
+            Some(1)
+        );
     }
 }
