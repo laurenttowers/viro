@@ -89,6 +89,29 @@ impl Snapshot {
     }
 }
 
+pub(super) struct BatchEdit {
+    pub path: String,
+    pub expected_base: Snapshot,
+    pub new_text: String,
+}
+
+pub(super) struct BatchMove {
+    pub from: String,
+    pub to: String,
+    pub expected_base: Snapshot,
+    pub new_text: Option<String>,
+}
+
+#[derive(Default, Debug)]
+pub(super) struct BatchOutcome {
+    /// Committed paths (destination for a move). On failure see rollback_errors.
+    pub applied: Vec<String>,
+    pub skipped: Vec<(String, String)>,
+    pub failed: Vec<(String, String)>,
+    pub rolled_back: bool,
+    pub rollback_errors: Vec<String>,
+}
+
 pub(super) struct Draft {
     pub name: String,
     pub base: Snapshot,
@@ -343,6 +366,12 @@ impl Store {
 
     pub fn save(&self, name: &str, base: &Snapshot, text: &str) -> io::Result<Snapshot> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let next = base.edited(text);
+        self.replace_locked(name, base, &next)?;
+        Ok(next)
+    }
+
+    fn writable(&self, name: &str) -> io::Result<(Target, File)> {
         self.check_unblocked(name)?;
         let target = self.target(name)?;
         let path = &target.path;
@@ -359,7 +388,7 @@ impl Store {
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         }
-        let mut current = options.open(path)?;
+        let current = options.open(path)?;
         let current_meta = current.metadata()?;
         check_visible_entry(&current_meta, false)?;
         if current_meta.permissions().readonly() {
@@ -368,19 +397,154 @@ impl Store {
                 "The note is read-only.",
             ));
         }
-        let next = base.edited(text);
+        Ok((target, current))
+    }
+
+    fn require_base(path: &Path, mut current: &File, base: &Snapshot) -> io::Result<()> {
+        let mut bytes = Vec::new();
+        current.read_to_end(&mut bytes)?;
+        if bytes != base.raw.as_bytes() || fs::read(path)? != bytes {
+            return Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "The file changed on disk. Review both versions before saving.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn replace_locked(&self, name: &str, base: &Snapshot, next: &Snapshot) -> io::Result<()> {
+        let (target, current) = self.writable(name)?;
+        let path = &target.path;
         stage(path, &next.raw, |tmp| {
-            let mut bytes = Vec::new();
-            current.read_to_end(&mut bytes)?;
-            if bytes != base.raw.as_bytes() || fs::read(path)? != bytes {
-                return Err(Error::new(
-                    ErrorKind::AlreadyExists,
-                    "The file changed on disk. Review both versions before saving.",
-                ));
+            Self::require_base(path, &current, base)?;
+            replace_note(path, tmp, base.raw.as_bytes())
+        })
+    }
+
+    fn batch_target(&self, name: &str) -> io::Result<Target> {
+        self.check_unblocked(name)?;
+        if self.draft_path(name)?.try_exists()? {
+            return Err(invalid("Resolve the saved recovery draft first."));
+        }
+        self.target(name)
+    }
+
+    fn vacant(&self, name: &str) -> io::Result<Target> {
+        let target = self.batch_target(name).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                invalid("Choose an existing visible destination folder.")
+            } else {
+                e
             }
-            replace_note(path, tmp, &bytes)
         })?;
-        Ok(next)
+        match fs::symlink_metadata(&target.path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(target),
+            Err(e) => Err(e),
+            Ok(_) => Err(Error::new(
+                ErrorKind::AlreadyExists,
+                "Destination already exists.",
+            )),
+        }
+    }
+
+    pub(super) fn check_destination(&self, name: &str) -> io::Result<()> {
+        self.vacant(name).map(drop)
+    }
+
+    pub(super) fn batch_base(&self, name: &str) -> io::Result<Snapshot> {
+        self.batch_target(name)?;
+        self.writable(name)?;
+        self.load(name)
+    }
+
+    /// Fail the entire batch on any conflict. The optional move is the final
+    /// publication, so a failed edit never strands a note under a new name.
+    pub(super) fn apply_batch(
+        &self,
+        edits: &[BatchEdit],
+        movement: Option<&BatchMove>,
+    ) -> BatchOutcome {
+        self.batch_locked(edits, movement, |_| {})
+    }
+
+    fn batch_locked(
+        &self,
+        edits: &[BatchEdit],
+        movement: Option<&BatchMove>,
+        before: impl Fn(&str),
+    ) -> BatchOutcome {
+        let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
+        let mut result = BatchOutcome::default();
+        let mut names = BTreeSet::new();
+        let sources = edits
+            .iter()
+            .map(|e| (e.path.as_str(), &e.expected_base, Some(e.new_text.as_str())))
+            .chain(movement.map(|m| (m.from.as_str(), &m.expected_base, m.new_text.as_deref())));
+        for (name, base, _) in sources.clone() {
+            let check = || -> io::Result<()> {
+                self.batch_target(name)?;
+                let (target, current) = self.writable(name)?;
+                Self::require_base(&target.path, &current, base)
+            };
+            if !names.insert(name.to_lowercase()) {
+                result
+                    .skipped
+                    .push((name.into(), "Duplicate batch path.".into()));
+            } else if let Err(e) = check() {
+                result.skipped.push((name.into(), e.to_string()));
+            }
+        }
+        if let Some(m) = movement {
+            if let Err(e) = self.check_destination(&m.to) {
+                result.skipped.push((m.to.clone(), e.to_string()));
+            }
+        }
+        if !result.skipped.is_empty() {
+            return result;
+        }
+
+        let mut undo = Vec::new();
+        for (path, base, text) in sources {
+            let Some(text) = text else { continue };
+            before(path);
+            let next = base.edited(text);
+            if let Err(e) = self.replace_locked(path, base, &next) {
+                result.failed.push((path.into(), e.to_string()));
+                break;
+            }
+            undo.push((path, base, next));
+        }
+        if result.failed.is_empty() {
+            if let Some(m) = movement {
+                before(&m.to);
+                let current = undo
+                    .last()
+                    .filter(|(name, _, _)| *name == m.from)
+                    .map_or(&m.expected_base, |(_, _, next)| next);
+                let publish = || -> io::Result<()> {
+                    let dest = self.vacant(&m.to)?;
+                    let (source, handle) = self.writable(&m.from)?;
+                    Self::require_base(&source.path, &handle, current)?;
+                    publish_new(&source.path, &dest.path)
+                };
+                if let Err(e) = publish() {
+                    result.failed.push((m.to.clone(), e.to_string()));
+                }
+            }
+        }
+        if result.failed.is_empty() {
+            result.applied.extend(edits.iter().map(|e| e.path.clone()));
+            result.applied.extend(movement.map(|m| m.to.clone()));
+        } else if !undo.is_empty() {
+            for (path, original, written) in undo.into_iter().rev() {
+                // Restore exact bytes only if our version is still current.
+                if let Err(e) = self.replace_locked(path, &written, original) {
+                    result.rollback_errors.push(format!("{path}: {e}"));
+                }
+            }
+            result.rolled_back = result.rollback_errors.is_empty();
+        }
+        result
     }
 
     fn draft_path(&self, name: &str) -> io::Result<PathBuf> {
@@ -534,7 +698,16 @@ fn wide(p: &Path) -> Vec<u16> {
 // A link publishes a complete file, and fails atomically on a name collision.
 fn publish_new(tmp: &Path, path: &Path) -> io::Result<()> {
     fs::hard_link(tmp, path)?;
-    let _ = fs::remove_file(tmp);
+    if let Err(e) = fs::remove_file(tmp) {
+        return Err(Error::new(
+            e.kind(),
+            format!(
+                "Published {}, but could not remove {}: {e}",
+                path.display(),
+                tmp.display()
+            ),
+        ));
+    }
     Ok(())
 }
 
@@ -608,6 +781,98 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let store = Store::at(&root, &f.0).unwrap();
         (f, store)
+    }
+
+    fn batch(store: &Store) -> (BatchEdit, BatchMove) {
+        let edit = BatchEdit {
+            path: "Ref.md".into(),
+            expected_base: store.create("Ref.md", "\u{feff}[[Old]]\r\nbody\n").unwrap(),
+            new_text: "[[New]]\nbody\n".into(),
+        };
+        let movement = BatchMove {
+            from: "Old.md".into(),
+            to: "New.md".into(),
+            expected_base: store.create("Old.md", "\u{feff}a\nb\r\n").unwrap(),
+            new_text: Some("abc\ndef\n".into()),
+        };
+        (edit, movement)
+    }
+
+    #[test]
+    fn batch_preserves_each_files_bytes_and_supports_edits_without_a_move() {
+        let (_f, store) = setup();
+        let (edit, movement) = batch(&store);
+        let result = store.apply_batch(&[edit], Some(&movement));
+        assert_eq!(result.applied, ["Ref.md", "New.md"], "{result:?}");
+        assert!(!store.root.join("Old.md").exists());
+        let base = store.load("Ref.md").unwrap();
+        assert_eq!(base.raw, "\u{feff}[[New]]\r\nbody\n");
+        assert_eq!(store.load("New.md").unwrap().raw, "\u{feff}abc\ndef\r\n");
+        let edit = BatchEdit {
+            path: "Ref.md".into(),
+            expected_base: base,
+            new_text: "other\n".into(),
+        };
+        assert_eq!(store.apply_batch(&[edit], None).applied, ["Ref.md"]);
+    }
+
+    #[test]
+    fn batch_rejects_stale_bytes_recovery_and_unsafe_or_occupied_destinations() {
+        let (_f, store) = setup();
+        let (edit, mut movement) = batch(&store);
+        store.create("Taken.md", "untouched").unwrap();
+        let apply = |m: &BatchMove| store.apply_batch(std::slice::from_ref(&edit), Some(m));
+        for to in [
+            "Taken.md",
+            "con.md",
+            ".hidden/x.md",
+            "../x.md",
+            "missing/x.md",
+        ] {
+            movement.to = to.into();
+            assert_eq!(apply(&movement).skipped[0].0, to);
+        }
+        assert_eq!(store.load("Taken.md").unwrap().text, "untouched");
+        movement.to = "New.md".into();
+        store
+            .checkpoint("Ref.md", &edit.expected_base, "draft")
+            .unwrap();
+        assert_eq!(apply(&movement).skipped[0].0, "Ref.md");
+        store.clear("Ref.md").unwrap();
+        fs::write(store.root.join("Old.md"), "a\nb\n").unwrap();
+        assert_eq!(apply(&movement).skipped[0].0, "Old.md");
+        assert_eq!(store.load("Ref.md").unwrap(), edit.expected_base);
+        assert!(!store.root.join("New.md").exists());
+    }
+
+    #[test]
+    fn batch_rolls_back_late_collision_and_never_undoes_an_external_edit() {
+        for conflict in [false, true] {
+            let (_f, store) = setup();
+            let (edit, movement) = batch(&store);
+            let result = store.batch_locked(std::slice::from_ref(&edit), Some(&movement), |path| {
+                if path == "New.md" {
+                    fs::write(store.root.join(path), "winner").unwrap();
+                    if conflict {
+                        fs::write(store.root.join("Ref.md"), "external").unwrap();
+                    }
+                }
+            });
+            assert!(result.applied.is_empty());
+            assert_eq!(result.failed[0].0, "New.md");
+            assert_eq!(result.rolled_back, !conflict);
+            assert_eq!(result.rollback_errors.len(), usize::from(conflict));
+            assert_eq!(
+                store.load("Ref.md").unwrap().raw,
+                if conflict {
+                    "external"
+                } else {
+                    &edit.expected_base.raw
+                }
+            );
+            assert_eq!(store.load("Old.md").unwrap(), movement.expected_base);
+            assert_eq!(store.load("New.md").unwrap().text, "winner");
+        }
     }
 
     #[test]

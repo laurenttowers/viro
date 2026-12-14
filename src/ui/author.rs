@@ -586,6 +586,40 @@ pub(super) struct Desk {
     close_again: bool,
 }
 impl Desk {
+    pub(super) fn batch_store(&self) -> Option<&Arc<Store>> {
+        self.store.as_ref()
+    }
+
+    pub(super) fn protected_copies(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.docs
+            .iter()
+            .filter(|(_, d)| {
+                d.dirty
+                    || d.has_pending()
+                    || d.journal != d.revision
+                    || !d.error.is_empty()
+                    || !d.journal_error.is_empty()
+                    || d.review.is_some()
+            })
+            .map(|(path, d)| (path.as_str(), d.text.as_str()))
+    }
+
+    pub(super) fn batch_committed(&mut self, from: &str, to: &str, paths: &[String]) {
+        self.clear_jump();
+        let Some(store) = &self.store else { return };
+        for path in paths {
+            let old = if path == to { from } else { path };
+            if let Some(doc) = self.docs.remove(old) {
+                if let Ok(snapshot) = store.load(path) {
+                    let mut next = Copy::new(snapshot);
+                    next.mode = doc.mode;
+                    next.focus = false;
+                    self.docs.insert(path.clone(), next);
+                }
+            }
+        }
+    }
+
     pub(super) fn open(root: &Path, writable: bool) -> Self {
         if !writable {
             return Self::default();

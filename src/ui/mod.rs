@@ -33,6 +33,7 @@ mod canvas;
 pub mod gpu;
 mod panels;
 mod reader;
+mod refactor;
 mod route;
 mod search;
 use crate::{
@@ -74,6 +75,7 @@ struct SessionMirror {
 
 pub struct App {
     author: author::Desk,
+    rename: Option<refactor::Review>,
     folio: folio::Folio,
     update: update::Updater,
     lua: extensions::lua::Engine,
@@ -249,6 +251,7 @@ impl App {
         });
         Self {
             author: author::Desk::open(&root, writer.is_some() && !restore_error),
+            rename: None,
             folio: Default::default(),
             update,
             lua: Default::default(),
@@ -761,6 +764,7 @@ impl eframe::App for App {
             && self.catalog_exit.is_none()
             && !self.platform.confirm_reload
             && !self.author.modal()
+            && self.rename.is_none()
             && !reader::viewer(ctx)
         {
             self.shortcuts(ctx);
@@ -774,6 +778,7 @@ impl eframe::App for App {
         chrome::caption(ctx);
         self.palette(ctx);
         self.author_dialogs(ctx);
+        self.rename_dialog(ctx);
         chrome::resize_edges(ctx);
         chrome::outline(ctx);
         if had_input || self.session_mirror() != before_mirror {

@@ -196,6 +196,10 @@ impl App {
         if i >= self.g.notes {
             return;
         }
+        if ui_menu_item(ui, Some(Icon::File), "Rename / move…", "", false, true).clicked() {
+            self.rename = Some(refactor::Review::new(&self.g.nodes[i].path));
+            ui.close();
+        }
         if ui_menu_item(
             ui,
             Some(Icon::Code),
