@@ -638,8 +638,7 @@ impl eframe::App for App {
                 || i.smooth_scroll_delta != Vec2::ZERO
         });
         let before_mirror = self.session_mirror();
-        self.author
-            .tick(ctx, &mut self.feed, &self.root, &self.ws.tabs);
+        self.tick_author(ctx);
         self.update.tick(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             self.handle_close_request(ctx);

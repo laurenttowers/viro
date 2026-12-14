@@ -1030,6 +1030,11 @@ impl App {
         if writing && self.author.completing() && ctx.input(|i| i.key_pressed(Key::Escape)) {
             return;
         }
+        // A property being edited is cancelled before Escape can dismiss
+        // anything else, so cancelling never turns into a commit on blur.
+        if self.reader.cancel_property_edit(ctx) {
+            return;
+        }
         // Leave Escape to the focused editor when the shell has nothing to dismiss.
         let can_dismiss = pop
             || self.ws.section == 1

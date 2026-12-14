@@ -503,6 +503,8 @@ fn field<'a>(s: &'a str, default: &'a str) -> &'a str {
 impl Library {
     pub fn project(&mut self, g: &Graph, c: &Config) {
         self.buckets.clear();
+        self.lane_fields.clear();
+        self.lane_targets.clear();
         if c.mode < 4 {
             return;
         }
@@ -512,7 +514,38 @@ impl Library {
         } else {
             field(&c.projection.date_key, "date")
         };
+        // A user property is read like the writer reads it: the top-level
+        // field only, decoded, never a nested key or a formatted value.
+        let fields = lane && frontmatter::is_writable_lane_key(key);
         for &i in &self.rows {
+            if fields {
+                let source = &g.nodes[i].info.source;
+                let field = frontmatter::inspect(source).lane_field(key);
+                let bucket = match &field {
+                    frontmatter::LaneField::Absent => String::new(),
+                    frontmatter::LaneField::Text(text) => {
+                        let label = text.trim();
+                        if label == text && !label.is_empty() {
+                            self.lane_targets.insert(label.to_owned());
+                        }
+                        label.to_owned()
+                    }
+                    frontmatter::LaneField::Other { label, .. } => label
+                        .clone()
+                        .or_else(|| {
+                            search::property_rows(source)
+                                .into_iter()
+                                .find(|(k, _, line)| k == key && line.is_some())
+                                .map(|row| row.1)
+                        })
+                        .unwrap_or_default()
+                        .trim()
+                        .to_owned(),
+                };
+                self.lane_fields.insert(i, field);
+                self.buckets.entry(bucket).or_default().push(i);
+                continue;
+            }
             let v = value(&g.nodes[i], &self.properties[i], key);
             let bucket = if lane {
                 if v.trim().is_empty() {
@@ -535,10 +568,17 @@ impl Library {
 /// A Kanban edit chosen in a lane. Lanes only offer these in writable spaces.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum LaneAction {
-    /// Set the lane property of note `.0` to `.1` through its draft.
-    Move(usize, String),
+    /// Set the lane property of a note through its draft, only while the note
+    /// still holds the value its card showed (`from`).
+    Move {
+        note: usize,
+        from: Result<frontmatter::Expected, &'static str>,
+        to: String,
+    },
     /// Open New note prefilled with this lane value.
     New(String),
+    /// Revert the last saved move.
+    Undo,
 }
 impl App {
     /// The lane property, when this window may write it to notes.
@@ -546,22 +586,61 @@ impl App {
         let key = field(&self.ws.db.projection.lane_key, "status");
         (self.author.is_open() && frontmatter::is_writable_lane_key(key)).then(|| key.to_owned())
     }
+    /// The Move action for card `i`, checked against the field its card shows.
+    fn lane_move(&self, i: usize, to: &str) -> LaneAction {
+        LaneAction::Move {
+            note: i,
+            from: self
+                .library
+                .lane_fields
+                .get(&i)
+                .map_or(Err("This lane can't be edited here."), |f| f.expected()),
+            to: to.to_owned(),
+        }
+    }
     pub(super) fn lane_action(&mut self, key: &str, action: LaneAction) {
         match action {
-            LaneAction::Move(i, lane) => {
-                let Some(n) = self.g.nodes.get(i).filter(|_| i < self.g.notes) else {
+            LaneAction::Move { note, from, to } => {
+                let Some(n) = self.g.nodes.get(note).filter(|_| note < self.g.notes) else {
                     return;
                 };
                 let (path, title) = (n.path.clone(), n.title.clone());
-                match self.edit_frontmatter(&path, true, |src| {
-                    frontmatter::set_or_insert_scalar(src, key, &lane)
-                }) {
-                    Ok(_) => self
+                let from = match from {
+                    Ok(from) => from,
+                    Err(e) => {
+                        self.platform.warning(&format!("Can't move {title}. {e}"));
+                        return;
+                    }
+                };
+                let mut before = String::new();
+                let result = self.edit_frontmatter(&path, true, |src| {
+                    before = src.to_owned();
+                    frontmatter::set_expected(src, key, &from, &to)
+                });
+                match result {
+                    Ok(author::EditOutcome::Unchanged) => self
                         .platform
-                        .notify(&format!("Moved {title} to {lane}."), false),
+                        .notify(&format!("{title} is already in {to}."), false),
+                    Ok(author::EditOutcome::Draft) => self.platform.notify(
+                        &format!(
+                            "Moved {title} to {to} in its unsaved draft. Save the note to keep it."
+                        ),
+                        false,
+                    ),
+                    Ok(author::EditOutcome::Saving) => {
+                        let after = self.author.draft_text(&path).unwrap_or_default().to_owned();
+                        self.author
+                            .track_move(author::BoardMove::new(&path, &title, &to, before, after));
+                        self.platform
+                            .notify(&format!("Moving {title} to {to}…"), false);
+                    }
+                    Err(e) if e == frontmatter::CHANGED => self.platform.warning(&format!(
+                        "{title} changed since the board was shown, so it was not moved."
+                    )),
                     Err(e) => self.platform.warning(&format!("Can't move {title}. {e}")),
                 }
             }
+            LaneAction::Undo => self.undo_board_move(),
             LaneAction::New(lane) => match frontmatter::set_or_insert_scalar("", key, &lane) {
                 Ok(text) => self.new_note_with_text("", text),
                 Err(e) => self
@@ -626,7 +705,7 @@ impl App {
         writable: bool,
     ) -> Option<LaneAction> {
         let mut action = None;
-        let new_here = writable && !key.is_empty();
+        let new_here = writable && lanes.iter().any(|l| l == key);
         squircle_panel(
             ui,
             tokens().panel,
@@ -733,11 +812,20 @@ impl App {
                                             .font(medium(12.))
                                             .color(tokens().muted),
                                     );
+                                    let reason = self
+                                        .library
+                                        .lane_fields
+                                        .get(&i)
+                                        .map(frontmatter::LaneField::expected);
+                                    if let Some(Err(reason)) = reason {
+                                        ui.weak(reason);
+                                        return;
+                                    }
                                     let mut any = false;
                                     for lane in lanes.iter().filter(|l| l.as_str() != key) {
                                         any = true;
                                         if ui_menu_item(ui, None, lane, "", false, true).clicked() {
-                                            action = Some(LaneAction::Move(i, lane.clone()));
+                                            action = Some(self.lane_move(i, lane));
                                             ui.close();
                                         }
                                     }
@@ -796,17 +884,31 @@ impl App {
         let buckets = std::mem::take(&mut self.library.buckets);
         if mode == 4 {
             let lane_key = self.writable_lane_key();
-            ui.small(if lane_key.is_some() {
-                "Right-click a card to move it to another lane, or add a note with + on a lane."
-            } else {
-                "Open a note and edit its Markdown property to move it between lanes."
+            let mut action = None;
+            ui.horizontal(|ui| {
+                ui.small(if lane_key.is_some() {
+                    "Right-click a card to move it to another lane, or add a note with + on a lane."
+                } else {
+                    "Open a note and edit its Markdown property to move it between lanes."
+                });
+                let undo = lane_key
+                    .as_ref()
+                    .and(self.author.last_move())
+                    .map(|m| format!("Undo moving {} to {}", m.title, m.lane));
+                if let Some(label) = undo {
+                    if ui.small_button(label).clicked() {
+                        action = Some(LaneAction::Undo);
+                    }
+                }
             });
-            let lanes = buckets
-                .keys()
-                .filter(|k| !k.is_empty())
+            // Only exact decoded values are destinations; labels of lists,
+            // comments or other formatted values are never written.
+            let lanes = self
+                .library
+                .lane_targets
+                .iter()
                 .cloned()
                 .collect::<Vec<_>>();
-            let mut action = None;
             ScrollArea::horizontal().id_salt("lanes").show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (key, ids) in &buckets {
@@ -1249,83 +1351,339 @@ mod tests {
         assert_eq!(before, a.g.nodes[0].info.source);
     }
 
+    /// A writable board over real files: the index is built from disk, so the
+    /// projection, the action, the save and the reindex are all exercised.
+    struct Board {
+        _fixture: crate::fixture::Fixture,
+        root: std::path::PathBuf,
+        ctx: Context,
+        app: App,
+        names: Vec<&'static str>,
+    }
+
+    impl Board {
+        fn new(notes: &[(&'static str, &str)]) -> Self {
+            let fixture = crate::fixture::Fixture::new();
+            let root = fixture.0.join("space");
+            std::fs::create_dir(&root).unwrap();
+            let store = crate::ui::storage::Store::at(&root, &fixture.0).unwrap();
+            for (path, text) in notes {
+                store.create(path, text).unwrap();
+            }
+            let ctx = Context::default();
+            let mut app = App::new(root.clone(), &ctx);
+            app.author.reopen_from(Ok(store));
+            app.ws.db.mode = 4;
+            let mut board = Self {
+                _fixture: fixture,
+                root,
+                ctx,
+                app,
+                names: notes.iter().map(|n| n.0).collect(),
+            };
+            board.reindex();
+            board
+        }
+        fn reindex(&mut self) {
+            let files: crate::parse::Files = self
+                .names
+                .iter()
+                .map(|path| {
+                    let text = self.disk(path);
+                    (
+                        (*path).into(),
+                        crate::parse::File {
+                            stamp: (std::time::UNIX_EPOCH, 0),
+                            data: Some(crate::parse::scan(&text)),
+                        },
+                    )
+                })
+                .collect();
+            self.app.g = Arc::new(Graph::build(&files));
+            self.app.library = Default::default();
+            self.app.index_library();
+            self.app.refresh_records();
+        }
+        fn disk(&self, path: &str) -> String {
+            std::fs::read_to_string(self.root.join(path)).unwrap()
+        }
+        fn id(&self, path: &str) -> usize {
+            self.app.g.path_id(path).unwrap()
+        }
+        fn lane(&self, path: &str) -> &str {
+            let i = self.id(path);
+            let (lane, _) = self
+                .app
+                .library
+                .buckets
+                .iter()
+                .find(|(_, ids)| ids.contains(&i))
+                .unwrap();
+            lane
+        }
+        fn targets(&self) -> Vec<&str> {
+            self.app
+                .library
+                .lane_targets
+                .iter()
+                .map(String::as_str)
+                .collect()
+        }
+        fn act(&mut self, action: LaneAction) {
+            self.app.lane_action("status", action);
+        }
+        fn move_to(&mut self, path: &str, lane: &str) {
+            let action = self.app.lane_move(self.id(path), lane);
+            self.act(action);
+        }
+        /// Ticks the desk like frames do until a board report arrives.
+        fn settle(&mut self) -> Vec<(String, bool)> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            loop {
+                let app = &mut self.app;
+                app.author
+                    .tick(&self.ctx, &mut app.feed, &app.root, &app.ws.tabs);
+                let reports = app.author.take_reports();
+                if !reports.is_empty() {
+                    return reports;
+                }
+                assert!(std::time::Instant::now() < deadline, "no board report");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+        /// A few ticks that must not report anything.
+        fn quiet(&mut self) {
+            for _ in 0..5 {
+                let app = &mut self.app;
+                app.author
+                    .tick(&self.ctx, &mut app.feed, &app.root, &app.ws.tabs);
+                assert!(app.author.take_reports().is_empty());
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
     #[test]
     fn kanban_lane_actions_use_drafts_and_never_write_new_notes_early() {
-        use crate::fixture::Fixture;
-        use std::fs;
-        let fixture = Fixture::new();
-        let root = fixture.0.join("space");
-        fs::create_dir(&root).unwrap();
-        let store = crate::ui::storage::Store::at(&root, &fixture.0).unwrap();
         let notes = [
             ("A.md", "---\n# lane\nstatus: todo\nowner: me\n---\n# A\n"),
             ("B.md", "---\nstatus: [todo]\n---\n# B\n"),
             ("C.md", "# C\n"),
             ("D.md", "---\nstatus: todo # soon\n---\n# D\n"),
         ];
-        for (path, text) in notes {
-            store.create(path, text).unwrap();
-        }
-        let files: crate::parse::Files = notes
-            .iter()
-            .map(|(path, text)| {
-                (
-                    (*path).into(),
-                    crate::parse::File {
-                        stamp: (std::time::UNIX_EPOCH, 0),
-                        data: Some(crate::parse::scan(text)),
-                    },
-                )
-            })
-            .collect();
-        let ctx = Context::default();
-        let mut app = App::new(root.clone(), &ctx);
-        app.g = Arc::new(Graph::build(&files));
-        assert_eq!(app.writable_lane_key(), None, "read-only window");
-        app.author.reopen_from(Ok(store));
-        assert_eq!(app.writable_lane_key().as_deref(), Some("status"));
-        let id = |app: &App, p: &str| app.g.path_id(p).unwrap();
+        let mut b = Board::new(&notes);
+        assert_eq!(b.app.writable_lane_key().as_deref(), Some("status"));
 
-        // Move edits only the lane value, in the draft, preserving the rest.
-        app.lane_action(
-            "status",
-            LaneAction::Move(id(&app, "A.md"), "In review".into()),
-        );
+        // Move edits only the lane value, through the draft, preserving the rest.
+        b.move_to("A.md", "In review");
         assert_eq!(
-            app.author.draft_text("A.md"),
+            b.app.author.draft_text("A.md"),
             Some("---\n# lane\nstatus: In review\nowner: me\n---\n# A\n")
         );
-        assert!(app.author.dirty("A.md"));
-        assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), notes[0].1);
+        assert!(b.app.author.dirty("A.md"));
+        assert_eq!(b.disk("A.md"), notes[0].1);
 
         // Notes without frontmatter gain a clean block.
-        app.lane_action("status", LaneAction::Move(id(&app, "C.md"), "Done".into()));
+        b.move_to("C.md", "Done");
         assert_eq!(
-            app.author.draft_text("C.md"),
+            b.app.author.draft_text("C.md"),
             Some("---\nstatus: Done\n---\n\n# C\n")
         );
 
         // Complex or commented YAML is refused and left byte-identical.
         for (path, text) in [notes[1], notes[3]] {
-            app.lane_action("status", LaneAction::Move(id(&app, path), "Done".into()));
-            assert!(!app.author.dirty(path), "{path}");
-            assert!(app.author.draft_text(path).is_none_or(|t| t == text));
+            b.move_to(path, "Done");
+            assert!(!b.app.author.dirty(path), "{path}");
+            assert!(b.app.author.draft_text(path).is_none_or(|t| t == text));
         }
 
         // New in this lane only prepares the confirmation dialog.
-        let before = fs::read_dir(&root).unwrap().count();
-        app.lane_action("status", LaneAction::New("a: b".into()));
-        assert!(app.author.modal());
+        let before = std::fs::read_dir(&b.root).unwrap().count();
+        b.act(LaneAction::New("a: b".into()));
+        assert!(b.app.author.modal());
         assert_eq!(
-            app.author.create_text(),
+            b.app.author.create_text(),
             Some("---\nstatus: 'a: b'\n---\n\n")
         );
-        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+        assert_eq!(std::fs::read_dir(&b.root).unwrap().count(), before);
 
         // Computed or invalid lane properties are never offered for writing.
         for key in ["Tags", "Modified", "a:b", "null"] {
-            app.ws.db.projection.lane_key = key.into();
-            assert_eq!(app.writable_lane_key(), None, "{key}");
+            b.app.ws.db.projection.lane_key = key.into();
+            assert_eq!(b.app.writable_lane_key(), None, "{key}");
         }
+        let ctx = Context::default();
+        let mut read_only = App::new(Default::default(), &ctx);
+        read_only.author = Default::default();
+        assert_eq!(read_only.writable_lane_key(), None, "read-only window");
+    }
+
+    #[test]
+    fn lanes_follow_the_top_level_field_and_offer_only_decoded_values() {
+        let mut b = Board::new(&[
+            (
+                "N.md",
+                "---\nmeta:\n  status: inner\nstatus: outer\n---\n# N\n",
+            ),
+            ("Q.md", "---\nstatus: 'don''t'\n---\n# Q\n"),
+            ("C.md", "---\nstatus: todo # later\n---\n# C\n"),
+            ("L.md", "---\nstatus: [a, b]\n---\n# L\n"),
+            ("M.md", "---\nmeta:\n  status: inner\n---\n# M\n"),
+            ("T.md", "---\nstatus: todo\n---\n# T\n"),
+        ]);
+        assert_eq!(b.lane("N.md"), "outer");
+        assert_eq!(b.lane("Q.md"), "don't");
+        assert_eq!(b.lane("C.md"), "todo # later");
+        assert_eq!(b.lane("L.md"), "[a, b]");
+        assert_eq!(b.lane("M.md"), "");
+        assert_eq!(b.lane("T.md"), "todo");
+        // Formatted labels of comments and lists are never destinations.
+        assert_eq!(b.targets(), ["don't", "outer", "todo"]);
+        for path in ["C.md", "L.md"] {
+            let LaneAction::Move { from, .. } = b.app.lane_move(b.id(path), "todo") else {
+                unreachable!()
+            };
+            assert!(from.is_err(), "{path}");
+        }
+
+        // A decoded destination is written as that text and the card follows
+        // the top-level field after the save and reindex.
+        b.move_to("N.md", "don't");
+        let reports = b.settle();
+        assert_eq!(reports, [("Moved N to don't.".to_owned(), false)]);
+        assert_eq!(
+            b.disk("N.md"),
+            "---\nmeta:\n  status: inner\nstatus: don't\n---\n# N\n"
+        );
+        b.reindex();
+        assert_eq!(b.lane("N.md"), "don't");
+
+        // A nested-only name is never shadowed by a new top-level key.
+        b.move_to("M.md", "todo");
+        assert_eq!(b.disk("M.md"), "---\nmeta:\n  status: inner\n---\n# M\n");
+        assert!(!b.app.author.dirty("M.md"));
+        b.reindex();
+        assert_eq!(b.lane("M.md"), "");
+    }
+
+    #[test]
+    fn stale_cards_never_overwrite_newer_values() {
+        let todo = "---\nstatus: todo\n---\n# T\n";
+        let mut b = Board::new(&[("T.md", todo), ("U.md", todo), ("V.md", todo)]);
+
+        // An unsaved draft already holds a newer value the card doesn't show.
+        b.app
+            .edit_frontmatter("T.md", false, |s| {
+                crate::ui::frontmatter::set_or_insert_scalar(s, "status", "blocked")
+            })
+            .unwrap();
+        b.move_to("T.md", "done");
+        assert_eq!(
+            b.app.author.draft_text("T.md"),
+            Some("---\nstatus: blocked\n---\n# T\n")
+        );
+        assert_eq!(b.disk("T.md"), todo);
+
+        // Disk changed after indexing and no draft is open.
+        let newer = "---\nstatus: blocked\n---\n# U\n";
+        std::fs::write(b.root.join("U.md"), newer).unwrap();
+        b.move_to("U.md", "done");
+        assert_eq!(b.disk("U.md"), newer);
+        assert!(!b.app.author.dirty("U.md"));
+
+        // An unrelated unsaved body edit survives a valid move, which then
+        // waits with that draft instead of being saved or reported as done.
+        b.app
+            .edit_frontmatter("V.md", false, |s| Ok(format!("{s}more\n")))
+            .unwrap();
+        b.move_to("V.md", "done");
+        assert_eq!(
+            b.app.author.draft_text("V.md"),
+            Some("---\nstatus: done\n---\n# T\nmore\n")
+        );
+        assert_eq!(b.disk("V.md"), todo);
+        b.quiet();
+        assert!(b.app.author.last_move().is_none());
+    }
+
+    #[test]
+    fn moves_report_their_save_and_stay_undoable_after_the_draft_closes() {
+        let raw = "\u{feff}---\r\nstatus: todo\r\nowner: me\r\n---\r\n# T\r\n";
+        let s_raw = raw.replace("# T", "# S");
+        let mut b = Board::new(&[("T.md", raw), ("S.md", &s_raw)]);
+
+        // Nothing is claimed before the save completes.
+        b.move_to("T.md", "done");
+        assert_eq!(b.disk("T.md"), raw);
+        let reports = b.settle();
+        assert_eq!(reports, [("Moved T to done.".to_owned(), false)]);
+        assert_eq!(b.disk("T.md"), raw.replace("todo", "done"));
+        // No tab owns the note, so its draft is gone; undo must not need it.
+        assert_eq!(b.app.author.draft_text("T.md"), None);
+        b.reindex();
+        assert_eq!(b.lane("T.md"), "done");
+        assert!(b.app.author.last_move().is_some());
+
+        b.act(LaneAction::Undo);
+        assert_eq!(b.settle(), [("Moved T back.".to_owned(), false)]);
+        assert_eq!(b.disk("T.md"), raw);
+        assert!(b.app.author.last_move().is_none(), "undo is not undoable");
+
+        // Undo refuses to revert a newer external edit.
+        b.reindex();
+        b.move_to("T.md", "done");
+        b.settle();
+        let external = raw.replace("todo", "shipped");
+        std::fs::write(b.root.join("T.md"), &external).unwrap();
+        b.act(LaneAction::Undo);
+        assert_eq!(b.disk("T.md"), external);
+        assert!(!b.app.author.dirty("T.md"));
+        b.quiet();
+        assert!(b.app.author.last_move().is_none());
+
+        // A save that fails is reported as a failure, never as a move.
+        let s = b.id("S.md");
+        b.app
+            .edit_frontmatter("S.md", false, |src| Ok(src.to_owned()))
+            .unwrap();
+        let elsewhere = s_raw.replace("# S", "# Changed elsewhere");
+        std::fs::write(b.root.join("S.md"), &elsewhere).unwrap();
+        let action = b.app.lane_move(s, "done");
+        b.act(action);
+        let reports = b.settle();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].1, "{reports:?}");
+        assert!(
+            reports[0].0.starts_with("S wasn't moved to done."),
+            "{reports:?}"
+        );
+        assert_eq!(b.disk("S.md"), elsewhere);
+        assert!(b.app.author.last_move().is_none());
+
+        // A known save problem refuses further moves without touching the draft.
+        let draft = b.app.author.draft_text("S.md").map(str::to_owned);
+        let action = b.app.lane_move(s, "later");
+        b.act(action);
+        assert_eq!(b.app.author.draft_text("S.md").map(str::to_owned), draft);
+        b.quiet();
+    }
+
+    #[test]
+    fn denied_writes_are_reported_as_failed_moves() {
+        let raw = "---\nstatus: todo\n---\n# R\n";
+        let mut b = Board::new(&[("R.md", raw)]);
+        let path = b.root.join("R.md");
+        let mut perms = std::fs::metadata(&path).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&path, perms.clone()).unwrap();
+        b.move_to("R.md", "done");
+        let reports = b.settle();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        std::fs::set_permissions(&path, perms).unwrap();
+        assert_eq!(reports.len(), 1);
+        assert!(reports[0].1, "{reports:?}");
+        assert_eq!(b.disk("R.md"), raw);
+        assert!(b.app.author.last_move().is_none());
     }
 }

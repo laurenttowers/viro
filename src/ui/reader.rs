@@ -197,6 +197,10 @@ pub(super) struct Reader {
     pub source: bool,
     source_match: bool,
     pub doc: Option<Arc<Document>>,
+    /// The inline property edit in progress, if any.
+    property_edit: Option<inspector::PropertyEdit>,
+    /// Inspector rows of the shown note, rebuilt only when its text changes.
+    property_cache: Option<inspector::PropertyCache>,
 }
 
 impl Reader {
@@ -217,6 +221,24 @@ impl Reader {
     }
     pub(super) fn find_draft(&mut self, ui: &mut Ui, text: &str) -> Option<Range<usize>> {
         self.find.draft(ui, &mut self.find_open, text)
+    }
+    /// Gives an active property edit first refusal on Escape, before any
+    /// shell shortcut can use the key to close Find or the inspector popup.
+    /// An edit that was not shown in the previous pass is stale and dropped.
+    pub(super) fn cancel_property_edit(&mut self, ctx: &Context) -> bool {
+        match &self.property_edit {
+            None => return false,
+            Some(edit) if !edit.shown_since(ctx.cumulative_pass_nr()) => {
+                self.property_edit = None;
+                return false;
+            }
+            Some(_) => {}
+        }
+        let cancel = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        if cancel {
+            self.property_edit = None;
+        }
+        cancel
     }
     pub(super) fn close_find(&mut self) {
         self.find.reset_focus();

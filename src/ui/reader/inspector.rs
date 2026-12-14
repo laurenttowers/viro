@@ -21,14 +21,87 @@ fn property(ui: &mut Ui, key: &str, add_value: impl FnOnce(&mut Ui)) {
     );
 }
 
-/// An inline property edit in progress, kept in egui memory per note.
-#[derive(Clone)]
-struct PropertyEdit {
+/// An inline property edit in progress.
+pub(super) struct PropertyEdit {
+    path: String,
     key: String,
+    /// The decoded value when editing started. The write must still find it,
+    /// so a newer value written elsewhere is never silently replaced.
+    original: String,
     buffer: String,
     focus: bool,
+    /// The last pass that showed this edit.
+    pass: u64,
+    notice: Option<String>,
 }
 
+impl PropertyEdit {
+    /// Whether the edit was on screen in this pass or the previous one.
+    pub(super) fn shown_since(&self, pass: u64) -> bool {
+        self.pass + 1 >= pass
+    }
+}
+
+/// The text the inspector rows were built from.
+#[derive(Clone)]
+enum Version {
+    Draft(u64, u64),
+    Indexed(Arc<str>),
+}
+
+impl PartialEq for Version {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Draft(a, b), Self::Draft(c, d)) => (a, b) == (c, d),
+            (Self::Indexed(a), Self::Indexed(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+/// Inspector rows of the shown note, built once per text version.
+pub(super) struct PropertyCache {
+    path: String,
+    version: Version,
+    editable: bool,
+    /// (name, shown value, index of the top-level property the row edits).
+    rows: Vec<(String, String, Option<usize>)>,
+    scan: Option<frontmatter::FrontmatterScan>,
+}
+
+impl PropertyCache {
+    fn build(path: &str, version: Version, editable: bool, source: &str) -> Self {
+        let scan = editable.then(|| frontmatter::inspect(source));
+        let rows = search::property_rows(source)
+            .into_iter()
+            .map(|(key, value, line)| {
+                let target = line.and_then(|line| scan.as_ref()?.at_line(line));
+                (key, value, target)
+            })
+            .collect();
+        Self {
+            path: path.to_owned(),
+            version,
+            editable,
+            rows,
+            scan,
+        }
+    }
+
+    /// The property name and decoded value a row edits, or why it can't.
+    /// Rows without a top-level identity (nested keys) are never editable.
+    fn target(&self, target: Option<usize>) -> Option<Result<(&str, &str), &'static str>> {
+        let scan = self.scan.as_ref()?;
+        Some(match target {
+            Some(i) => scan
+                .writable_at(i)
+                .map(|s| (scan.properties[i].key.as_str(), s.text.as_str())),
+            None => Err(scan.issue.unwrap_or(frontmatter::NESTED)),
+        })
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum PropertyOutcome {
     Keep,
     Commit,
@@ -41,6 +114,9 @@ fn edit_property(ui: &mut Ui, edit: &mut PropertyEdit) -> PropertyOutcome {
             .desired_width(f32::INFINITY)
             .font(TextStyle::Body),
     );
+    if let Some(notice) = &edit.notice {
+        ui.add(Label::new(RichText::new(notice).size(12.).color(tokens().warning)).wrap());
+    }
     if std::mem::take(&mut edit.focus) {
         r.request_focus();
         return PropertyOutcome::Keep;
@@ -100,65 +176,86 @@ impl App {
                 });
             });
         }
+        let pass = ui.ctx().cumulative_pass_nr();
         // Show the working draft when one exists, so an edit is visible at once.
-        let draft = self.author.draft_text(&n.path).map(str::to_owned);
-        let source = draft.as_deref().unwrap_or(&n.info.source);
-        let scan = self
-            .author
-            .can_edit(&n.path)
-            .then(|| frontmatter::inspect(source));
-        let edit_id = Id::new(("viro-property-edit", &n.path));
-        let mut editing = ui.data(|d| d.get_temp::<PropertyEdit>(edit_id));
-        let mut editing_seen = false;
-        let mut commit = None;
-        for (key, value) in search::properties(source) {
+        // Rows are rebuilt only when that text changes, never every frame.
+        let editable = self.author.can_edit(&n.path);
+        let version = match self.author.draft_version(&n.path) {
+            Some((id, revision)) => Version::Draft(id, revision),
+            None => Version::Indexed(n.info.source.clone()),
+        };
+        let cache = match self.reader.property_cache.take() {
+            Some(c) if c.path == n.path && c.version == version && c.editable == editable => c,
+            _ => {
+                let source = self.author.draft_text(&n.path).unwrap_or(&n.info.source);
+                PropertyCache::build(&n.path, version, editable, source)
+            }
+        };
+        // An edit belongs to one note and lives only while it stays on screen.
+        let mut editing = self
+            .reader
+            .property_edit
+            .take()
+            .filter(|e| e.path == n.path && e.shown_since(pass));
+        let mut commit: Option<PropertyEdit> = None;
+        for (key, value, target) in &cache.rows {
             if key == "tags" && !n.info.tags.is_empty() {
                 continue;
             }
-            let status = scan
-                .as_ref()
-                .map(|scan| scan.writable(&key).map(|s| s.text.clone()));
-            property(ui, &key, |ui| {
-                match (&status, editing.as_mut().filter(|e| e.key == key)) {
-                    (Some(Ok(current)), Some(edit)) => {
-                        editing_seen = true;
+            let status = cache.target(*target);
+            property(ui, key, |ui| {
+                match (&status, editing.as_mut()) {
+                    (Some(Ok((name, _))), Some(edit)) if edit.key == *name => {
+                        edit.pass = pass;
                         match edit_property(ui, edit) {
                             PropertyOutcome::Keep => {}
                             PropertyOutcome::Cancel => editing = None,
                             PropertyOutcome::Commit => {
-                                if edit.buffer != *current {
-                                    commit = Some((key.clone(), edit.buffer.clone()));
+                                // Compare with the value editing started from,
+                                // not with whatever the index shows now.
+                                let changed = edit.buffer != edit.original;
+                                let edit = editing.take();
+                                if changed {
+                                    commit = edit;
                                 }
-                                editing = None;
                             }
                         }
                         return;
                     }
-                    (Some(Ok(current)), _) => {
+                    (Some(Ok((name, current))), _) => {
                         let text = if value.is_empty() {
                             RichText::new("Empty").color(tokens().muted)
                         } else {
-                            RichText::new(&value)
+                            RichText::new(value)
                         };
                         let r = ui
                             .add(Label::new(text).wrap().sense(Sense::click()))
                             .on_hover_cursor(CursorIcon::Text)
                             .on_hover_text("Click to edit · Enter to save · Esc to cancel");
                         if r.clicked() {
-                            editing_seen = true;
+                            // Switching rows keeps a changed value from the last one.
+                            if let Some(old) = editing.take() {
+                                if old.buffer != old.original {
+                                    commit = Some(old);
+                                }
+                            }
                             editing = Some(PropertyEdit {
-                                key: key.clone(),
-                                buffer: current.clone(),
+                                path: n.path.clone(),
+                                key: (*name).to_owned(),
+                                original: (*current).to_owned(),
+                                buffer: (*current).to_owned(),
                                 focus: true,
+                                pass,
+                                notice: None,
                             });
                         }
                     }
                     (Some(Err(reason)), _) => {
-                        ui.add(Label::new(&value).wrap().selectable(true))
+                        ui.add(Label::new(value).wrap().selectable(true))
                             .on_hover_text(*reason);
                     }
                     (None, _) => {
-                        ui.add(Label::new(&value).wrap().selectable(true));
+                        ui.add(Label::new(value).wrap().selectable(true));
                     }
                 }
                 if value.contains("[[") {
@@ -186,18 +283,51 @@ impl App {
                 }
             });
         }
-        ui.data_mut(|d| match editing.filter(|_| editing_seen) {
-            Some(edit) => d.insert_temp(edit_id, edit),
-            None => d.remove::<PropertyEdit>(edit_id),
-        });
-        if let Some((key, value)) = commit {
-            let path = n.path.clone();
-            if let Err(e) = self.edit_frontmatter(&path, false, |src| {
-                frontmatter::replace_scalar(src, &key, &value)
-            }) {
-                self.platform.warning(&e);
+        self.reader.property_cache = Some(cache);
+        if let Some(edit) = commit {
+            if let Some(failed) = self.commit_property(ui.ctx(), edit) {
+                editing = Some(PropertyEdit { pass, ..failed });
             }
         }
+        self.reader.property_edit = editing;
+    }
+
+    /// Writes an inline edit to the note's draft while the property still holds
+    /// the value the edit started from. On a conflict or error the edit comes
+    /// back with the typed text intact and a notice, or, when the property can
+    /// no longer be edited here, the text goes to the clipboard.
+    fn commit_property(&mut self, ctx: &Context, mut edit: PropertyEdit) -> Option<PropertyEdit> {
+        let expected = frontmatter::Expected::Text(edit.original.clone());
+        let (key, value) = (edit.key.clone(), edit.buffer.clone());
+        let e = self
+            .edit_frontmatter(&edit.path, false, |src| {
+                frontmatter::set_expected(src, &key, &expected, &value)
+            })
+            .err()?;
+        let now = self.author.draft_text(&edit.path).map(|text| {
+            frontmatter::inspect(text)
+                .writable(&edit.key)
+                .map(|s| s.text.clone())
+        });
+        let Some(Ok(current)) = now else {
+            ctx.copy_text(edit.buffer);
+            self.platform
+                .warning(&format!("{e} Your text was copied to the clipboard."));
+            return None;
+        };
+        edit.notice = Some(if e == frontmatter::CHANGED {
+            let shown = if current.is_empty() {
+                "to an empty value".to_owned()
+            } else {
+                format!("to “{current}”")
+            };
+            edit.original = current;
+            format!("Changed elsewhere {shown}. Enter replaces it; Esc keeps it.")
+        } else {
+            e
+        });
+        edit.focus = true;
+        Some(edit)
     }
 
     pub(in crate::ui) fn note_outline(&mut self, ui: &mut Ui, i: usize) {
@@ -697,4 +827,214 @@ fn excerpt_highlights_exact_repeated_reference() {
         .unwrap();
     assert_eq!(&job.text[hit.byte_range.clone()], "[[A]]");
     assert_eq!(hit.byte_range.end, src.len());
+}
+
+#[cfg(test)]
+mod property_tests {
+    use super::*;
+    use eframe::egui::{Event, RawInput};
+
+    const SOURCE: &str = "---\nstatus: todo\nother: x\n---\n# N\n";
+
+    struct Shell {
+        _fixture: crate::fixture::Fixture,
+        root: std::path::PathBuf,
+        ctx: Context,
+        app: App,
+    }
+
+    impl Shell {
+        fn new() -> Self {
+            let fixture = crate::fixture::Fixture::new();
+            let root = fixture.0.join("space");
+            std::fs::create_dir(&root).unwrap();
+            let store = crate::ui::storage::Store::at(&root, &fixture.0).unwrap();
+            store.create("N.md", SOURCE).unwrap();
+            let ctx = Context::default();
+            let mut app = App::new(root.clone(), &ctx);
+            app.author.reopen_from(Ok(store));
+            let files: crate::parse::Files = [(
+                "N.md".into(),
+                crate::parse::File {
+                    stamp: (std::time::UNIX_EPOCH, 0),
+                    data: Some(crate::parse::scan(SOURCE)),
+                },
+            )]
+            .into_iter()
+            .collect();
+            app.g = Arc::new(Graph::build(&files));
+            Self {
+                _fixture: fixture,
+                root,
+                ctx,
+                app,
+            }
+        }
+        /// One frame in the shell's order: shortcuts first, then the inspector.
+        fn frame(&mut self, events: Vec<Event>, inspector: bool) {
+            let app = &mut self.app;
+            let _ = self.ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.shortcuts(ctx);
+                    if inspector {
+                        CentralPanel::default().show(ctx, |ui| app.note_properties(ui, 0));
+                    }
+                },
+            );
+        }
+        fn key(&mut self, key: Key) {
+            self.frame(
+                vec![Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                true,
+            );
+        }
+        /// Starts editing `status` as a click would, then focuses the field.
+        fn start(&mut self, original: &str) {
+            self.app.reader.property_edit = Some(PropertyEdit {
+                path: "N.md".into(),
+                key: "status".into(),
+                original: original.into(),
+                buffer: original.into(),
+                focus: true,
+                pass: self.ctx.cumulative_pass_nr(),
+                notice: None,
+            });
+            self.frame(vec![], true);
+            self.frame(vec![], true);
+        }
+        fn edit(&mut self) -> Option<&mut PropertyEdit> {
+            self.app.reader.property_edit.as_mut()
+        }
+        fn disk(&self) -> String {
+            std::fs::read_to_string(self.root.join("N.md")).unwrap()
+        }
+        fn set_draft(&mut self, value: &str) {
+            self.app
+                .edit_frontmatter("N.md", false, |s| {
+                    frontmatter::set_or_insert_scalar(s, "status", value)
+                })
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn escape_cancels_even_when_find_or_the_popup_would_take_it() {
+        for popup in [false, true] {
+            let mut s = Shell::new();
+            s.app.reader.find_open = !popup;
+            s.app.inspector_popup = popup;
+            s.start("todo");
+            s.frame(vec![Event::Text("X".into())], true);
+            let typed = s.edit().map(|e| e.buffer.clone()).unwrap();
+            assert_ne!(typed, "todo", "typing reached the field");
+            s.key(Key::Escape);
+            s.frame(vec![], true);
+            assert!(s.edit().is_none(), "popup {popup}");
+            // The edit took Escape; Find and the popup stay open.
+            assert_eq!(s.app.reader.find_open, !popup);
+            assert_eq!(s.app.inspector_popup, popup);
+            assert_eq!(s.app.author.draft_text("N.md"), None);
+            assert!(!s.app.author.dirty("N.md"));
+            assert_eq!(s.disk(), SOURCE);
+        }
+    }
+
+    #[test]
+    fn enter_commits_to_the_draft_only() {
+        let mut s = Shell::new();
+        s.app.reader.find_open = true;
+        s.start("todo");
+        s.frame(vec![Event::Text("X".into())], true);
+        let typed = s.edit().map(|e| e.buffer.clone()).unwrap();
+        s.key(Key::Enter);
+        assert!(s.edit().is_none());
+        assert_eq!(
+            s.app.author.draft_text("N.md"),
+            Some(SOURCE.replace("todo", &typed).as_str())
+        );
+        assert_eq!(s.disk(), SOURCE);
+    }
+
+    #[test]
+    fn a_hidden_inspector_drops_its_stale_edit() {
+        let mut s = Shell::new();
+        s.app.inspector_popup = true;
+        s.start("todo");
+        s.edit().unwrap().buffer = "typed".into();
+        // The popup closes for a while without the inspector being drawn.
+        s.app.inspector_popup = false;
+        s.frame(vec![], false);
+        s.frame(vec![], false);
+        s.app.inspector_popup = true;
+        s.frame(vec![], true);
+        assert!(s.edit().is_none());
+        assert_eq!(s.app.author.draft_text("N.md"), None);
+        assert_eq!(s.disk(), SOURCE);
+    }
+
+    #[test]
+    fn a_newer_value_is_never_overwritten_by_a_stale_edit() {
+        // Unchanged input commits nothing even after the shown value moved on.
+        let mut s = Shell::new();
+        s.start("todo");
+        s.set_draft("blocked");
+        s.frame(vec![], true);
+        s.key(Key::Enter);
+        assert!(s.edit().is_none());
+        assert_eq!(
+            s.app.author.draft_text("N.md"),
+            Some(SOURCE.replace("todo", "blocked").as_str())
+        );
+
+        // Changed input is refused with the typed text kept; a second Enter
+        // replaces the value the user has now been shown.
+        let mut s = Shell::new();
+        s.start("todo");
+        s.edit().unwrap().buffer = "done".into();
+        s.set_draft("blocked");
+        // An unrelated body edit in the same draft must survive.
+        s.app
+            .edit_frontmatter("N.md", false, |src| Ok(format!("{src}more\n")))
+            .unwrap();
+        let blocked = format!("{}more\n", SOURCE.replace("todo", "blocked"));
+        s.key(Key::Enter);
+        assert_eq!(s.app.author.draft_text("N.md"), Some(blocked.as_str()));
+        let edit = s.edit().expect("typed text is kept");
+        assert_eq!(edit.buffer, "done");
+        assert!(edit.notice.as_deref().unwrap().contains("blocked"));
+        s.frame(vec![], true);
+        s.key(Key::Enter);
+        assert!(s.edit().is_none());
+        assert_eq!(
+            s.app.author.draft_text("N.md"),
+            Some(format!("{}more\n", SOURCE.replace("todo", "done")).as_str())
+        );
+        assert_eq!(s.disk(), SOURCE);
+    }
+
+    #[test]
+    fn nested_rows_never_edit_the_top_level_field() {
+        let src = "---\nmeta:\n  status: inner\nstatus: outer\n---\n";
+        let cache = PropertyCache::build("N.md", Version::Draft(0, 0), true, src);
+        let rows: Vec<_> = cache
+            .rows
+            .iter()
+            .map(|(k, v, t)| (k.as_str(), v.as_str(), cache.target(*t)))
+            .collect();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[1].0, "status");
+        assert_eq!(rows[1].1, "inner");
+        assert_eq!(rows[1].2, Some(Err(frontmatter::NESTED)));
+        assert_eq!(rows[2].2, Some(Ok(("status", "outer"))));
+    }
 }

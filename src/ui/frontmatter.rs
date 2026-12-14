@@ -5,6 +5,11 @@
 //! span is known. Every other byte of the file (comments, order, spacing, line
 //! endings, an optional BOM and the body) is copied through unchanged. Anything
 //! that cannot be span-replaced safely is reported as read-only with a reason.
+//!
+//! The block opens with `---` and closes at the first `---` line, exactly as the
+//! index reads it (`parse::frontmatter`), so a write always targets the field
+//! that collections and the inspector show.
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 
 /// Fields Viro computes itself. Collections resolve these names before
@@ -33,12 +38,14 @@ pub(super) enum Quote {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Scalar {
-    /// Exact bytes replaced by an edit. For an empty value this starts right
-    /// after the colon and also covers any trailing spaces.
+    /// Exact bytes replaced by an edit. An empty value has a zero-length span
+    /// at the end of its line, so the separator bytes after the colon stay.
     pub span: Range<usize>,
     pub quote: Quote,
     /// The decoded value.
     pub text: String,
+    /// The value needs one space after the colon (`key:` with nothing after it).
+    pad: bool,
     empty: bool,
 }
 
@@ -52,6 +59,10 @@ pub(super) enum Kind {
 pub(super) struct Property {
     pub key: String,
     pub kind: Kind,
+    /// Byte offset of this property's `key:` line, its identity in the source.
+    pub line: usize,
+    /// The value as written after the colon, without surrounding blanks.
+    pub raw: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -68,39 +79,123 @@ pub(super) struct FrontmatterScan {
     close: usize,
     /// Line ending used by the file's first line.
     newline: &'static str,
-    /// Names that appear as nested (indented) keys.
-    nested: Vec<String>,
+    /// Names that appear as nested keys: indented, list items or flow maps.
+    nested: HashSet<String>,
+    /// First property index for each decoded key.
+    index: HashMap<String, usize>,
 }
+
+/// A property value as it was when an edit started or a lane action was offered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum Expected {
+    Absent,
+    Text(String),
+}
+
+/// What a Kanban lane sees for one note's lane property.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LaneField {
+    /// No top-level property with this name.
+    Absent,
+    /// A writable scalar holding this decoded text.
+    Text(String),
+    /// A value that is shown but never written or offered as a destination.
+    Other {
+        label: Option<String>,
+        reason: &'static str,
+    },
+}
+
+impl LaneField {
+    /// The value an action must still find before it may write.
+    pub(super) fn expected(&self) -> Result<Expected, &'static str> {
+        match self {
+            Self::Absent => Ok(Expected::Absent),
+            Self::Text(text) => Ok(Expected::Text(text.clone())),
+            Self::Other { reason, .. } => Err(reason),
+        }
+    }
+}
+
+/// Reported when a value no longer matches what the user started from.
+pub(super) const CHANGED: &str = "This property changed since you started editing.";
 
 impl FrontmatterScan {
     fn find(&self, key: &str) -> Option<&Property> {
-        self.properties.iter().find(|p| p.key == key)
+        self.index.get(key).map(|&i| &self.properties[i])
     }
 
-    /// The writable scalar for `key`, or the reason it cannot be written.
-    pub(super) fn writable(&self, key: &str) -> Result<&Scalar, &'static str> {
+    /// The property whose `key:` line starts at byte `line`.
+    pub(super) fn at_line(&self, line: usize) -> Option<usize> {
+        self.properties.binary_search_by_key(&line, |p| p.line).ok()
+    }
+
+    fn usable(&self) -> Result<(), &'static str> {
         if let Some(issue) = self.issue {
             return Err(issue);
         }
         if !self.present {
             return Err("This note has no frontmatter.");
         }
+        Ok(())
+    }
+
+    /// The writable scalar for `key`, or the reason it cannot be written.
+    pub(super) fn writable(&self, key: &str) -> Result<&Scalar, &'static str> {
+        self.usable()?;
         match self.find(key).map(|p| &p.kind) {
             Some(Kind::WritableScalar(s)) => Ok(s),
             Some(Kind::ReadOnly(reason)) => Err(reason),
-            None if self.nested.iter().any(|k| k == key) => Err(NESTED),
+            None if self.nested.contains(key) => Err(NESTED),
             None => Err("This property is not in the note's frontmatter."),
+        }
+    }
+
+    /// The writable scalar of property `i`, or the reason it cannot be written.
+    pub(super) fn writable_at(&self, i: usize) -> Result<&Scalar, &'static str> {
+        self.usable()?;
+        match self.properties.get(i).map(|p| &p.kind) {
+            Some(Kind::WritableScalar(s)) => Ok(s),
+            Some(Kind::ReadOnly(reason)) => Err(reason),
+            None => Err("This property is not in the note's frontmatter."),
+        }
+    }
+
+    /// The top-level lane property `key`, never a nested key of the same name.
+    pub(super) fn lane_field(&self, key: &str) -> LaneField {
+        let label = || {
+            self.find(key)
+                .map(|p| p.raw.clone())
+                .filter(|raw| !raw.is_empty())
+        };
+        if let Some(reason) = self.issue {
+            return LaneField::Other {
+                label: label(),
+                reason,
+            };
+        }
+        match self.find(key).map(|p| &p.kind) {
+            None => LaneField::Absent,
+            Some(Kind::WritableScalar(s)) => LaneField::Text(s.text.clone()),
+            Some(Kind::ReadOnly(reason)) => LaneField::Other {
+                label: label(),
+                reason,
+            },
         }
     }
 }
 
-const NESTED: &str = "Nested or multi-line values are edited in the Markdown source.";
+pub(super) const NESTED: &str = "Nested or multi-line values are edited in the Markdown source.";
 const LIST: &str = "Lists are edited in the Markdown source.";
 const COMMENT: &str = "Values with an inline comment are edited in the Markdown source.";
 const AMBIGUOUS: &str = "This value uses YAML syntax that can't be edited safely here.";
 // Later lines may belong to the string, so no line after it can be trusted.
 const UNCLOSED: &str =
     "A quoted value continues past its line, so this frontmatter is edited in the Markdown source.";
+const DOTS: &str =
+    "The frontmatter uses a `...` end marker, so it is edited in the Markdown source.";
+const ESCAPED_KEY: &str = "A property name uses escapes Viro can't read, so this frontmatter is edited in the Markdown source.";
+const DUPLICATE: &str = "This property is listed more than once in the frontmatter.";
 
 fn line_body(raw: &str) -> &str {
     let line = raw.strip_suffix('\n').unwrap_or(raw);
@@ -111,22 +206,27 @@ fn is_blank(c: char) -> bool {
     c == ' ' || c == '\t'
 }
 
-/// Reads a top-level `key:` and returns the decoded key, whether it is plain,
-/// and the byte index of the colon.
-fn split_key(line: &str) -> Option<(String, bool, usize)> {
+/// A decoded key, whether it was plain, and the byte index of its colon.
+type KeyAt = (String, bool, usize);
+
+/// Reads a `key:` at the start of `line`. `Err` marks a quoted key whose
+/// escapes cannot be decoded, so its identity is unknown.
+fn split_key(line: &str) -> Result<Option<KeyAt>, ()> {
     if let Some(quote) = line.chars().next().filter(|c| matches!(c, '"' | '\'')) {
-        let close = closing_quote(line, quote)?;
+        let Some(close) = closing_quote(line, quote) else {
+            return Ok(None);
+        };
         let rest = &line[close + 1..];
         if !rest.starts_with(':') || !rest[1..].chars().next().is_none_or(is_blank) {
-            return None;
+            return Ok(None);
         }
-        let key = decode(&line[1..close], quote).unwrap_or_else(|| line[1..close].to_owned());
-        return Some((key, false, close + 1));
+        let key = decode_key(&line[1..close], quote).ok_or(())?;
+        return Ok(Some((key, false, close + 1)));
     }
     let bytes = line.as_bytes();
     let colon = (0..bytes.len())
-        .find(|&i| bytes[i] == b':' && bytes.get(i + 1).is_none_or(|&b| b == b' ' || b == b'\t'))?;
-    Some((line[..colon].trim_end().to_owned(), true, colon))
+        .find(|&i| bytes[i] == b':' && bytes.get(i + 1).is_none_or(|&b| b == b' ' || b == b'\t'));
+    Ok(colon.map(|colon| (line[..colon].trim_end().to_owned(), true, colon)))
 }
 
 /// Byte index of the quote closing a scalar that opens at index 0.
@@ -146,8 +246,8 @@ fn closing_quote(s: &str, quote: char) -> Option<usize> {
     None
 }
 
-/// Decodes the inside of a quoted scalar. Only escapes that map to a single
-/// printable character are accepted.
+/// Decodes the inside of a quoted scalar value. Only escapes that map to a
+/// single printable character are accepted.
 fn decode(inner: &str, quote: char) -> Option<String> {
     if quote == '\'' {
         return Some(inner.replace("''", "'"));
@@ -167,6 +267,150 @@ fn decode(inner: &str, quote: char) -> Option<String> {
         }
     }
     Some(out)
+}
+
+fn hex_char(chars: &mut std::str::Chars, n: usize) -> Option<char> {
+    let digits: String = chars.by_ref().take(n).collect();
+    if digits.len() != n {
+        return None;
+    }
+    u32::from_str_radix(&digits, 16)
+        .ok()
+        .and_then(char::from_u32)
+}
+
+/// Decodes a quoted key with every YAML 1.2 double-quoted escape, so names
+/// that YAML treats as equal compare equal. `None` for an invalid escape.
+fn decode_key(inner: &str, quote: char) -> Option<String> {
+    if quote == '\'' {
+        return Some(inner.replace("''", "'"));
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        out.push(match chars.next()? {
+            '0' => '\0',
+            'a' => '\u{7}',
+            'b' => '\u{8}',
+            't' | '\t' => '\t',
+            'n' => '\n',
+            'v' => '\u{b}',
+            'f' => '\u{c}',
+            'r' => '\r',
+            'e' => '\u{1b}',
+            ' ' => ' ',
+            '"' => '"',
+            '/' => '/',
+            '\\' => '\\',
+            'N' => '\u{85}',
+            '_' => '\u{a0}',
+            'L' => '\u{2028}',
+            'P' => '\u{2029}',
+            'x' => hex_char(&mut chars, 2)?,
+            'u' => hex_char(&mut chars, 4)?,
+            'U' => hex_char(&mut chars, 8)?,
+            _ => return None,
+        });
+    }
+    Some(out)
+}
+
+fn flow_indicator(c: char) -> bool {
+    matches!(c, ',' | '{' | '}' | '[' | ']')
+}
+
+/// End of a plain scalar inside a flow collection.
+fn plain_end(rest: &str) -> usize {
+    let mut was_blank = false;
+    for (i, c) in rest.char_indices() {
+        let after = rest[i + c.len_utf8()..].chars().next();
+        if flow_indicator(c)
+            || (c == ':' && after.is_none_or(|n| is_blank(n) || flow_indicator(n)))
+            || (c == '#' && was_blank)
+        {
+            return i;
+        }
+        was_blank = is_blank(c);
+    }
+    rest.len()
+}
+
+/// Collects every key of a flow collection (`{a: 1}`, `[b: 2]`, `{c}`) that
+/// starts on this line. Over-approximates; `Err` for an undecodable quoted key.
+fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
+    let mut stack = Vec::new();
+    let mut token: Option<String> = None;
+    let mut rest = text;
+    let mut prev_blank = true;
+    while let Some(c) = rest.chars().next() {
+        match c {
+            '"' | '\'' => {
+                let Some(close) = closing_quote(rest, c) else {
+                    // The scalar continues on later, indented lines.
+                    return Ok(());
+                };
+                token = Some(decode_key(&rest[1..close], c).ok_or(())?);
+                rest = &rest[close + 1..];
+                prev_blank = false;
+                continue;
+            }
+            '#' if prev_blank => break,
+            ':' => {
+                if let Some(t) = token.take() {
+                    nested.insert(t);
+                }
+            }
+            '{' | '[' => {
+                stack.push(c);
+                token = None;
+            }
+            '}' | ']' | ',' => {
+                if let Some(t) = token.take().filter(|_| stack.last() == Some(&'{')) {
+                    nested.insert(t);
+                }
+                if c != ',' {
+                    stack.pop();
+                }
+            }
+            ' ' | '\t' => {}
+            _ => {
+                let end = plain_end(rest);
+                token = Some(rest[..end].trim_end_matches(is_blank).to_owned());
+                rest = &rest[end..];
+                prev_blank = false;
+                continue;
+            }
+        }
+        prev_blank = is_blank(c);
+        rest = &rest[c.len_utf8()..];
+    }
+    Ok(())
+}
+
+/// Records the key names a nested or list line defines.
+fn nested_keys(mut text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
+    loop {
+        text = text.trim_start_matches(is_blank);
+        match text.strip_prefix('-') {
+            Some(r) if r.is_empty() || r.starts_with(is_blank) => text = r,
+            _ => break,
+        }
+    }
+    if text.starts_with(['{', '[']) {
+        return flow_keys(text, nested);
+    }
+    if let Some((key, _, colon)) = split_key(text)? {
+        nested.insert(key);
+        let rest = text[colon + 1..].trim_start_matches(is_blank);
+        if rest.starts_with(['{', '[']) {
+            flow_keys(rest, nested)?;
+        }
+    }
+    Ok(())
 }
 
 fn starts_with_indicator(s: &str) -> bool {
@@ -192,10 +436,12 @@ fn classify(line: &str, base: usize, after: usize) -> Kind {
     let value = rest[lead..].trim_end_matches(is_blank);
     let start = base + after + lead;
     if value.is_empty() {
+        let end = base + line.len();
         return Kind::WritableScalar(Scalar {
-            span: base + after..base + line.len(),
+            span: end..end,
             quote: Quote::Plain,
             text: String::new(),
+            pad: rest.is_empty(),
             empty: true,
         });
     }
@@ -230,6 +476,7 @@ fn classify(line: &str, base: usize, after: usize) -> Kind {
                     Quote::Single
                 },
                 text,
+                pad: false,
                 empty: false,
             });
         }
@@ -245,6 +492,7 @@ fn classify(line: &str, base: usize, after: usize) -> Kind {
         span: start..start + value.len(),
         quote: Quote::Plain,
         text: value.to_owned(),
+        pad: false,
         empty: false,
     })
 }
@@ -263,8 +511,8 @@ fn mark(scan: &mut FrontmatterScan, current: Option<usize>, reason: &'static str
     }
 }
 
-/// Inspects a document's frontmatter without changing it. Accepts an optional
-/// UTF-8 BOM and LF or CRLF line endings; the block closes with `---` or `...`.
+/// Inspects a document's frontmatter without changing it, in time linear in
+/// its size. Accepts an optional UTF-8 BOM and LF or CRLF line endings.
 pub(super) fn inspect(source: &str) -> FrontmatterScan {
     let start = if source.starts_with('\u{feff}') { 3 } else { 0 };
     let rest = &source[start..];
@@ -298,24 +546,26 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
         let line = line_body(&source[pos..end]);
         let base = pos;
         pos = end;
-        if matches!(line.trim_end(), "---" | "...") {
+        let fence = line.trim_end();
+        if fence == "---" {
             close = Some(base);
             break;
+        }
+        if fence == "..." {
+            // The index keeps reading until `---`, so a write could disagree.
+            scan.issue.get_or_insert(DOTS);
+            continue;
         }
         let trimmed = line.trim_start_matches(is_blank);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if line.starts_with(is_blank) {
-            let item = trimmed.strip_prefix("- ").unwrap_or(trimmed);
-            if let Some((key, _, _)) = split_key(item) {
-                scan.nested.push(key);
+        let indented = line.starts_with(is_blank);
+        if indented || line == "-" || line.starts_with("- ") || line.starts_with("-\t") {
+            if nested_keys(line, &mut scan.nested).is_err() {
+                scan.issue.get_or_insert(ESCAPED_KEY);
             }
-            mark(&mut scan, current, NESTED);
-            continue;
-        }
-        if line == "-" || line.starts_with("- ") || line.starts_with("-\t") {
-            mark(&mut scan, current, LIST);
+            mark(&mut scan, current, if indented { NESTED } else { LIST });
             continue;
         }
         if line.starts_with('?') {
@@ -323,12 +573,24 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
                 .get_or_insert("Complex YAML keys are edited in the Markdown source.");
             continue;
         }
-        let Some((key, plain, colon)) = split_key(line) else {
-            scan.issue
-                .get_or_insert("A frontmatter line is not a simple `key: value` pair.");
-            current = None;
-            continue;
+        let (key, plain, colon) = match split_key(line) {
+            Ok(Some(found)) => found,
+            Ok(None) => {
+                scan.issue
+                    .get_or_insert("A frontmatter line is not a simple `key: value` pair.");
+                current = None;
+                continue;
+            }
+            Err(()) => {
+                scan.issue.get_or_insert(ESCAPED_KEY);
+                current = None;
+                continue;
+            }
         };
+        let value = line[colon + 1..].trim_matches(is_blank);
+        if value.starts_with(['{', '[']) && flow_keys(value, &mut scan.nested).is_err() {
+            scan.issue.get_or_insert(ESCAPED_KEY);
+        }
         let kind = if key == "<<" {
             Kind::ReadOnly("Merge keys are edited in the Markdown source.")
         } else if !plain {
@@ -344,7 +606,12 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
             scan.issue.get_or_insert(UNCLOSED);
         }
         current = Some(scan.properties.len());
-        scan.properties.push(Property { key, kind });
+        scan.properties.push(Property {
+            key,
+            kind,
+            line: base,
+            raw: value.to_owned(),
+        });
     }
     match close {
         Some(at) => scan.close = at,
@@ -353,17 +620,56 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
             scan.close = source.len();
         }
     }
-    let duplicated: Vec<bool> = scan
-        .properties
-        .iter()
-        .map(|p| scan.properties.iter().filter(|q| q.key == p.key).count() > 1)
-        .collect();
-    for (p, dup) in scan.properties.iter_mut().zip(duplicated) {
-        if dup {
-            p.kind = Kind::ReadOnly("This property is listed more than once in the frontmatter.");
+    let mut counts: HashMap<String, (usize, usize)> = HashMap::new();
+    for (i, p) in scan.properties.iter().enumerate() {
+        counts.entry(p.key.clone()).or_insert((i, 0)).1 += 1;
+    }
+    for p in &mut scan.properties {
+        if counts[&p.key].1 > 1 {
+            p.kind = Kind::ReadOnly(DUPLICATE);
         }
     }
+    scan.index = counts.into_iter().map(|(k, (i, _))| (k, i)).collect();
     scan
+}
+
+/// A plain scalar YAML resolves to something other than text in a common schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Implicit {
+    Null,
+    Bool,
+    Number,
+    Date,
+}
+
+/// Conservatively recognizes plain scalars that YAML 1.1 or 1.2 core schemas
+/// read as null, a boolean, a number or a timestamp. Over-matching only quotes.
+fn implicit(value: &str) -> Option<Implicit> {
+    let lower = value.to_ascii_lowercase();
+    if matches!(lower.as_str(), "~" | "null") {
+        return Some(Implicit::Null);
+    }
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
+    ) {
+        return Some(Implicit::Bool);
+    }
+    let b = lower.as_bytes();
+    if b.len() >= 8 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' {
+        return Some(Implicit::Date);
+    }
+    let digits = lower.trim_start_matches(['+', '-']);
+    if matches!(digits, ".inf" | ".nan") {
+        return Some(Implicit::Number);
+    }
+    let numeric_start = digits.starts_with(|c: char| c.is_ascii_digit())
+        || (digits.starts_with('.') && digits[1..].starts_with(|c: char| c.is_ascii_digit()));
+    (numeric_start
+        && digits
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '+' | '-')))
+    .then_some(Implicit::Number)
 }
 
 fn needs_quotes(value: &str) -> bool {
@@ -374,7 +680,10 @@ fn needs_quotes(value: &str) -> bool {
         || has_comment(value)
 }
 
-fn encode(value: &str, quote: Quote) -> Result<String, &'static str> {
+/// Encodes `value` as text. A plain value that YAML would type is quoted,
+/// unless it replaces a plain value of the same type (`keep`), such as a
+/// number edited to another number.
+fn encode(value: &str, quote: Quote, keep: Option<Implicit>) -> Result<String, &'static str> {
     if value
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}'))
@@ -384,36 +693,92 @@ fn encode(value: &str, quote: Quote) -> Result<String, &'static str> {
     Ok(match quote {
         Quote::Double => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
         Quote::Single => format!("'{}'", value.replace('\'', "''")),
-        Quote::Plain if needs_quotes(value) => encode(value, Quote::Single)?,
+        Quote::Plain if needs_quotes(value) || implicit(value).is_some_and(|t| Some(t) != keep) => {
+            encode(value, Quote::Single, None)?
+        }
         Quote::Plain => value.to_owned(),
     })
 }
 
-/// Re-reads an edited document and confirms the property now holds `value`.
-fn verified(out: String, key: &str, value: &str) -> Result<String, &'static str> {
+/// Re-reads an edited document and confirms the property now holds `value`
+/// with the intended type.
+fn verified(
+    out: String,
+    key: &str,
+    value: &str,
+    keep: Option<Implicit>,
+) -> Result<String, &'static str> {
     match inspect(&out).writable(key) {
-        Ok(s) if s.text == value => Ok(out),
+        Ok(s)
+            if s.text == value
+                && (s.quote != Quote::Plain
+                    || implicit(&s.text).is_none_or(|t| Some(t) == keep)) =>
+        {
+            Ok(out)
+        }
         _ => Err("Viro could not write this value safely."),
     }
 }
 
+fn replace_in(
+    scan: &FrontmatterScan,
+    source: &str,
+    key: &str,
+    new_value: &str,
+) -> Result<String, &'static str> {
+    let scalar = scan.writable(key)?;
+    let keep = (scalar.quote == Quote::Plain && !scalar.empty)
+        .then(|| implicit(&scalar.text))
+        .flatten();
+    let encoded = encode(new_value, scalar.quote, keep)?;
+    let mut out = String::with_capacity(source.len() + encoded.len() + 1);
+    out.push_str(&source[..scalar.span.start]);
+    if scalar.pad {
+        out.push(' ');
+    }
+    out.push_str(&encoded);
+    out.push_str(&source[scalar.span.end..]);
+    verified(out, key, new_value, keep)
+}
+
+fn insert_in(
+    scan: &FrontmatterScan,
+    source: &str,
+    key: &str,
+    new_value: &str,
+) -> Result<String, &'static str> {
+    if let Some(issue) = scan.issue {
+        return Err(issue);
+    }
+    if scan.nested.contains(key) {
+        return Err(NESTED);
+    }
+    if !is_writable_lane_key(key) {
+        return Err("This property name can't be written safely.");
+    }
+    let encoded = encode(new_value, Quote::Plain, None)?;
+    let nl = scan.newline;
+    let at = if scan.present { scan.close } else { scan.start };
+    let line = if scan.present {
+        format!("{key}: {encoded}{nl}")
+    } else {
+        format!("---{nl}{key}: {encoded}{nl}---{nl}{nl}")
+    };
+    let mut out = String::with_capacity(source.len() + line.len());
+    out.push_str(&source[..at]);
+    out.push_str(&line);
+    out.push_str(&source[at..]);
+    verified(out, key, new_value, None)
+}
+
 /// Replaces only the value bytes of an existing writable scalar.
+#[cfg(test)]
 pub(super) fn replace_scalar(
     source: &str,
     key: &str,
     new_value: &str,
 ) -> Result<String, &'static str> {
-    let scan = inspect(source);
-    let scalar = scan.writable(key)?;
-    let encoded = encode(new_value, scalar.quote)?;
-    let mut out = String::with_capacity(source.len() + encoded.len() + 1);
-    out.push_str(&source[..scalar.span.start]);
-    if scalar.empty {
-        out.push(' ');
-    }
-    out.push_str(&encoded);
-    out.push_str(&source[scalar.span.end..]);
-    verified(out, key, new_value)
+    replace_in(&inspect(source), source, key, new_value)
 }
 
 /// Updates a writable scalar, or adds `key: value` as the last frontmatter line,
@@ -427,25 +792,36 @@ pub(super) fn set_or_insert_scalar(
     if let Some(issue) = scan.issue {
         return Err(issue);
     }
-    if scan.present && (scan.find(key).is_some() || scan.nested.iter().any(|k| k == key)) {
-        return replace_scalar(source, key, new_value);
+    if scan.present && scan.find(key).is_some() {
+        return replace_in(&scan, source, key, new_value);
     }
-    if !is_writable_lane_key(key) {
-        return Err("This property name can't be written safely.");
+    insert_in(&scan, source, key, new_value)
+}
+
+/// Like [`set_or_insert_scalar`], but only while the top-level property still
+/// holds `expected`. Anything else is a conflict and nothing is written.
+pub(super) fn set_expected(
+    source: &str,
+    key: &str,
+    expected: &Expected,
+    new_value: &str,
+) -> Result<String, &'static str> {
+    let scan = inspect(source);
+    if let Some(issue) = scan.issue {
+        return Err(issue);
     }
-    let encoded = encode(new_value, Quote::Plain)?;
-    let nl = scan.newline;
-    let at = if scan.present { scan.close } else { scan.start };
-    let line = if scan.present {
-        format!("{key}: {encoded}{nl}")
-    } else {
-        format!("---{nl}{key}: {encoded}{nl}---{nl}{nl}")
+    let current = match scan.find(key).filter(|_| scan.present) {
+        Some(_) => Expected::Text(scan.writable(key)?.text.clone()),
+        None => Expected::Absent,
     };
-    let mut out = String::with_capacity(source.len() + line.len());
-    out.push_str(&source[..at]);
-    out.push_str(&line);
-    out.push_str(&source[at..]);
-    verified(out, key, new_value)
+    if current != *expected {
+        return Err(CHANGED);
+    }
+    match current {
+        Expected::Text(text) if text == new_value => Ok(source.to_owned()),
+        Expected::Text(_) => replace_in(&scan, source, key, new_value),
+        Expected::Absent => insert_in(&scan, source, key, new_value),
+    }
 }
 
 /// Whether `key` can be added to frontmatter as a plain YAML property name.
@@ -492,10 +868,18 @@ mod tests {
     }
 
     #[test]
-    fn lf_and_dot_terminated_frontmatter() {
-        let src = "---\nstatus: todo\n...\nbody";
-        let out = replace_scalar(src, "status", "done").unwrap();
-        assert_eq!(out, "---\nstatus: done\n...\nbody");
+    fn dot_end_marker_is_refused_because_the_index_reads_past_it() {
+        for src in [
+            "---\nstatus: todo\n...\nbody",
+            "---\nstatus: todo\n...\nbody\n---\nmore",
+        ] {
+            assert!(inspect(src).issue.is_some(), "{src:?}");
+            assert!(replace_scalar(src, "status", "done").is_err());
+            assert!(set_or_insert_scalar(src, "status", "done").is_err());
+            // The reader never ends the block at `...`.
+            let read = crate::parse::frontmatter(src).map(|(front, _)| front);
+            assert!(read.is_none_or(|front| front.contains("...")), "{src:?}");
+        }
     }
 
     #[test]
@@ -527,10 +911,100 @@ mod tests {
             ("it's", "k: it's"),
             ("ends:", "k: 'ends:'"),
             ("", "k: ''"),
+            ("v2 draft", "k: v2 draft"),
         ] {
             let out = replace_scalar(src, "k", value).unwrap();
             assert_eq!(out, format!("---\n{expected}\n---\n"), "{value:?}");
             assert_eq!(writable(&out, "k").text, value);
+        }
+    }
+
+    /// Literals that YAML 1.1 (PyYAML, js-yaml legacy) or the 1.2 core schema
+    /// resolve to null, bool, int, float or timestamp instead of a string.
+    const TYPED: [&str; 28] = [
+        "true",
+        "True",
+        "FALSE",
+        "null",
+        "Null",
+        "~",
+        "yes",
+        "No",
+        "on",
+        "OFF",
+        "y",
+        "N",
+        "0",
+        "-17",
+        "+3",
+        "1e3",
+        "6.02e+23",
+        "0x1F",
+        "0o17",
+        "0b101",
+        "1_000",
+        "3.14",
+        ".5",
+        "-.inf",
+        ".NaN",
+        "1:20",
+        "2026-01-01",
+        "2026-01-01 10:00:00",
+    ];
+
+    #[test]
+    fn text_that_yaml_would_type_is_quoted_when_written() {
+        for value in TYPED {
+            let quoted = format!("'{value}'");
+            // Inserted into an absent field or a new block.
+            let out = set_or_insert_scalar("---\na: b\n---\n", "status", value).unwrap();
+            assert_eq!(
+                out,
+                format!("---\na: b\nstatus: {quoted}\n---\n"),
+                "{value}"
+            );
+            let out = set_or_insert_scalar("# N\n", "status", value).unwrap();
+            assert_eq!(
+                out,
+                format!("---\nstatus: {quoted}\n---\n\n# N\n"),
+                "{value}"
+            );
+            // Replacing plain text or an empty field keeps it text.
+            for src in ["---\nstatus: todo\n---\n", "---\nstatus:\n---\n"] {
+                let out = replace_scalar(src, "status", value).unwrap();
+                assert_eq!(out, format!("---\nstatus: {quoted}\n---\n"), "{value}");
+                assert_eq!(writable(&out, "status").quote, Quote::Single);
+            }
+            // A quoted lane value moved to a plain field stays quoted text.
+            let out = set_expected(
+                "---\nstatus: todo\n---\n",
+                "status",
+                &Expected::Text("todo".into()),
+                value,
+            )
+            .unwrap();
+            assert_eq!(out, format!("---\nstatus: {quoted}\n---\n"), "{value}");
+        }
+    }
+
+    #[test]
+    fn typed_plain_values_keep_their_type_when_edited_to_the_same_type() {
+        for (src, value, expected) in [
+            ("---\nn: 3\n---\n", "5", "n: 5"),
+            ("---\nn: 3\n---\n", "2.5", "n: 2.5"),
+            ("---\nn: 3\n---\n", "five", "n: five"),
+            ("---\nn: 3\n---\n", "true", "n: 'true'"),
+            ("---\nflag: true\n---\n", "false", "flag: false"),
+            ("---\nflag: true\n---\n", "null", "flag: 'null'"),
+            (
+                "---\ndue: 2026-01-01\n---\n",
+                "2026-02-01",
+                "due: 2026-02-01",
+            ),
+            ("---\ns: '3'\n---\n", "4", "s: '4'"),
+        ] {
+            let out = replace_scalar(src, src[4..].split(':').next().unwrap(), value).unwrap();
+            assert_eq!(out, format!("---\n{expected}\n---\n"), "{src:?} -> {value}");
         }
     }
 
@@ -544,15 +1018,24 @@ mod tests {
     }
 
     #[test]
-    fn empty_values_are_writable_and_gain_one_space() {
-        let src = "---\nstatus:\nnext:   \n---\n";
+    fn empty_values_keep_their_separator_bytes() {
+        let src = "---\nstatus:\nnext:   \t  \nlast: \n---\n";
         assert_eq!(
             replace_scalar(src, "status", "todo").unwrap(),
-            "---\nstatus: todo\nnext:   \n---\n"
+            "---\nstatus: todo\nnext:   \t  \nlast: \n---\n"
         );
         assert_eq!(
             replace_scalar(src, "next", "x").unwrap(),
-            "---\nstatus:\nnext: x\n---\n"
+            "---\nstatus:\nnext:   \t  x\nlast: \n---\n"
+        );
+        assert_eq!(
+            replace_scalar(src, "last", "w").unwrap(),
+            "---\nstatus:\nnext:   \t  \nlast: w\n---\n"
+        );
+        let crlf = "---\r\nnext: \t\r\n---\r\n";
+        assert_eq!(
+            replace_scalar(crlf, "next", "z").unwrap(),
+            "---\r\nnext: \tz\r\n---\r\n"
         );
     }
 
@@ -591,9 +1074,89 @@ mod tests {
 
     #[test]
     fn nested_keys_are_never_shadowed_by_a_new_top_level_key() {
-        let src = "---\nmeta:\n  status: todo\n---\n";
-        assert_eq!(reason(src, "status"), NESTED);
-        assert!(set_or_insert_scalar(src, "status", "done").is_err());
+        for src in [
+            "---\nmeta:\n  status: todo\n---\n",
+            "---\nmeta: {status: inner}\n---\n",
+            "---\nmeta: {a: 1, status}\n---\n",
+            "---\nmeta: [{x: 1}, {status: inner}]\n---\n",
+            "---\nmeta: {\"st\\u0061tus\": inner}\n---\n",
+            "---\nitems:\n- status: inner\n---\n",
+            "---\nitems:\n- - status: inner\n---\n",
+            "---\nitems:\n- {status: inner}\n---\n",
+            "---\nmeta:\n  - status: inner\n---\n",
+        ] {
+            let scan = inspect(src);
+            assert!(scan.issue.is_none(), "{src:?}");
+            assert_eq!(scan.writable("status"), Err(NESTED), "{src:?}");
+            assert_eq!(scan.lane_field("status"), LaneField::Absent, "{src:?}");
+            assert!(
+                set_or_insert_scalar(src, "status", "done").is_err(),
+                "{src:?}"
+            );
+            assert!(
+                set_expected(src, "status", &Expected::Absent, "done").is_err(),
+                "{src:?}"
+            );
+        }
+        // Ordinary lists and maps without the name still allow insertion.
+        for src in [
+            "---\ntags: [a, b]\n---\n",
+            "---\nmeta: {owner: me}\n---\n",
+            "---\nlinks:\n- http://x\n---\n",
+        ] {
+            assert!(
+                set_or_insert_scalar(src, "status", "done").is_ok(),
+                "{src:?}"
+            );
+        }
+    }
+
+    /// Every spelling YAML decodes to `status`, in both orders and positions.
+    #[test]
+    fn escaped_key_spellings_are_one_key_for_absence_and_duplicates() {
+        let spellings = [
+            "\"st\\u0061tus\"",
+            "\"\\x73tatus\"",
+            "\"stat\\U00000075s\"",
+            "'status'",
+            "\"status\"",
+        ];
+        for spelling in spellings {
+            let only = format!("---\n{spelling}: old\n---\n");
+            let scan = inspect(&only);
+            assert!(scan.issue.is_none(), "{spelling}");
+            assert_eq!(scan.properties[0].key, "status", "{spelling}");
+            assert!(
+                set_or_insert_scalar(&only, "status", "new").is_err(),
+                "{spelling}"
+            );
+            assert!(
+                set_expected(&only, "status", &Expected::Absent, "new").is_err(),
+                "{spelling}"
+            );
+            for both in [
+                format!("---\n{spelling}: old\nstatus: plain\n---\n"),
+                format!("---\nstatus: plain\n{spelling}: old\n---\n"),
+            ] {
+                assert_eq!(reason(&both, "status"), DUPLICATE, "{both:?}");
+                assert!(replace_scalar(&both, "status", "x").is_err(), "{both:?}");
+                assert!(
+                    set_or_insert_scalar(&both, "status", "x").is_err(),
+                    "{both:?}"
+                );
+            }
+        }
+        // Names that cannot be decoded make absence unprovable: refuse writes.
+        for src in [
+            "---\n\"st\\qatus\": old\nother: x\n---\n",
+            "---\n\"st\\u00\": old\nother: x\n---\n",
+            "---\nmeta:\n  \"\\q\": 1\nother: x\n---\n",
+            "---\nmeta: {\"\\q\": 1}\nother: x\n---\n",
+        ] {
+            assert_eq!(inspect(src).issue, Some(ESCAPED_KEY), "{src:?}");
+            assert!(set_or_insert_scalar(src, "status", "x").is_err(), "{src:?}");
+            assert!(replace_scalar(src, "other", "y").is_err(), "{src:?}");
+        }
     }
 
     #[test]
@@ -640,8 +1203,71 @@ mod tests {
         );
         assert_eq!(
             set_or_insert_scalar("# Note\n", "due date", "2026-01-01").unwrap(),
-            "---\ndue date: 2026-01-01\n---\n\n# Note\n"
+            "---\ndue date: '2026-01-01'\n---\n\n# Note\n"
         );
+    }
+
+    #[test]
+    fn expected_values_guard_every_write() {
+        let src = "---\nstatus: todo\nother: x\n---\nbody";
+        let todo = Expected::Text("todo".into());
+        assert_eq!(
+            set_expected(src, "status", &todo, "done").unwrap(),
+            "---\nstatus: done\nother: x\n---\nbody"
+        );
+        // Unchanged values write nothing at all.
+        assert_eq!(set_expected(src, "status", &todo, "todo").unwrap(), src);
+        // Newer values, removals and insertions by someone else are conflicts.
+        let newer = src.replace("todo", "blocked");
+        assert_eq!(set_expected(&newer, "status", &todo, "done"), Err(CHANGED));
+        let removed = "---\nother: x\n---\nbody";
+        assert_eq!(set_expected(removed, "status", &todo, "done"), Err(CHANGED));
+        assert_eq!(
+            set_expected(src, "status", &Expected::Absent, "done"),
+            Err(CHANGED)
+        );
+        assert_eq!(
+            set_expected(removed, "status", &Expected::Absent, "done").unwrap(),
+            "---\nother: x\nstatus: done\n---\nbody"
+        );
+        // An empty field is not an absent one.
+        let empty = "---\nstatus:\n---\n";
+        assert_eq!(
+            set_expected(empty, "status", &Expected::Absent, "x"),
+            Err(CHANGED)
+        );
+        assert_eq!(
+            set_expected(empty, "status", &Expected::Text(String::new()), "x").unwrap(),
+            "---\nstatus: x\n---\n"
+        );
+    }
+
+    #[test]
+    fn lane_fields_decode_scalars_and_never_offer_complex_values() {
+        let field = |src: &str| inspect(src).lane_field("status");
+        assert_eq!(
+            field("---\nstatus: 'don''t'\n---\n"),
+            LaneField::Text("don't".into())
+        );
+        assert_eq!(
+            field("---\nstatus: \"a\\\"b\"\n---\n"),
+            LaneField::Text("a\"b".into())
+        );
+        assert_eq!(field("# none\n"), LaneField::Absent);
+        assert_eq!(
+            field("---\nmeta:\n  status: inner\nstatus: outer\n---\n"),
+            LaneField::Text("outer".into())
+        );
+        for (src, label) in [
+            ("---\nstatus: todo # later\n---\n", "todo # later"),
+            ("---\nstatus: [a, b]\n---\n", "[a, b]"),
+        ] {
+            match field(src) {
+                LaneField::Other { label: Some(l), .. } => assert_eq!(l, label),
+                other => panic!("{src:?} gave {other:?}"),
+            }
+            assert!(field(src).expected().is_err());
+        }
     }
 
     #[test]
@@ -666,6 +1292,41 @@ mod tests {
         assert_eq!(
             replace_scalar(src, "été", "naïve").unwrap(),
             "---\nété: naïve\nnext: ok\n---\nbody"
+        );
+    }
+
+    #[test]
+    fn identity_is_the_key_line_offset() {
+        let src = "---\nmeta:\n  status: inner\nstatus: outer\n---\n";
+        let scan = inspect(src);
+        let outer = src.find("status: outer").unwrap();
+        let i = scan.at_line(outer).unwrap();
+        assert_eq!(scan.writable_at(i).unwrap().text, "outer");
+        assert_eq!(scan.at_line(src.find("  status").unwrap()), None);
+    }
+
+    /// Duplicate detection and lookups are linear: tens of thousands of keys,
+    /// half of them duplicated, scan far faster than a quadratic pass could.
+    #[test]
+    fn large_frontmatter_scans_in_linear_time() {
+        let scan_time = |n: usize| {
+            let mut src = String::from("---\n");
+            for k in 0..n {
+                src.push_str(&format!("key{k}: v\nkey{k}: w\n"));
+            }
+            src.push_str("---\n");
+            let started = std::time::Instant::now();
+            let scan = inspect(&src);
+            for k in (0..n).step_by(7) {
+                assert_eq!(scan.writable(&format!("key{k}")), Err(DUPLICATE));
+            }
+            (started.elapsed(), scan.properties.len())
+        };
+        let (elapsed, count) = scan_time(12_000);
+        assert_eq!(count, 24_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "24k properties took {elapsed:?}"
         );
     }
 }
