@@ -616,6 +616,18 @@ impl eframe::App for App {
         [0.; 4]
     }
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
+        // Keep editing, workspace switches and partial watcher snapshots out
+        // of the session until all writes (or rollback) have finished.
+        if self.rename.as_ref().is_some_and(refactor::Review::applying) {
+            if ctx.input(|i| i.viewport().close_requested()) {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+            }
+            let _scope = self.apply_appearance(ctx);
+            chrome::ground(ctx);
+            self.rename_dialog(ctx);
+            chrome::outline(ctx);
+            return;
+        }
         let had_input = ctx.input(|i| {
             !i.events.is_empty()
                 || i.pointer.any_down()

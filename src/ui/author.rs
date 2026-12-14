@@ -590,7 +590,7 @@ impl Desk {
         self.store.as_ref()
     }
 
-    pub(super) fn protected_copies(&self) -> impl Iterator<Item = (&str, &str)> {
+    pub(super) fn protected_copies(&self) -> impl Iterator<Item = (&str, &str, u64)> {
         self.docs
             .iter()
             .filter(|(_, d)| {
@@ -601,21 +601,29 @@ impl Desk {
                     || !d.journal_error.is_empty()
                     || d.review.is_some()
             })
-            .map(|(path, d)| (path.as_str(), d.text.as_str()))
+            .map(|(path, d)| (path.as_str(), d.text.as_str(), d.revision))
     }
 
-    pub(super) fn batch_committed(&mut self, from: &str, to: &str, paths: &[String]) {
+    pub(super) fn reload_batch(&mut self, movement: Option<(&str, &str)>, paths: &[String]) {
         self.clear_jump();
         let Some(store) = &self.store else { return };
         for path in paths {
-            let old = if path == to { from } else { path };
-            if let Some(doc) = self.docs.remove(old) {
-                if let Ok(snapshot) = store.load(path) {
-                    let mut next = Copy::new(snapshot);
-                    next.mode = doc.mode;
-                    next.focus = false;
-                    self.docs.insert(path.clone(), next);
+            let old = movement
+                .filter(|(_, to)| path == to)
+                .map_or(path.as_str(), |(from, _)| from);
+            if let Some(mut doc) = self.docs.remove(old) {
+                match store.load(path) {
+                    Ok(snapshot) => {
+                        let mode = doc.mode;
+                        doc = Copy::new(snapshot);
+                        doc.mode = mode;
+                        doc.focus = false;
+                    }
+                    Err(e) => {
+                        doc.error = format!("Could not reload {path}. Review before editing. {e}")
+                    }
                 }
+                self.docs.insert(path.clone(), doc);
             }
         }
     }
@@ -715,6 +723,12 @@ impl Desk {
                     "{count} unreadable recovery files were preserved; affected notes are blocked from editing (first: {first})."
                 )
             };
+        }
+        if let Some(warning) = recovered.batch_warning {
+            if !desk.warning.is_empty() {
+                desk.warning.push(' ');
+            }
+            desk.warning.push_str(&warning);
         }
         desk.store = Some(Arc::new(store));
         desk
@@ -1727,6 +1741,26 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let store = Arc::new(Store::at(&root, &dir.0).unwrap());
         (dir, store)
+    }
+
+    #[test]
+    fn batch_reloads_open_referrers_and_preserves_unreadable_copies() {
+        let (dir, store) = store();
+        let mut desk = Desk {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let path = "Ref.md";
+        let snapshot = store.create(path, "[[Old]]").unwrap();
+        desk.docs.insert(path.into(), Copy::new(snapshot));
+        fs::write(dir.0.join("space").join(path), "[[New]]").unwrap();
+        desk.reload_batch(Some(("Old.md", "New.md")), &[path.into()]);
+        assert_eq!(desk.docs[path].text, "[[New]]");
+        assert_eq!(*desk.docs[path].base, store.load(path).unwrap());
+        fs::remove_file(dir.0.join("space").join(path)).unwrap();
+        desk.reload_batch(None, &[path.into()]);
+        assert_eq!(desk.docs[path].text, "[[New]]");
+        assert!(!desk.docs[path].error.is_empty());
     }
 
     #[test]

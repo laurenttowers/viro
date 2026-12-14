@@ -9,11 +9,46 @@ pub struct LinkSpan {
 }
 
 pub fn editable_links(source: &str) -> Vec<LinkSpan> {
+    move_links(source).0
+}
+
+/// Also report destinations whose original spelling isn't safe to splice
+/// (reference definitions and HTML attributes) for rename impact review.
+pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
     use pulldown_cmark::{Event, Parser, Tag};
+    use std::sync::LazyLock;
+    static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r#"(?i)\s(?:href|src)\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))"#)
+            .expect("HTML link attribute pattern")
+    });
+    let parser = Parser::new(source);
+    let mut manual = Vec::new();
+    let mut report = |offset, dest: &str| {
+        let raw = dest.split('#').next().unwrap_or_default().trim();
+        if !raw.is_empty() && !raw.contains(':') && !raw.starts_with("//") {
+            manual.push(super::Reference {
+                offset,
+                wiki: false,
+                target: percent_decode_str(raw).decode_utf8_lossy().into_owned(),
+            });
+        }
+    };
+    for (_, def) in parser.reference_definitions().iter() {
+        report(def.span.start, &def.dest);
+    }
     // Mask code before scanning so comment markers inside multiline code
     // cannot absorb subsequent prose. Keep every original byte offset.
     let mut masked = std::borrow::Cow::Borrowed(source);
-    for (event, range) in Parser::new(source).into_offset_iter() {
+    for (event, range) in parser.into_offset_iter() {
+        if let Event::Html(html) | Event::InlineHtml(html) = &event {
+            if !html.trim_start().starts_with("<!--") {
+                for cap in ATTR.captures_iter(html) {
+                    if let Some(dest) = cap.iter().skip(1).flatten().next() {
+                        report(range.start + dest.start(), dest.as_str());
+                    }
+                }
+            }
+        }
         if matches!(event, Event::Code(_) | Event::Start(Tag::CodeBlock(_))) {
             let blank: String = source[range.clone()]
                 .bytes()
@@ -39,7 +74,8 @@ pub fn editable_links(source: &str) -> Vec<LinkSpan> {
         );
         base += line.len();
     }
-    links
+    manual.sort_unstable_by_key(|r| r.offset);
+    (links, manual)
 }
 
 pub fn line(
@@ -253,6 +289,15 @@ mod tests {
         for l in links {
             assert_eq!(text.as_bytes()[l.reference.offset], b'[');
         }
+    }
+
+    #[test]
+    fn nested_fences_and_indented_blocks_are_not_move_targets() {
+        let source =
+            "> ~~~\n> [[quoted]]\n> ~~~\n\n- item\n\n  ~~~\n  [[fenced]]\n  ~~~\n\n      [[indented]]\n\n[[yes]]";
+        let links = editable_links(source);
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].reference.target, "yes");
     }
 
     #[test]

@@ -154,6 +154,15 @@ impl Default for Board {
     }
 }
 impl Board {
+    pub(super) fn rename_path(&mut self, from: &str, to: &str) {
+        for card in &mut self.cards {
+            if !card.group && card.path == from {
+                card.path = to.into();
+            }
+        }
+        self.find.refresh(&self.cards);
+    }
+
     fn reveal_card(&mut self, i: usize, viewport: Vec2) {
         let Some(c) = self.cards.get(i) else {
             return;
@@ -805,6 +814,19 @@ fn more_than_six_additions_stay_distinct() {
                     .intersects(Rect::from_min_size(other.xy.into(), other.size.into())))
         );
     }
+}
+
+#[test]
+fn rename_updates_all_note_cards_and_find_but_leaves_groups_in_place() {
+    let mut board = Board::default();
+    for _ in 0..3 {
+        board.add("Old.md".into());
+    }
+    board.cards[1].group = true;
+    board.find.query = "New".into();
+    board.rename_path("Old.md", "archive/New.md");
+    assert_eq!(board.cards[1].path, "Old.md");
+    assert_eq!(board.find.rows, [0, 2]);
 }
 
 #[test]

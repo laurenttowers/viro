@@ -1,5 +1,5 @@
 mod links;
-pub use links::{editable_links, LinkSpan};
+pub use links::{editable_links, move_links, LinkSpan};
 mod resolver;
 use rayon::prelude::*;
 pub use resolver::Index;

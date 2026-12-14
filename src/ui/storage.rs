@@ -47,9 +47,10 @@ impl Snapshot {
             // Multiple edits can move a line within the middle of the file.
             // Use the content as an anchor when it has an unambiguous ending.
             let mut endings = std::collections::HashMap::new();
-            if lines
-                .iter()
-                .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
+            if lines.len() != edited.len()
+                && lines
+                    .iter()
+                    .any(|s| s.ends_with('\n') && !s.ends_with("\r\n"))
             {
                 for line in &lines {
                     if let Some(body) = line.strip_suffix('\n') {
@@ -87,30 +88,82 @@ impl Snapshot {
         }
         Self { raw, text }
     }
+
+    /// Splice ordered, disjoint byte ranges of the normalized UTF-8 text.
+    /// Only new bytes use the replacement's line endings. Walk CRLFs once.
+    pub(super) fn splice(&self, edits: &[SpanEdit]) -> io::Result<Self> {
+        let body = self.raw.trim_start_matches('\u{feff}');
+        let mut breaks = body.match_indices("\r\n").peekable();
+        let mut extra = 0;
+        let mut raw_offset = |offset| {
+            while breaks.peek().is_some_and(|(i, _)| *i < offset + extra) {
+                breaks.next();
+                extra += 1;
+            }
+            self.raw.len() - body.len() + offset + extra
+        };
+        let mut raw = String::with_capacity(self.raw.len());
+        let (mut previous, mut cursor) = (0, 0);
+        for edit in edits {
+            if edit.span.start < previous || self.text.get(edit.span.clone()).is_none() {
+                return Err(invalid("Invalid or overlapping batch edit."));
+            }
+            raw.push_str(&self.raw[cursor..raw_offset(edit.span.start)]);
+            raw.push_str(&edit.replacement);
+            cursor = raw_offset(edit.span.end);
+            previous = edit.span.end;
+        }
+        raw.push_str(&self.raw[cursor..]);
+        Ok(Self::decode(raw))
+    }
+}
+
+pub(super) struct SpanEdit {
+    pub span: std::ops::Range<usize>,
+    pub replacement: String,
 }
 
 pub(super) struct BatchEdit {
     pub path: String,
-    pub expected_base: Snapshot,
-    pub new_text: String,
+    /// None requires absence. A single create may be the final publication
+    /// instead of a move, so rollback never needs to delete a user file.
+    pub expected_base: Option<Snapshot>,
+    pub edits: Vec<SpanEdit>,
 }
 
 pub(super) struct BatchMove {
     pub from: String,
     pub to: String,
     pub expected_base: Snapshot,
-    pub new_text: Option<String>,
+    pub edits: Vec<SpanEdit>,
 }
 
-#[derive(Default, Debug)]
-pub(super) struct BatchOutcome {
-    /// Committed paths (destination for a move). On failure see rollback_errors.
-    pub applied: Vec<String>,
-    pub skipped: Vec<(String, String)>,
-    pub failed: Vec<(String, String)>,
-    pub rolled_back: bool,
-    pub rollback_errors: Vec<String>,
+#[derive(Debug)]
+#[must_use]
+pub(super) enum BatchOutcome {
+    Committed {
+        applied: Vec<String>,
+        warning: Option<String>,
+    },
+    Aborted {
+        conflicts: Vec<(String, String)>,
+    },
+    Failed {
+        error: (String, String),
+        restored: Vec<String>,
+        still_modified: Vec<(String, String)>,
+        warning: Option<String>,
+    },
 }
+
+#[derive(Serialize)]
+struct PlannedWrite<'a> {
+    path: &'a str,
+    original: Option<&'a str>,
+    replacement: &'a str,
+}
+
+const INTENT: &str = "batch.intent";
 
 pub(super) struct Draft {
     pub name: String,
@@ -129,6 +182,7 @@ pub(super) struct FailedDraft {
 pub(super) struct Recovery {
     pub drafts: Vec<Draft>,
     pub failed: Vec<FailedDraft>,
+    pub batch_warning: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -447,104 +501,246 @@ impl Store {
         }
     }
 
-    pub(super) fn check_destination(&self, name: &str) -> io::Result<()> {
-        self.vacant(name).map(drop)
+    pub(super) fn destination(&self, name: &str) -> io::Result<String> {
+        let target = self.target(name)?;
+        // target holds the checked ancestors against replacement on Windows.
+        let parent = target
+            .path
+            .parent()
+            .ok_or_else(|| invalid("Missing folder."))?
+            .canonicalize()?;
+        let dir = parent
+            .strip_prefix(&self.root)
+            .ok()
+            .and_then(Path::to_str)
+            .ok_or_else(|| invalid("Invalid destination folder."))?;
+        let file = name.rsplit('/').next().unwrap_or(name);
+        let canonical = if dir.is_empty() {
+            file.to_owned()
+        } else {
+            format!("{}/{file}", dir.replace('\\', "/"))
+        };
+        self.vacant(&canonical)?;
+        Ok(canonical)
     }
 
     pub(super) fn batch_base(&self, name: &str) -> io::Result<Snapshot> {
-        self.batch_target(name)?;
-        self.writable(name)?;
+        let target = self.batch_target(name)?;
+        if fs::symlink_metadata(&target.path)?.permissions().readonly() {
+            return Err(invalid("The note is read-only."));
+        }
         self.load(name)
     }
 
-    /// Fail the entire batch on any conflict. The optional move is the final
-    /// publication, so a failed edit never strands a note under a new name.
+    /// The journal is evidence for manual recovery, never trusted input for
+    /// writing into the vault. Never replace an unresolved earlier intent.
+    fn check_intent(&self) -> io::Result<()> {
+        check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
+        let path = self.drafts.join(INTENT);
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+            Ok(_) => Err(Error::other(format!(
+                "A batch may have been interrupted. Check the original and replacement files listed in {}. Move this record aside after review to enable batches.", path.display()
+            ))),
+        }
+    }
+
+    /// O(total file bytes) memory and journal space. Run on a worker. Calls
+    /// progress(completed, total, next_path) under the writer lock before each
+    /// publication. The callback must not reenter the store.
     pub(super) fn apply_batch(
         &self,
         edits: &[BatchEdit],
         movement: Option<&BatchMove>,
-    ) -> BatchOutcome {
-        self.batch_locked(edits, movement, |_| {})
-    }
-
-    fn batch_locked(
-        &self,
-        edits: &[BatchEdit],
-        movement: Option<&BatchMove>,
-        before: impl Fn(&str),
+        mut progress: impl FnMut(usize, usize, &str),
     ) -> BatchOutcome {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        let mut result = BatchOutcome::default();
+        let abort = |path: &str, e: Error| BatchOutcome::Aborted {
+            conflicts: vec![(path.to_owned(), e.to_string())],
+        };
+        if let Err(e) = self.check_intent() {
+            return abort(INTENT, e);
+        }
+        let mut conflicts = Vec::new();
         let mut names = BTreeSet::new();
+        let mut writes = Vec::new();
+        let mut create = None;
         let sources = edits
             .iter()
-            .map(|e| (e.path.as_str(), &e.expected_base, Some(e.new_text.as_str())))
-            .chain(movement.map(|m| (m.from.as_str(), &m.expected_base, m.new_text.as_deref())));
-        for (name, base, _) in sources.clone() {
-            let check = || -> io::Result<()> {
-                self.batch_target(name)?;
-                let (target, current) = self.writable(name)?;
-                Self::require_base(&target.path, &current, base)
+            .map(|e| (e.path.as_str(), e.expected_base.as_ref(), &e.edits))
+            .chain(movement.map(|m| (m.from.as_str(), Some(&m.expected_base), &m.edits)));
+        for (name, base, spans) in sources {
+            let mut check = || -> io::Result<()> {
+                if !names.insert(name.to_lowercase()) {
+                    return Err(invalid("Duplicate batch path."));
+                }
+                if let Some(base) = base {
+                    self.batch_target(name)?;
+                    let (target, current) = self.writable(name)?;
+                    Self::require_base(&target.path, &current, base)?;
+                    if !spans.is_empty() {
+                        writes.push((name, base, base.splice(spans)?));
+                    }
+                } else {
+                    if movement.is_some() || create.is_some() {
+                        return Err(invalid("Only one move or create is allowed per batch."));
+                    }
+                    self.vacant(name)?;
+                    create = Some((name, Snapshot::decode(String::new()).splice(spans)?));
+                }
+                Ok(())
             };
-            if !names.insert(name.to_lowercase()) {
-                result
-                    .skipped
-                    .push((name.into(), "Duplicate batch path.".into()));
-            } else if let Err(e) = check() {
-                result.skipped.push((name.into(), e.to_string()));
+            if let Err(e) = check() {
+                conflicts.push((name.into(), e.to_string()));
             }
         }
         if let Some(m) = movement {
-            if let Err(e) = self.check_destination(&m.to) {
-                result.skipped.push((m.to.clone(), e.to_string()));
+            match self.destination(&m.to) {
+                Ok(path) if path == m.to => {}
+                Ok(_) => {
+                    conflicts.push((m.to.clone(), "Destination folder casing changed.".into()))
+                }
+                Err(e) => conflicts.push((m.to.clone(), e.to_string())),
             }
         }
-        if !result.skipped.is_empty() {
-            return result;
+        if !conflicts.is_empty() {
+            return BatchOutcome::Aborted { conflicts };
         }
 
-        let mut undo = Vec::new();
-        for (path, base, text) in sources {
-            let Some(text) = text else { continue };
-            before(path);
-            let next = base.edited(text);
-            if let Err(e) = self.replace_locked(path, base, &next) {
-                result.failed.push((path.into(), e.to_string()));
-                break;
+        let intent = self.drafts.join(INTENT);
+        let journal = || -> io::Result<()> {
+            let mut files: Vec<_> = writes
+                .iter()
+                .map(|(path, base, next)| PlannedWrite {
+                    path,
+                    original: Some(&base.raw),
+                    replacement: &next.raw,
+                })
+                .collect();
+            if let Some((path, next)) = &create {
+                files.push(PlannedWrite {
+                    path,
+                    original: None,
+                    replacement: &next.raw,
+                });
             }
-            undo.push((path, base, next));
+            #[derive(Serialize)]
+            struct MoveIntent<'a> {
+                from: &'a str,
+                to: &'a str,
+                original: &'a str,
+            }
+            #[derive(Serialize)]
+            struct Intent<'a> {
+                files: Vec<PlannedWrite<'a>>,
+                movement: Option<MoveIntent<'a>>,
+            }
+            let record = Intent {
+                files,
+                movement: movement.map(|m| MoveIntent {
+                    from: &m.from,
+                    to: &m.to,
+                    original: &m.expected_base.raw,
+                }),
+            };
+            stage_with(
+                &intent,
+                |file| {
+                    let mut writer = io::BufWriter::new(file);
+                    serde_json::to_writer_pretty(&mut writer, &record)?;
+                    writer.flush()
+                },
+                |tmp| publish_new(tmp, &intent),
+            )
+        };
+        if let Err(e) = journal() {
+            return abort(INTENT, e);
         }
-        if result.failed.is_empty() {
+
+        let total = writes.len() + usize::from(movement.is_some() || create.is_some());
+        let mut completed = 0;
+        let mut publish = || -> Result<(), (String, String)> {
+            for (path, base, next) in &writes {
+                progress(completed, total, path);
+                self.replace_locked(path, base, next)
+                    .map_err(|e| (path.to_string(), e.to_string()))?;
+                completed += 1;
+            }
             if let Some(m) = movement {
-                before(&m.to);
-                let current = undo
+                progress(completed, total, &m.to);
+                let current = writes
                     .last()
                     .filter(|(name, _, _)| *name == m.from)
                     .map_or(&m.expected_base, |(_, _, next)| next);
-                let publish = || -> io::Result<()> {
+                let publish_move = || -> io::Result<()> {
                     let dest = self.vacant(&m.to)?;
                     let (source, handle) = self.writable(&m.from)?;
                     Self::require_base(&source.path, &handle, current)?;
                     publish_new(&source.path, &dest.path)
                 };
-                if let Err(e) = publish() {
-                    result.failed.push((m.to.clone(), e.to_string()));
+                publish_move().map_err(|e| (m.to.clone(), e.to_string()))?;
+            } else if let Some((name, next)) = &create {
+                progress(completed, total, name);
+                self.vacant(name)
+                    .and_then(|target| {
+                        stage(&target.path, &next.raw, |tmp| {
+                            publish_new(tmp, &target.path)
+                        })
+                    })
+                    .map_err(|e| (name.to_string(), e.to_string()))?;
+            }
+            Ok(())
+        };
+        let cleanup = || {
+            fs::remove_file(&intent).err().map(|e| {
+                format!(
+                    "Could not remove the batch record at {}. {e}",
+                    intent.display()
+                )
+            })
+        };
+        if let Err(error) = publish() {
+            let mut restored = Vec::new();
+            let mut still_modified = Vec::new();
+            // ReplaceFileW can succeed but fail backup verification after
+            // an external rename. Leave the disputed file and record intact.
+            if let Some((path, _, next)) = writes.get(completed) {
+                if self.load(path).is_ok_and(|disk| disk == *next) {
+                    still_modified.push((
+                        path.to_string(),
+                        "Publication could not be verified.".into(),
+                    ));
                 }
             }
-        }
-        if result.failed.is_empty() {
-            result.applied.extend(edits.iter().map(|e| e.path.clone()));
-            result.applied.extend(movement.map(|m| m.to.clone()));
-        } else if !undo.is_empty() {
-            for (path, original, written) in undo.into_iter().rev() {
+            for (path, original, written) in writes[..completed].iter().rev() {
                 // Restore exact bytes only if our version is still current.
-                if let Err(e) = self.replace_locked(path, &written, original) {
-                    result.rollback_errors.push(format!("{path}: {e}"));
+                match self.replace_locked(path, written, original) {
+                    Ok(()) => restored.push(path.to_string()),
+                    Err(e) => still_modified.push((path.to_string(), e.to_string())),
                 }
             }
-            result.rolled_back = result.rollback_errors.is_empty();
+            let warning = if still_modified.is_empty() {
+                cleanup()
+            } else {
+                Some(format!(
+                    "Review the retained batch record at {}.",
+                    intent.display()
+                ))
+            };
+            return BatchOutcome::Failed {
+                error,
+                restored,
+                still_modified,
+                warning,
+            };
         }
-        result
+        let mut applied: Vec<_> = edits.iter().map(|e| e.path.clone()).collect();
+        applied.extend(movement.map(|m| m.to.clone()));
+        BatchOutcome::Committed {
+            applied,
+            warning: cleanup(),
+        }
     }
 
     fn draft_path(&self, name: &str) -> io::Result<PathBuf> {
@@ -656,18 +852,30 @@ impl Store {
         drafts.sort_by(|a, b| a.name.cmp(&b.name));
         failed.sort_by(|a, b| a.path.cmp(&b.path));
         *self.blocked.lock().unwrap_or_else(|e| e.into_inner()) = blocked;
-        Ok(Recovery { drafts, failed })
+        Ok(Recovery {
+            drafts,
+            failed,
+            batch_warning: self.check_intent().err().map(|e| e.to_string()),
+        })
     }
 }
 
 fn stage(path: &Path, raw: &str, publish: impl FnOnce(&Path) -> io::Result<()>) -> io::Result<()> {
+    stage_with(path, |file| file.write_all(raw.as_bytes()), publish)
+}
+
+fn stage_with(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce(&Path) -> io::Result<()>,
+) -> io::Result<()> {
     use std::hash::{BuildHasher, RandomState};
     let tmp = path.with_file_name(format!(
         ".viro-{:016x}.tmp",
         RandomState::new().hash_one(path)
     ));
     let mut file = File::create_new(&tmp)?;
-    let written = file.write_all(raw.as_bytes()).and_then(|_| file.sync_all());
+    let written = write(&mut file).and_then(|_| file.sync_all());
     drop(file);
     let result = written.and_then(|_| publish(&tmp));
     if result.is_err() {
@@ -783,17 +991,24 @@ mod tests {
         (f, store)
     }
 
+    fn span(span: std::ops::Range<usize>, replacement: &str) -> SpanEdit {
+        SpanEdit {
+            span,
+            replacement: replacement.into(),
+        }
+    }
+
     fn batch(store: &Store) -> (BatchEdit, BatchMove) {
         let edit = BatchEdit {
             path: "Ref.md".into(),
-            expected_base: store.create("Ref.md", "\u{feff}[[Old]]\r\nbody\n").unwrap(),
-            new_text: "[[New]]\nbody\n".into(),
+            expected_base: Some(store.create("Ref.md", "\u{feff}[[Old]]\r\nbody\n").unwrap()),
+            edits: vec![span(2..5, "New")],
         };
         let movement = BatchMove {
             from: "Old.md".into(),
             to: "New.md".into(),
             expected_base: store.create("Old.md", "\u{feff}a\nb\r\n").unwrap(),
-            new_text: Some("abc\ndef\n".into()),
+            edits: vec![span(0..1, "abc"), span(2..3, "def")],
         };
         (edit, movement)
     }
@@ -802,18 +1017,72 @@ mod tests {
     fn batch_preserves_each_files_bytes_and_supports_edits_without_a_move() {
         let (_f, store) = setup();
         let (edit, movement) = batch(&store);
-        let result = store.apply_batch(&[edit], Some(&movement));
-        assert_eq!(result.applied, ["Ref.md", "New.md"], "{result:?}");
+        let mut progress = Vec::new();
+        let result = store.apply_batch(&[edit], Some(&movement), |done, total, _| {
+            progress.push((done, total))
+        });
+        let BatchOutcome::Committed { applied, warning } = result else {
+            panic!("{result:?}")
+        };
+        assert!(warning.is_none());
+        assert_eq!(applied, ["Ref.md", "New.md"]);
+        assert_eq!(progress, [(0, 3), (1, 3), (2, 3)]);
         assert!(!store.root.join("Old.md").exists());
         let base = store.load("Ref.md").unwrap();
         assert_eq!(base.raw, "\u{feff}[[New]]\r\nbody\n");
         assert_eq!(store.load("New.md").unwrap().raw, "\u{feff}abc\ndef\r\n");
         let edit = BatchEdit {
             path: "Ref.md".into(),
-            expected_base: base,
-            new_text: "other\n".into(),
+            edits: vec![span(0..base.text.len(), "other\n")],
+            expected_base: Some(base),
         };
-        assert_eq!(store.apply_batch(&[edit], None).applied, ["Ref.md"]);
+        let result = store.apply_batch(&[edit], None, |_, _, _| {});
+        assert!(matches!(result, BatchOutcome::Committed { applied, .. } if applied == ["Ref.md"]));
+        assert_eq!(store.load("Ref.md").unwrap().raw, "\u{feff}other\n");
+        assert!(!store.drafts.join(INTENT).exists());
+    }
+
+    #[test]
+    fn splice_preserves_mixed_breaks_rejects_overlaps_and_invalid_utf8_offsets() {
+        let base = Snapshot::decode("\u{feff}é\r\nb\nc\r\n".into());
+        assert_eq!(base.edited("é\nc\nc\n").raw, "\u{feff}é\r\nc\nc\r\n");
+        let next = base
+            .splice(&[span(0..2, "c"), span(3..4, "c"), span(5..6, "é\nz")])
+            .unwrap();
+        assert_eq!(next.raw, "\u{feff}c\r\nc\né\nz\r\n");
+        assert!(base.splice(&[span(1..2, "")]).is_err());
+        assert!(base.splice(&[span(0..3, ""), span(2..3, "")]).is_err());
+        assert!(base.splice(&[span(3..100, "")]).is_err());
+    }
+
+    #[test]
+    fn create_requires_absence_even_at_publication() {
+        let (_f, store) = setup();
+        let (edit, _) = batch(&store);
+        let create = BatchEdit {
+            path: "New.md".into(),
+            expected_base: None,
+            edits: vec![span(0..0, "new")],
+        };
+        let edits = [edit, create];
+        let result = store.apply_batch(&edits, None, |_, _, path| {
+            if path == "New.md" {
+                fs::write(store.root.join(path), "external").unwrap();
+            }
+        });
+        assert!(matches!(result, BatchOutcome::Failed { restored, .. } if restored == ["Ref.md"]));
+        assert_eq!(store.load("New.md").unwrap().raw, "external");
+        assert!(matches!(
+            store.apply_batch(&edits, None, |_, _, _| {}),
+            BatchOutcome::Aborted { .. }
+        ));
+        let mut edits = edits;
+        edits[1].path = "Fresh.md".into();
+        assert!(matches!(
+            store.apply_batch(&edits, None, |_, _, _| {}),
+            BatchOutcome::Committed { .. }
+        ));
+        assert_eq!(store.load("Fresh.md").unwrap().raw, "new");
     }
 
     #[test]
@@ -821,7 +1090,13 @@ mod tests {
         let (_f, store) = setup();
         let (edit, mut movement) = batch(&store);
         store.create("Taken.md", "untouched").unwrap();
-        let apply = |m: &BatchMove| store.apply_batch(std::slice::from_ref(&edit), Some(m));
+        let conflict = |m: &BatchMove| {
+            let result = store.apply_batch(std::slice::from_ref(&edit), Some(m), |_, _, _| {});
+            let BatchOutcome::Aborted { conflicts } = result else {
+                panic!("{result:?}")
+            };
+            conflicts[0].0.clone()
+        };
         for to in [
             "Taken.md",
             "con.md",
@@ -830,19 +1105,51 @@ mod tests {
             "missing/x.md",
         ] {
             movement.to = to.into();
-            assert_eq!(apply(&movement).skipped[0].0, to);
+            assert_eq!(conflict(&movement), to);
         }
         assert_eq!(store.load("Taken.md").unwrap().text, "untouched");
         movement.to = "New.md".into();
-        store
-            .checkpoint("Ref.md", &edit.expected_base, "draft")
-            .unwrap();
-        assert_eq!(apply(&movement).skipped[0].0, "Ref.md");
+        let base = edit.expected_base.as_ref().unwrap();
+        store.checkpoint("Ref.md", base, "draft").unwrap();
+        assert_eq!(conflict(&movement), "Ref.md");
         store.clear("Ref.md").unwrap();
         fs::write(store.root.join("Old.md"), "a\nb\n").unwrap();
-        assert_eq!(apply(&movement).skipped[0].0, "Old.md");
-        assert_eq!(store.load("Ref.md").unwrap(), edit.expected_base);
+        assert_eq!(conflict(&movement), "Old.md");
+        assert_eq!(&store.load("Ref.md").unwrap(), base);
         assert!(!store.root.join("New.md").exists());
+    }
+
+    #[test]
+    fn interrupted_batch_is_reported_on_reopen_and_cannot_be_overwritten() {
+        let (f, store) = setup();
+        let (edit, movement) = batch(&store);
+        let root = store.root.clone();
+        let interrupted = std::panic::catch_unwind(|| {
+            let _ = store.apply_batch(&[edit], Some(&movement), |done, _, _| {
+                if done == 1 {
+                    panic!("simulate interruption");
+                }
+            });
+        });
+        assert!(interrupted.is_err());
+        drop(store);
+        let store = Store::at(&root, &f.0).unwrap();
+        let recovery = store.recover().unwrap();
+        assert!(recovery.batch_warning.unwrap().contains(INTENT));
+        let path = store.drafts.join(INTENT);
+        let record = fs::read_to_string(&path).unwrap();
+        let journal: serde_json::Value = serde_json::from_str(&record).unwrap();
+        assert_eq!(journal["files"][0]["original"], "\u{feff}[[Old]]\r\nbody\n");
+        assert_eq!(
+            journal["files"][0]["replacement"],
+            store.load("Ref.md").unwrap().raw
+        );
+        assert_eq!(journal["movement"]["to"], "New.md");
+        assert!(matches!(
+            store.apply_batch(&[], Some(&movement), |_, _, _| {}),
+            BatchOutcome::Aborted { .. }
+        ));
+        assert_eq!(fs::read_to_string(path).unwrap(), record);
     }
 
     #[test]
@@ -850,24 +1157,42 @@ mod tests {
         for conflict in [false, true] {
             let (_f, store) = setup();
             let (edit, movement) = batch(&store);
-            let result = store.batch_locked(std::slice::from_ref(&edit), Some(&movement), |path| {
-                if path == "New.md" {
-                    fs::write(store.root.join(path), "winner").unwrap();
-                    if conflict {
-                        fs::write(store.root.join("Ref.md"), "external").unwrap();
+            let result = store.apply_batch(
+                std::slice::from_ref(&edit),
+                Some(&movement),
+                |_, _, path| {
+                    if path == "New.md" {
+                        assert_eq!(store.load("Old.md").unwrap().raw, "\u{feff}abc\ndef\r\n");
+                        fs::write(store.root.join(path), "winner").unwrap();
+                        if conflict {
+                            fs::write(store.root.join("Ref.md"), "external").unwrap();
+                        }
                     }
-                }
-            });
-            assert!(result.applied.is_empty());
-            assert_eq!(result.failed[0].0, "New.md");
-            assert_eq!(result.rolled_back, !conflict);
-            assert_eq!(result.rollback_errors.len(), usize::from(conflict));
+                },
+            );
+            let BatchOutcome::Failed {
+                error,
+                restored,
+                still_modified,
+                warning,
+            } = result
+            else {
+                panic!("{result:?}")
+            };
+            assert_eq!(error.0, "New.md");
+            assert_eq!(restored[0], "Old.md");
+            assert_eq!(still_modified.len(), usize::from(conflict));
+            assert_eq!(warning.is_some(), conflict);
+            assert_eq!(store.drafts.join(INTENT).exists(), conflict);
+            if conflict {
+                assert_eq!(still_modified[0].0, "Ref.md");
+            }
             assert_eq!(
                 store.load("Ref.md").unwrap().raw,
                 if conflict {
                     "external"
                 } else {
-                    &edit.expected_base.raw
+                    &edit.expected_base.as_ref().unwrap().raw
                 }
             );
             assert_eq!(store.load("Old.md").unwrap(), movement.expected_base);

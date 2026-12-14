@@ -1,15 +1,18 @@
 //! Rename review uses the same all-file inventory and resolver as the graph.
 //! Byte spans refer to immutable LF-normalized note bodies until publication.
 use super::*;
-use crate::parse::{editable_links, Index, LinkSpan};
+use crate::parse::{move_links, Index, LinkSpan};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::{
     collections::BTreeMap,
     ops::Range,
-    sync::mpsc,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
-use storage::{BatchEdit, BatchMove, Store};
+use storage::{BatchEdit, BatchMove, BatchOutcome, SpanEdit, Store};
 
 struct Rewrite {
     span: Range<usize>,
@@ -20,6 +23,7 @@ struct Rewrite {
 #[derive(Default)]
 struct Plan {
     changes: BTreeMap<String, Vec<Rewrite>>,
+    manual: usize,
     warnings: Vec<String>,
     blocked: Vec<String>,
     edits: Vec<BatchEdit>,
@@ -50,6 +54,28 @@ fn without_md(name: &str) -> &str {
         .unwrap_or(name)
 }
 
+fn stem(path: &str) -> String {
+    without_md(path.rsplit(['/', '\\']).next().unwrap_or(path)).to_lowercase()
+}
+
+// Compute a lexical target without reading or following an unindexed file.
+fn lexical_target(source: &str, path: &str) -> Option<String> {
+    let mut parts: Vec<_> = folder(source)
+        .split('/')
+        .filter(|s| !s.is_empty())
+        .collect();
+    for part in path.split('/') {
+        match part {
+            "." | "" => {}
+            ".." => {
+                parts.pop()?;
+            }
+            _ => parts.push(part),
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
 const MARKDOWN: &AsciiSet = &CONTROLS
     .add(b' ')
     .add(b'%')
@@ -70,6 +96,7 @@ fn replacement(
     source: &str,
     target: &str,
     link: &LinkSpan,
+    ambiguous: bool,
 ) -> Option<String> {
     let r = &link.reference;
     let original = r.target.replace('\\', "/");
@@ -79,7 +106,7 @@ fn replacement(
         target.to_owned()
     } else {
         let rel = relative(source, target);
-        if original.starts_with("./") && !rel.starts_with("../") {
+        if (r.wiki || original.starts_with("./")) && !rel.starts_with("../") {
             format!("./{rel}")
         } else {
             rel
@@ -91,8 +118,13 @@ fn replacement(
             .is_some_and(|i| files[i] == target)
     };
     // A supposedly full wiki path can itself be a suffix of a closer note.
-    if !resolves(&path) {
-        path = format!("./{}", relative(source, target));
+    if !resolves(&path) || (ambiguous && !path.contains('/')) {
+        let rel = relative(source, target);
+        path = if rel.starts_with("../") {
+            rel
+        } else {
+            format!("./{rel}")
+        };
     }
     if without_md(&original) == original && resolves(without_md(&path)) {
         path.truncate(without_md(&path).len());
@@ -100,8 +132,12 @@ fn replacement(
     if !resolves(&path) {
         return None;
     }
-    if r.wiki {
-        if path.trim() != path || path.contains(['[', ']', '#', '^', '`']) {
+    encode_path(r.wiki, path)
+}
+
+fn encode_path(wiki: bool, path: String) -> Option<String> {
+    if wiki {
+        if path.trim() != path || path.contains(['[', ']', '#', '^', '|', '\x60']) {
             return None;
         }
         Some(path)
@@ -110,11 +146,29 @@ fn replacement(
     }
 }
 
-fn stem_count(paths: &[String], stem: &str) -> usize {
+fn rebase_missing(after: &Index, from: &str, to: &str, link: &LinkSpan) -> Option<String> {
+    let r = &link.reference;
+    let path = r.target.replace('\\', "/");
+    if path.contains(['\u{fffd}', ':', '?']) {
+        return None;
+    }
+    let target = lexical_target(from, &path)?;
+    let mut rel = relative(to, &target);
+    if !rel.starts_with("../") {
+        rel = format!("./{rel}");
+    }
+    if after.resolve_from(to, r.wiki, &rel).is_some() {
+        return None;
+    }
+    encode_path(r.wiki, rel)
+}
+
+fn ambiguous_stem(paths: &[String], name: &str) -> bool {
     paths
         .iter()
-        .filter(|path| without_md(path.rsplit('/').next().unwrap_or(path)).to_lowercase() == stem)
-        .count()
+        .filter(|path| stem(path) == name)
+        .nth(1)
+        .is_some()
 }
 
 impl Plan {
@@ -140,27 +194,46 @@ impl Plan {
             plan.blocked.push("Choose a different, unused path.".into());
             return plan;
         }
-        if let Some(store) = store {
-            if let Err(e) = store.check_destination(to) {
+        let destination = match store.map(|s| s.destination(to)).transpose() {
+            Ok(path) => path,
+            Err(e) => {
                 plan.blocked.push(e.to_string());
                 return plan;
             }
-        }
+        };
+        let to = destination.as_deref().unwrap_or(to);
         let before = Index::new(&graph.files);
         let mut files = graph.files.to_vec();
         files[id] = to.into();
         files[..graph.notes].sort_unstable();
         let after = Index::new(&files);
-        let stem = |path: &str| without_md(path.rsplit('/').next().unwrap_or(path)).to_lowercase();
         let old_stem = stem(from);
         let new_stem = stem(to);
-        let old_ambiguous = stem_count(&graph.files, &old_stem) > 1;
-        let new_ambiguous = stem_count(&files, &new_stem) > 1;
+        let old_ambiguous = ambiguous_stem(&graph.files, &old_stem);
+        let new_ambiguous = ambiguous_stem(&files, &new_stem);
         for (i, node) in graph.nodes[..graph.notes].iter().enumerate() {
             let src = if i == id { to } else { &node.path };
             let moved_folder = i == id && folder(from) != folder(to);
             let mut rewrites = Vec::new();
-            for link in editable_links(&node.info.source) {
+            let (links, manual) = move_links(&node.info.source);
+            for r in manual {
+                let old = before.resolve(i, false, &r.target);
+                let actual = after
+                    .resolve_from(src, false, &r.target)
+                    .map(|j| files[j].as_str());
+                let outgoing = moved_folder && !r.target.starts_with(['/', '\\']);
+                if old == Some(id) || outgoing || old.map(|j| graph.files[j].as_str()) != actual {
+                    plan.manual += 1;
+                    let line = node.info.lines.partition_point(|&off| off <= r.offset);
+                    let message = format!("{} · line {line} · Reference definition or HTML link requires manual review (unchanged) “{}”", node.path, r.target);
+                    if outgoing || (old.is_some() && old != Some(id)) {
+                        plan.blocked.push(message);
+                    } else {
+                        plan.warnings.push(message);
+                    }
+                }
+            }
+            for link in links {
                 let r = &link.reference;
                 let old = before.resolve(i, r.wiki, &r.target);
                 let incoming = old == Some(id);
@@ -172,7 +245,10 @@ impl Plan {
                 let ambiguous = short
                     && ((old_ambiguous && stem(&r.target) == old_stem)
                         || (new_ambiguous && stem(&r.target) == new_stem));
-                let outgoing = moved_folder && !r.wiki && !r.target.starts_with(['/', '\\']);
+                let path = r.target.replace('\\', "/");
+                let outgoing = moved_folder
+                    && !path.starts_with('/')
+                    && (!r.wiki || path.starts_with("./") || path.starts_with("../"));
                 let line = node
                     .info
                     .lines
@@ -194,17 +270,30 @@ impl Plan {
                         actual.unwrap_or("missing")
                     ));
                 }
-                let Some(target) = expected else { continue };
-                if !incoming && !outgoing {
+                let new = if let (Some(target), Some(original_id)) = (expected, old) {
+                    // Name lookup can mask a broken Markdown path. Keep the
+                    // original spelling only for genuine name-lookup links.
+                    let local = outgoing
+                        && !r.wiki
+                        && lexical_target(from, &path).is_some_and(|p| {
+                            let p = p.to_lowercase();
+                            let old = graph.files[original_id].to_lowercase();
+                            old == p || old == format!("{p}.md")
+                        });
+                    if actual == Some(target) && !ambiguous && !local && (!incoming || r.wiki) {
+                        continue;
+                    }
+                    replacement(&after, &files, src, target, &link, ambiguous)
+                } else if outgoing {
+                    rebase_missing(&after, from, to, &link)
+                } else {
                     continue;
-                }
-                if incoming && r.wiki && !ambiguous && actual == Some(target) {
-                    continue;
-                }
-                let Some(new) = replacement(&after, &files, src, target, &link) else {
+                };
+                let Some(new) = new else {
                     plan.blocked.push(format!(
-                        "{} · line {line} · Cannot safely express a link to {target}.",
-                        node.path
+                        "{} · line {line} · Cannot safely express a link to {}.",
+                        node.path,
+                        expected.unwrap_or(&r.target)
                     ));
                     continue;
                 };
@@ -220,22 +309,25 @@ impl Plan {
                 if let Some(store) = store {
                     match store.batch_base(&node.path) {
                         Ok(base) if base.text == *node.info.source => {
-                            let mut text = base.text.clone();
-                            for change in rewrites.iter().rev() {
-                                text.replace_range(change.span.clone(), &change.replacement);
-                            }
+                            let edits = rewrites
+                                .iter()
+                                .map(|change| SpanEdit {
+                                    span: change.span.clone(),
+                                    replacement: change.replacement.clone(),
+                                })
+                                .collect();
                             if i == id {
                                 plan.movement = Some(BatchMove {
                                     from: from.into(),
                                     to: to.into(),
                                     expected_base: base,
-                                    new_text: (!rewrites.is_empty()).then_some(text),
+                                    edits,
                                 });
                             } else {
                                 plan.edits.push(BatchEdit {
                                     path: node.path.clone(),
-                                    expected_base: base,
-                                    new_text: text,
+                                    expected_base: Some(base),
+                                    edits,
                                 });
                             }
                         }
@@ -253,21 +345,30 @@ impl Plan {
 
     fn protected(&self, author: &author::Desk, graph: &Graph, from: &str, to: &str) -> Vec<String> {
         let mut index = None;
+        let destination_stem = stem(to);
         author
             .protected_copies()
-            .filter(|(path, text)| {
+            .filter(|(path, text, _)| {
                 self.changes
                     .keys()
                     .any(|p| p.to_lowercase() == path.to_lowercase())
                     || path.to_lowercase() == to.to_lowercase()
-                    || editable_links(text).iter().any(|link| {
-                        index
-                            .get_or_insert_with(|| Index::new(&graph.files))
-                            .resolve_from(path, link.reference.wiki, &link.reference.target)
-                            .is_some_and(|id| graph.files[id] == from)
-                    })
+                    || {
+                        let (links, manual) = move_links(text);
+                        links
+                            .into_iter()
+                            .map(|l| l.reference)
+                            .chain(manual)
+                            .any(|r| {
+                                let old = index
+                                    .get_or_insert_with(|| Index::new(&graph.files))
+                                    .resolve_from(path, r.wiki, &r.target);
+                                old.is_some_and(|id| graph.files[id] == from)
+                                    || stem(&r.target) == destination_stem
+                            })
+                    }
             })
-            .map(|(path, _)| {
+            .map(|(path, _, _)| {
                 format!("{path} · Unsaved draft or pending write. Save or resolve it first.")
             })
             .collect()
@@ -280,16 +381,29 @@ struct Preview {
     plan: Plan,
 }
 
+struct Running {
+    done: mpsc::Receiver<(Preview, BatchOutcome)>,
+    completed: Arc<AtomicUsize>,
+    total: usize,
+}
+
 pub(super) struct Review {
     from: String,
     to: String,
     changed: Instant,
     preview: Option<Preview>,
     pending: Option<mpsc::Receiver<Preview>>,
+    running: Option<Running>,
+    revisions: Option<Vec<(String, u64)>>,
+    drafts: Vec<String>,
     errors: Vec<String>,
 }
 
 impl Review {
+    pub(super) fn applying(&self) -> bool {
+        self.running.is_some()
+    }
+
     pub(super) fn new(path: &str) -> Self {
         Self {
             from: path.into(),
@@ -297,6 +411,9 @@ impl Review {
             changed: Instant::now(),
             preview: None,
             pending: None,
+            running: None,
+            revisions: None,
+            drafts: Vec::new(),
             errors: Vec::new(),
         }
     }
@@ -304,7 +421,10 @@ impl Review {
     fn refresh(&mut self, ctx: &Context, app: &App) {
         if let Some(rx) = &self.pending {
             match rx.try_recv() {
-                Ok(preview) => self.preview = Some(preview),
+                Ok(preview) => {
+                    self.preview = Some(preview);
+                    self.revisions = None;
+                }
                 Err(mpsc::TryRecvError::Empty) => {
                     ctx.request_repaint_after(Duration::from_millis(40));
                     return;
@@ -380,10 +500,15 @@ impl Review {
                     return;
                 };
                 let plan = &preview.plan;
-                let drafts = plan.protected(&app.author, &app.g, &self.from, &self.to);
+                let revisions: Vec<_> = app.author.protected_copies()
+                    .map(|(path, _, rev)| (path.to_owned(), rev)).collect();
+                if self.revisions.as_ref() != Some(&revisions) {
+                    self.drafts = plan.protected(&app.author, &app.g, &self.from, &self.to);
+                    self.revisions = Some(revisions);
+                }
                 ready = app.author.is_open()
                     && plan.movement.is_some()
-                    && drafts.is_empty()
+                    && self.drafts.is_empty()
                     && plan.blocked.is_empty()
                     && self.errors.is_empty();
                 let incoming = plan
@@ -394,10 +519,10 @@ impl Review {
                     .count();
                 let outgoing = plan.changes.values().map(Vec::len).sum::<usize>() - incoming;
                 ui.strong(format!(
-                    "{incoming} incoming rewrites · {outgoing} outgoing updates · {} warnings",
-                    plan.warnings.len()
+                    "{incoming} incoming rewrites · {outgoing} other rewrites · {} manual links · {} warnings · {} blockers",
+                    plan.manual, plan.warnings.len(), plan.blocked.len() + self.drafts.len()
                 ));
-                for reason in plan.blocked.iter().chain(&drafts).chain(&plan.warnings) {
+                for reason in plan.blocked.iter().chain(&self.drafts).chain(&plan.warnings) {
                     ui.colored_label(tokens().warning, reason);
                 }
                 for (path, changes) in &plan.changes {
@@ -439,6 +564,37 @@ impl App {
         let Some(mut review) = self.rename.take() else {
             return;
         };
+        if let Some(job) = &review.running {
+            match job.done.try_recv() {
+                Ok((preview, result)) => {
+                    review.running = None;
+                    ctx.request_repaint();
+                    match self.finish_rename(ctx, preview, result) {
+                        Ok(()) => return,
+                        Err(errors) => review.errors = errors,
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui_modal(ctx, Id::new("rename-note"), "Moving note", 440., |ui| {
+                        let done = job.completed.load(Ordering::Relaxed);
+                        ui.label(format!(
+                            "Applying changes · {done} of {} writes complete",
+                            job.total
+                        ));
+                        ui.add(ProgressBar::new(done as f32 / job.total as f32).animate(true));
+                    });
+                    ctx.request_repaint_after(Duration::from_millis(50));
+                    self.rename = Some(review);
+                    return;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    review.running = None;
+                    review.errors.push("The move worker stopped. Review disk changes and the batch record before retrying.".into());
+                    self.feed = watch::start(self.root.clone(), ctx.clone());
+                    ctx.request_repaint();
+                }
+            }
+        }
         let mut cancel = false;
         let mut apply = false;
         let modal = ui_modal(
@@ -461,9 +617,9 @@ impl App {
             return;
         }
         if apply {
-            if let Some(preview) = &review.preview {
+            if let Some(preview) = review.preview.take() {
                 match self.commit_rename(ctx, preview) {
-                    Ok(()) => return,
+                    Ok(job) => review.running = Some(job),
                     Err(errors) => review.errors = errors,
                 }
             }
@@ -471,7 +627,7 @@ impl App {
         self.rename = Some(review);
     }
 
-    fn commit_rename(&mut self, ctx: &Context, preview: &Preview) -> Result<(), Vec<String>> {
+    fn commit_rename(&self, ctx: &Context, preview: Preview) -> Result<Running, Vec<String>> {
         let plan = &preview.plan;
         let (Some(store), Some(m)) = (self.author.batch_store(), plan.movement.as_ref()) else {
             return Err(vec!["No writable move is available.".into()]);
@@ -483,30 +639,71 @@ impl App {
         if !drafts.is_empty() {
             return Err(drafts);
         }
-        let result = store.apply_batch(&plan.edits, Some(m));
-        if !result.failed.is_empty() || !result.skipped.is_empty() {
-            let mut errors: Vec<_> = result
-                .skipped
-                .into_iter()
-                .chain(result.failed)
-                .map(|(path, error)| format!("{path} · {error}"))
-                .collect();
-            if result.rolled_back {
-                errors.push("Earlier writes were restored.".into());
-            }
-            errors.extend(
-                result
-                    .rollback_errors
+        let store = store.clone();
+        let total = plan.edits.len() + usize::from(!m.edits.is_empty()) + 1;
+        let (tx, done) = mpsc::channel();
+        let completed = Arc::new(AtomicUsize::new(0));
+        let progress = completed.clone();
+        ctx.request_repaint();
+        let ctx = ctx.clone();
+        std::thread::Builder::new()
+            .name("viro-rename".into())
+            .spawn(move || {
+                let plan = &preview.plan;
+                let outcome =
+                    store.apply_batch(&plan.edits, plan.movement.as_ref(), |count, _, _| {
+                        progress.store(count, Ordering::Relaxed);
+                    });
+                let _ = tx.send((preview, outcome));
+                ctx.request_repaint();
+            })
+            .map_err(|e| vec![format!("Could not start the move. {e}")])?;
+        Ok(Running {
+            done,
+            completed,
+            total,
+        })
+    }
+
+    fn finish_rename(
+        &mut self,
+        ctx: &Context,
+        preview: Preview,
+        result: BatchOutcome,
+    ) -> Result<(), Vec<String>> {
+        let plan = preview.plan;
+        let m = plan.movement.expect("validated move");
+        self.feed = watch::start(self.root.clone(), ctx.clone());
+        let (applied, warning) = match result {
+            BatchOutcome::Committed { applied, warning } => (applied, warning),
+            BatchOutcome::Aborted { conflicts } => {
+                return Err(conflicts
                     .into_iter()
-                    .map(|e| format!("Rollback failed · {e}")),
-            );
-            self.platform
-                .notify("Move failed. Review the file errors.", true);
-            self.feed = watch::start(self.root.clone(), ctx.clone());
-            return Err(errors);
-        }
+                    .map(|(path, e)| format!("{path} · {e}"))
+                    .collect());
+            }
+            BatchOutcome::Failed {
+                error: (path, e),
+                restored,
+                still_modified,
+                warning,
+            } => {
+                let mut errors = vec![format!("{path} · {e}")];
+                if !restored.is_empty() {
+                    errors.push(format!("Restored {} earlier writes.", restored.len()));
+                }
+                let mut reload = Vec::new();
+                for (path, e) in still_modified {
+                    errors.push(format!("Rollback failed · {path} · {e}"));
+                    reload.push(path);
+                }
+                errors.extend(warning);
+                self.author.reload_batch(None, &reload);
+                return Err(errors);
+            }
+        };
         self.capture();
-        self.author.batch_committed(&m.from, &m.to, &result.applied);
+        self.author.reload_batch(Some((&m.from, &m.to)), &applied);
         update_paths(&mut self.ws, &m.from, &m.to, &plan.changes);
         self.bind();
         if self.ws.current().page.path == m.to {
@@ -514,8 +711,8 @@ impl App {
             // Keep it through capture until bind sees the refreshed graph.
             self.reader.mark = self.ws.current().page.mark;
         }
+        self.mark_session_dirty();
         self.platform.rebuilding = true;
-        self.feed = watch::start(self.root.clone(), ctx.clone());
         self.platform.notify(
             &format!(
                 "Moved {} → {} · {} links updated",
@@ -525,6 +722,9 @@ impl App {
             ),
             false,
         );
+        if let Some(warning) = warning {
+            self.platform.warning(&warning);
+        }
         Ok(())
     }
 }
@@ -573,6 +773,7 @@ fn update_paths(
         page(&mut bookmark.page);
     }
     ws.recent.iter_mut().for_each(path);
+    ws.board.rename_path(from, to);
     ws.folded = std::mem::take(&mut ws.folded)
         .into_iter()
         .map(|(mut name, pos)| {
@@ -646,13 +847,24 @@ mod tests {
             .warnings
             .iter()
             .any(|s| s.contains("archive/Peer.md") && s.contains("New.md → archive/New.md")));
+        let movement = plan.movement.unwrap();
         assert_eq!(
-            plan.movement.unwrap().new_text.unwrap(),
+            movement.expected_base.splice(&movement.edits).unwrap().text,
             "[next](../docs/A%20B.md#h) ![pic](../docs/pic.png) [[archive/New#here]]\n# End"
         );
-        assert_eq!(plan.edits.len(), 1);
+        assert_eq!(plan.edits.len(), 2);
+        let rewritten = |name: &str| {
+            let edit = plan.edits.iter().find(|e| e.path == name).unwrap();
+            edit.expected_base
+                .as_ref()
+                .unwrap()
+                .splice(&edit.edits)
+                .unwrap()
+                .text
+        };
+        assert_eq!(rewritten("archive/Peer.md"), "[[../New]]");
         assert_eq!(
-            plan.edits[0].new_text,
+            rewritten("Ref.md"),
             "[[archive/New|name]] ![[archive/New#^id]] [go](archive/New.md#frag \"t\")\n`[[Old]]`"
         );
         assert!(app.root.join(FROM).is_file());
@@ -664,6 +876,7 @@ mod tests {
             "../escape.md",
             "missing/new.md",
             "archive/A#B.md",
+            "docs/old.md",
         ] {
             let plan = Plan::build(
                 &app.g,
@@ -674,6 +887,101 @@ mod tests {
             assert!(!plan.blocked.is_empty(), "{invalid}");
         }
         assert!(!Plan::build(&app.g, FROM, TO, None).blocked.is_empty());
+    }
+
+    #[test]
+    fn moves_rebase_relative_links_preserve_raw_breaks_and_report_manual_impacts() {
+        let ctx = Context::default();
+        let (_f, mut app) = space(&ctx);
+        fs::create_dir(app.root.join("archive/deep")).unwrap();
+        fs::create_dir(app.root.join("zz")).unwrap();
+        fs::write(app.root.join("zz/Other.md"), "").unwrap();
+        fs::write(app.root.join("Sibling.md"), "[[New]]").unwrap();
+        fs::write(app.root.join(FROM),
+            "[[../Ref#H|ref]] [[./A B]] [pdf](../outside/no%20file.pdf#p) ![image](.hid/a.png) [[./missing]] [other](Other.md)").unwrap();
+        let to = "archive/deep/New.md";
+        fs::write(
+            app.root.join("Mixed.md"),
+            "\u{feff}[[Old]]\r\n[[archive/deep/New]]\n",
+        )
+        .unwrap();
+        fs::write(
+            app.root.join("Manual.md"),
+            concat!(
+                "[label][r]\n\n[r]: <docs/Old.md#header> \"title\"\n\n",
+                "<a href=\"docs/Old.md\">label</a>\n<img SRC='docs/Old.md'>\n",
+                "<!-- <a href=\"docs/Old.md\"> -->\n"
+            ),
+        )
+        .unwrap();
+        let mut files = parse::Files::new();
+        parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        let entered = if cfg!(windows) {
+            "Archive/DEEP/New.md"
+        } else {
+            to
+        };
+        let plan = Plan::build(
+            &app.g,
+            FROM,
+            entered,
+            app.author.batch_store().map(Arc::as_ref),
+        );
+        assert!(plan.blocked.is_empty(), "{:?}", plan.blocked);
+        assert_eq!(plan.movement.as_ref().unwrap().to, to);
+        assert_eq!(plan.manual, 3);
+        assert_eq!(
+            plan.warnings
+                .iter()
+                .filter(|w| w.starts_with("Manual.md"))
+                .count(),
+            3,
+            "{:?}",
+            plan.warnings
+        );
+        let job = app
+            .commit_rename(
+                &ctx,
+                Preview {
+                    graph: app.g.clone(),
+                    to: entered.into(),
+                    plan,
+                },
+            )
+            .unwrap();
+        let (p, outcome) = job.done.recv_timeout(Duration::from_secs(10)).unwrap();
+        app.finish_rename(&ctx, p, outcome).unwrap();
+        assert_eq!(
+            fs::read_to_string(app.root.join("Sibling.md")).unwrap(),
+            "[[./New]]"
+        );
+        assert_eq!(fs::read_to_string(app.root.join(to)).unwrap(),
+            "[[../../Ref#H|ref]] [[../../docs/A B]] [pdf](../../outside/no%20file.pdf#p) ![image](../../docs/.hid/a.png) [[../../docs/missing]] [other](Other.md)");
+        assert_eq!(
+            fs::read_to_string(app.root.join("Mixed.md")).unwrap(),
+            "\u{feff}[[archive/deep/New]]\r\n[[archive/deep/New]]\n"
+        );
+    }
+
+    #[test]
+    fn unsafe_unindexed_paths_block_apply_and_stale_graph_is_rejected() {
+        let ctx = Context::default();
+        let (_f, mut app) = space(&ctx);
+        let stale = preview(&app);
+        fs::write(
+            app.root.join(FROM),
+            "[a](../../outside.pdf) [[../../escape]]\n\n[r]: relative.md\n",
+        )
+        .unwrap();
+        let mut files = parse::Files::new();
+        parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        assert!(app.commit_rename(&ctx, stale).is_err());
+        let p = preview(&app);
+        assert_eq!(p.plan.blocked.len(), 3, "{:?}", p.plan.blocked);
+        assert!(app.commit_rename(&ctx, p).is_err());
+        assert!(app.root.join(FROM).exists() && !app.root.join(TO).exists());
     }
 
     #[test]
@@ -689,7 +997,7 @@ mod tests {
         }
         app.author.release();
         app.author.reopen_from(Store::at(&app.root, &f.0));
-        let errors = app.commit_rename(&ctx, &p).unwrap_err();
+        let errors = app.commit_rename(&ctx, p).err().unwrap();
         assert_eq!(errors.len(), 3);
         assert!(app.author.dirty("Ref.md"));
         assert!(app.root.join(FROM).exists() && !app.root.join(TO).exists());
@@ -697,7 +1005,9 @@ mod tests {
         let (_f2, mut app) = space(&ctx);
         let p = preview(&app);
         fs::write(app.root.join("Ref.md"), "external").unwrap();
-        assert!(app.commit_rename(&ctx, &p).is_err());
+        let job = app.commit_rename(&ctx, p).unwrap();
+        let (preview, outcome) = job.done.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(app.finish_rename(&ctx, preview, outcome).is_err());
         assert_eq!(
             fs::read_to_string(app.root.join("Ref.md")).unwrap(),
             "external"
@@ -738,6 +1048,24 @@ mod tests {
         };
         frame(&mut app, vec![]);
         frame(&mut app, vec![]);
+        frame(
+            &mut app,
+            vec![Event::Key {
+                key: Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert!(app.rename.is_none());
+        assert!(app.root.join(FROM).exists() && !app.root.join(TO).exists());
+        let mut review = Review::new(FROM);
+        review.to = TO.into();
+        review.preview = Some(preview(&app));
+        app.rename = Some(review);
+        frame(&mut app, vec![]);
+        frame(&mut app, vec![]);
         let out = frame(&mut app, vec![]);
         let pos = out
             .shapes
@@ -763,6 +1091,22 @@ mod tests {
                     },
                 ],
             );
+        }
+        assert!(app.rename.as_ref().is_some_and(Review::applying));
+        let start = Instant::now();
+        while app.rename.as_ref().is_some_and(Review::applying) {
+            assert!(start.elapsed() < Duration::from_secs(10));
+            frame(
+                &mut app,
+                vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+            );
+            std::thread::yield_now();
         }
         assert!(app.rename.is_none());
         assert!(!app.root.join(FROM).exists());
