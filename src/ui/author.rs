@@ -1,4 +1,6 @@
 //! One working copy per relative path, independent of tab and graph lifetimes.
+mod diff;
+
 use super::*;
 use reader::{Preview, PreviewAction};
 use std::{
@@ -295,10 +297,12 @@ fn span_for_mark(text: &str, offset: usize) -> Option<std::ops::Range<usize>> {
     Some(offset..offset + token_len)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Default)]
 struct DiskReview {
+    // Confirmation always checks the opening revision, even after the diff updates.
     revision: u64,
     snapshot: Option<Snapshot>,
+    comparison: diff::View,
     error: String,
     notice: String,
 }
@@ -355,14 +359,12 @@ impl Copy {
             Ok(snapshot) => DiskReview {
                 revision: self.revision,
                 snapshot: Some(snapshot),
-                error: String::new(),
-                notice: String::new(),
+                ..Default::default()
             },
             Err(e) => DiskReview {
                 revision: self.revision,
-                snapshot: None,
                 error: e.to_string(),
-                notice: String::new(),
+                ..Default::default()
             },
         });
     }
@@ -391,9 +393,9 @@ impl Copy {
                 self.error = message.clone();
                 self.review = Some(DiskReview {
                     revision: self.revision,
-                    snapshot: None,
                     error: message,
                     notice: "Could not read the current disk file. Your draft was kept.".into(),
+                    ..Default::default()
                 });
                 return Err(e);
             }
@@ -402,8 +404,8 @@ impl Copy {
             self.review = Some(DiskReview {
                 revision: self.revision,
                 snapshot: Some(current),
-                error: String::new(),
                 notice: "Review the current disk version and confirm again to discard.".into(),
+                ..Default::default()
             });
             return Ok(DiscardOutcome::ReviewAgain);
         };
@@ -411,10 +413,10 @@ impl Copy {
             self.review = Some(DiskReview {
                 revision: self.revision,
                 snapshot: Some(current),
-                error: String::new(),
                 notice:
                     "The disk version is now available. Review it and confirm again to discard."
                         .into(),
+                ..Default::default()
             });
             return Ok(DiscardOutcome::ReviewAgain);
         };
@@ -439,8 +441,8 @@ impl Copy {
             self.review = Some(DiskReview {
                 revision: self.revision,
                 snapshot: Some(current),
-                error: String::new(),
                 notice: notice.into(),
+                ..Default::default()
             });
             return Ok(DiscardOutcome::ReviewAgain);
         }
@@ -1326,7 +1328,8 @@ impl App {
                     });
                     let mut refresh = false;
                     let mut discard = false;
-                    if let Some(review) = &d.review {
+                    let pending = d.has_pending();
+                    if let Some(review) = &mut d.review {
                         if !review.notice.is_empty() {
                             ui.colored_label(tokens().warning, &review.notice);
                         } else if review.revision != d.revision {
@@ -1336,8 +1339,10 @@ impl App {
                             );
                         }
                         if let Some(snapshot) = &review.snapshot {
-                            ScrollArea::vertical().max_height(130.).show(ui, |ui| {
-                                ui.monospace(&snapshot.text);
+                            ui.push_id(("disk_review", path), |ui| {
+                                review
+                                    .comparison
+                                    .show(ui, snapshot, &d.base, &d.text, d.revision);
                             });
                         } else {
                             ui.colored_label(tokens().warning, &review.error);
@@ -1345,7 +1350,7 @@ impl App {
                         ui.horizontal_wrapped(|ui| {
                             discard = ui_button_enabled(
                                 ui,
-                                !d.has_pending() && review.snapshot.is_some(),
+                                !pending && review.snapshot.is_some(),
                                 "Discard draft and reload disk version",
                                 ButtonVariant::Danger,
                             )
@@ -1678,7 +1683,7 @@ mod tests {
     use crate::fixture::Fixture;
     use std::fs;
 
-    fn store() -> (Fixture, Arc<Store>) {
+    pub(super) fn store() -> (Fixture, Arc<Store>) {
         let dir = Fixture::new();
         let root = dir.0.join("space");
         fs::create_dir(&root).unwrap();
