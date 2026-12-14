@@ -18,6 +18,10 @@ pub(super) struct Snapshot {
 }
 
 impl Snapshot {
+    pub(super) fn digest(&self) -> [u8; 32] {
+        Sha256::digest(self.raw.as_bytes()).into()
+    }
+
     fn decode(raw: String) -> Self {
         let text = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
         Self { text, raw }
@@ -118,6 +122,7 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct SpanEdit {
     pub span: std::ops::Range<usize>,
     pub replacement: String,

@@ -35,6 +35,7 @@ pub mod gpu;
 mod panels;
 mod reader;
 mod refactor;
+mod replace;
 mod route;
 mod search;
 use crate::{
@@ -78,6 +79,7 @@ pub struct App {
     author: author::Desk,
     batch: Option<batch::Job>,
     rename: Option<refactor::Review>,
+    replace: replace::State,
     folio: folio::Folio,
     update: update::Updater,
     lua: extensions::lua::Engine,
@@ -165,7 +167,10 @@ impl App {
             return;
         }
         if self.author.batch_recovery.is_some() {
+            self.replace.close_review();
             self.recovery_dialog(ctx);
+        } else if self.replace.open() {
+            self.replace_dialog(ctx);
         } else {
             self.rename_dialog(ctx);
         }
@@ -270,6 +275,7 @@ impl App {
             author: author::Desk::open(&root, writer.is_some() && !restore_error),
             batch: None,
             rename: None,
+            replace: Default::default(),
             folio: Default::default(),
             update,
             lua: Default::default(),
@@ -788,6 +794,7 @@ impl eframe::App for App {
             && !self.platform.confirm_reload
             && !self.author.modal()
             && self.rename.is_none()
+            && !self.replace.open()
             && !reader::viewer(ctx)
         {
             self.shortcuts(ctx);

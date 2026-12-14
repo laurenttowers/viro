@@ -1,0 +1,244 @@
+use super::*;
+use crate::{fixture::Fixture, parse};
+use std::fs;
+
+fn setup(ctx: &Context, notes: &[(&str, &str)]) -> (Fixture, App) {
+    let f = Fixture::new();
+    let root = f.0.join("space");
+    for (path, text) in notes {
+        let path = root.join(path);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
+    }
+    let mut files = parse::Files::new();
+    parse::refresh_index(&root, &mut files, &[], true).unwrap();
+    let mut app = App::new(root.clone(), ctx);
+    app.author.reopen_from(Store::at(&root, &f.0));
+    app.g = Arc::new(Graph::build(&files));
+    (f, app)
+}
+
+fn query(find: &str, replacement: &str) -> Query {
+    Query {
+        find: find.into(),
+        replacement: replacement.into(),
+        ..Default::default()
+    }
+}
+
+fn scan(app: &App, query: &Query) -> Result<Preview, String> {
+    query.scan(
+        app.author.batch_store().unwrap(),
+        &app.g.files[..app.g.notes],
+        &protected(&app.author),
+        &batch::Progress::default(),
+    )
+}
+
+fn submit(app: &mut App, ctx: &Context, request: Request) -> Result<(), String> {
+    let mut review = app.replace.review.take().unwrap();
+    let result = app.run_replace(ctx, &mut review, request);
+    app.replace.review = Some(review);
+    app.finish_batch(ctx);
+    result
+}
+
+fn open(app: &mut App, ctx: &Context, q: Query) {
+    app.execute(Action::ReplaceVault, ctx);
+    app.finish_batch(ctx);
+    app.replace.review.as_mut().unwrap().query = q;
+    submit(app, ctx, Request::Preview).unwrap();
+}
+
+#[test]
+fn leftmost_disjoint_literal_matches_and_unicode_word_boundaries() {
+    let ctx = Context::default();
+    let (_f, app) = setup(
+        &ctx,
+        &[("A.md", "aaaaa a.a a\na\nÉté été préété été_ été2 (ÉTÉ)")],
+    );
+    let spans = |q: &Query| {
+        let preview = scan(&app, q).unwrap();
+        preview.files[0]
+            .hits
+            .iter()
+            .map(|h| h.span.clone())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(spans(&query("aa", "b")), [0..2, 2..4]);
+    let literal = spans(&query("a.a", "$1"));
+    assert_eq!(literal.len(), 1);
+    assert_eq!(literal[0], 6..9);
+    assert!(scan(&app, &query("a\na", "")).is_err());
+    assert!(scan(&app, &query("a", "\r")).is_err());
+    let mut q = query("été", "date");
+    q.word = true;
+    assert_eq!(spans(&q).len(), 1);
+    q.ignore_case = true;
+    let preview = scan(&app, &q).unwrap();
+    let file = &preview.files[0];
+    assert_eq!(
+        file.hits
+            .iter()
+            .map(|h| &file.base.text[h.span.clone()])
+            .collect::<Vec<_>>(),
+        ["Été", "été", "ÉTÉ"]
+    );
+}
+
+#[test]
+fn metadata_code_and_links_use_original_line_numbers() {
+    let ctx = Context::default();
+    let (_f, app) = setup(&ctx, &[("A.md", "---\ntitle: apple\n---\napple \x60apple\x60\n~~~rs\napple\n~~~\n[[apple|pear]] [fruit](apple.md)\n\n[ref]: apple.md\n")]);
+    let mut q = query("apple", "plum");
+    let preview = scan(&app, &q).unwrap();
+    let hits = &preview.files[0].hits;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.link)).collect::<Vec<_>>(),
+        [(4, false), (8, true), (8, true), (10, true)]
+    );
+    assert!(hits[0].snippet.contains("plum"));
+    q.code = true;
+    assert_eq!(scan(&app, &q).unwrap().count, 6);
+    q.frontmatter = true;
+    assert_eq!(scan(&app, &q).unwrap().count, 7);
+    q.code = false;
+    assert_eq!(scan(&app, &q).unwrap().count, 5);
+}
+
+#[test]
+fn folder_boundaries_and_caps_do_not_return_partial_batches() {
+    let ctx = Context::default();
+    let (_f, app) = setup(
+        &ctx,
+        &[
+            ("a/x.md", "one"),
+            ("a/sub/y.md", "one"),
+            ("ab/z.md", "one"),
+            ("root.md", "one"),
+        ],
+    );
+    let mut q = query("one", "");
+    q.folder = Some("a".into());
+    q.scope = Scope::Folder;
+    assert_eq!(scan(&app, &q).unwrap().count, 1);
+    q.scope = Scope::Subtree;
+    assert_eq!(scan(&app, &q).unwrap().count, 2);
+    q.folder = Some(String::new());
+    assert_eq!(scan(&app, &q).unwrap().count, 4);
+    let store = app.author.batch_store().unwrap();
+    let paths = vec!["root.md".to_owned(); 501];
+    assert!(q
+        .scan(store, &paths, &BTreeSet::new(), &batch::Progress::default())
+        .err()
+        .unwrap()
+        .contains("500 files"));
+    fs::write(app.root.join("root.md"), "one".repeat(10_001)).unwrap();
+    assert!(scan(&app, &q).err().unwrap().contains("10000 matches"));
+}
+
+#[test]
+fn stale_raw_bytes_abort_all_selected_files_and_preview_can_retry() {
+    let ctx = Context::default();
+    let (_f, mut app) = setup(&ctx, &[("A.md", "one"), ("B.md", "one\r\n")]);
+    open(&mut app, &ctx, query("one", "two"));
+    fs::write(app.root.join("B.md"), "one\n").unwrap();
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    assert_eq!(fs::read_to_string(app.root.join("A.md")).unwrap(), "one");
+    assert!(app.replace.review.as_ref().unwrap().messages[0].contains("B.md"));
+    assert!(app.replace.undo.is_none());
+    submit(&mut app, &ctx, Request::Preview).unwrap();
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    assert_eq!(fs::read_to_string(app.root.join("B.md")).unwrap(), "two\n");
+}
+
+#[test]
+fn recovered_draft_excluded_and_protection_checked_again_on_submit() {
+    let ctx = Context::default();
+    let (f, mut app) = setup(&ctx, &[("A.md", "one"), ("B.md", "one")]);
+    open(&mut app, &ctx, query("one", "two"));
+    let store = app.author.batch_store().unwrap();
+    store
+        .checkpoint("A.md", &store.load("A.md").unwrap(), "draft")
+        .unwrap();
+    app.author.release();
+    app.author.reopen_from(Store::at(&app.root, &f.0));
+    assert!(submit(&mut app, &ctx, Request::Apply)
+        .unwrap_err()
+        .contains("Unsaved draft"));
+    submit(&mut app, &ctx, Request::Preview).unwrap();
+    let preview = app
+        .replace
+        .review
+        .as_ref()
+        .unwrap()
+        .preview
+        .as_ref()
+        .unwrap();
+    assert_eq!(preview.count, 1);
+    assert!(preview.skipped[0].contains("A.md"));
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    assert_eq!(fs::read_to_string(app.root.join("A.md")).unwrap(), "one");
+    assert_eq!(fs::read_to_string(app.root.join("B.md")).unwrap(), "two");
+    assert!(app.author.dirty("A.md"));
+}
+
+#[test]
+fn undo_checks_every_digest_on_open_and_again_at_publication() {
+    let ctx = Context::default();
+    let original = "\u{feff}éé\r\nok\né\r\n";
+    let (_f, mut app) = setup(&ctx, &[("A.md", original), ("B.md", "é!\n")]);
+    open(&mut app, &ctx, query("é", ""));
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    let a = app.root.join("A.md");
+    let b = app.root.join("B.md");
+    let written = "\u{feff}\r\nok\n\r\n";
+    assert_eq!(fs::read_to_string(&a).unwrap(), written);
+    app.open_replace(&ctx);
+    app.finish_batch(&ctx);
+    assert!(app.replace.review.as_ref().unwrap().undo_blocked.is_empty());
+    fs::write(&b, "!\r\n").unwrap();
+    submit(&mut app, &ctx, Request::Undo).unwrap();
+    assert!(app.replace.review.as_ref().unwrap().undo_blocked[0].contains("B.md"));
+    assert_eq!(fs::read_to_string(&a).unwrap(), written);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "!\r\n");
+    app.replace.review = None;
+    app.open_replace(&ctx);
+    app.finish_batch(&ctx);
+    assert!(app.replace.review.as_ref().unwrap().undo_blocked[0].contains("B.md"));
+    fs::write(&b, "!\n").unwrap();
+    app.replace.review = None;
+    app.open_replace(&ctx);
+    app.finish_batch(&ctx);
+    submit(&mut app, &ctx, Request::Undo).unwrap();
+    assert!(app.replace.undo.is_none());
+    assert_eq!(fs::read_to_string(&a).unwrap(), original);
+    assert_eq!(fs::read_to_string(&b).unwrap(), "é!\n");
+}
+
+#[test]
+fn interrupted_replace_uses_shared_recovery_and_restores_exact_bytes() {
+    let ctx = Context::default();
+    let original = "\u{feff}one\r\none\n";
+    let (f, mut app) = setup(&ctx, &[("A.md", original), ("B.md", "one")]);
+    let edits = scan(&app, &query("one", "new")).unwrap().selected("new");
+    let store = app.author.batch_store().unwrap();
+    assert!(std::panic::catch_unwind(|| {
+        let _ = store.apply_batch(&edits, None, |done, _, _| assert_eq!(done, 0));
+    })
+    .is_err());
+    assert_eq!(
+        fs::read_to_string(app.root.join("A.md")).unwrap(),
+        "\u{feff}new\r\nnew\n"
+    );
+    app.author.release();
+    app.author.reopen_from(Store::at(&app.root, &f.0));
+    app.open_replace(&ctx);
+    assert!(!app.replace.open());
+    assert!(app.author.batch_recovery.is_some());
+    let store = app.author.batch_store().unwrap();
+    let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+    assert!(!report.retained);
+    assert_eq!(fs::read_to_string(app.root.join("A.md")).unwrap(), original);
+    assert!(store.check_intent().is_ok());
+}
