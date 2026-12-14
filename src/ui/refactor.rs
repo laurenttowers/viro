@@ -1,7 +1,7 @@
 //! Rename review uses the same all-file inventory and resolver as the graph.
 //! Byte spans refer to immutable LF-normalized note bodies until publication.
 use super::*;
-use crate::parse::{move_links, Index, LinkSpan};
+use crate::parse::{scan_move_links, Index, LinkSpan, MoveLinks};
 use percent_encoding::{utf8_percent_encode, AsciiSet, CONTROLS};
 use std::{
     collections::BTreeMap,
@@ -215,7 +215,19 @@ impl Plan {
             let src = if i == id { to } else { &node.path };
             let moved_folder = i == id && folder(from) != folder(to);
             let mut rewrites = Vec::new();
-            let (links, manual) = move_links(&node.info.source);
+            let MoveLinks {
+                links,
+                manual,
+                ambiguous,
+            } = scan_move_links(&node.info.source);
+            for r in ambiguous {
+                plan.manual += 1;
+                let line = node.info.lines.partition_point(|&off| off <= r.offset);
+                plan.blocked.push(format!(
+                    "{} · line {line} · HTML link requires manual review “{}”",
+                    node.path, r.target
+                ));
+            }
             for r in manual {
                 let old = before.resolve(i, false, &r.target);
                 let actual = after
@@ -354,18 +366,23 @@ impl Plan {
                     .any(|p| p.to_lowercase() == path.to_lowercase())
                     || path.to_lowercase() == to.to_lowercase()
                     || {
-                        let (links, manual) = move_links(text);
-                        links
-                            .into_iter()
-                            .map(|l| l.reference)
-                            .chain(manual)
-                            .any(|r| {
-                                let old = index
-                                    .get_or_insert_with(|| Index::new(&graph.files))
-                                    .resolve_from(path, r.wiki, &r.target);
-                                old.is_some_and(|id| graph.files[id] == from)
-                                    || stem(&r.target) == destination_stem
-                            })
+                        let MoveLinks {
+                            links,
+                            manual,
+                            ambiguous,
+                        } = scan_move_links(text);
+                        !ambiguous.is_empty()
+                            || links
+                                .into_iter()
+                                .map(|l| l.reference)
+                                .chain(manual)
+                                .any(|r| {
+                                    let old = index
+                                        .get_or_insert_with(|| Index::new(&graph.files))
+                                        .resolve_from(path, r.wiki, &r.target);
+                                    old.is_some_and(|id| graph.files[id] == from)
+                                        || stem(&r.target) == destination_stem
+                                })
                     }
             })
             .map(|(path, _, _)| {
@@ -575,8 +592,9 @@ impl App {
         }
         if apply {
             if let Some(preview) = review.preview.take() {
-                if let Err(errors) = self.commit_rename(ctx, preview) {
-                    review.errors = errors;
+                match self.commit_rename(ctx, preview) {
+                    Ok(()) => return,
+                    Err(errors) => review.errors = errors,
                 }
             }
         }
@@ -606,26 +624,31 @@ impl App {
                     });
                 (preview, outcome)
             },
-            |app, ctx, (preview, outcome)| match app.finish_rename(ctx, preview, outcome) {
-                Ok(()) => app.rename = None,
-                Err(errors) => {
-                    if let Some(review) = &mut app.rename {
-                        review.errors = errors;
-                    }
-                }
-            },
+            Self::complete_rename,
         )
         .map_err(|e| vec![e])
+    }
+
+    fn complete_rename(&mut self, ctx: &Context, (preview, outcome): (Preview, BatchOutcome)) {
+        if let Err(errors) = self.finish_rename(ctx, &preview.plan, outcome) {
+            if let Some(recovery) = &mut self.author.batch_recovery {
+                recovery.details = errors;
+            } else {
+                let mut review = Review::new(&preview.plan.movement.expect("validated move").from);
+                review.to = preview.to;
+                review.errors = errors;
+                self.rename = Some(review);
+            }
+        }
     }
 
     fn finish_rename(
         &mut self,
         ctx: &Context,
-        preview: Preview,
+        plan: &Plan,
         result: BatchOutcome,
     ) -> Result<(), Vec<String>> {
-        let plan = preview.plan;
-        let m = plan.movement.expect("validated move");
+        let m = plan.movement.as_ref().expect("validated move");
         self.feed = watch::start(self.root.clone(), ctx.clone());
         let (applied, warning) = match result {
             BatchOutcome::Committed { applied, warning } => (applied, warning),
@@ -946,6 +969,32 @@ mod tests {
     }
 
     #[test]
+    fn ambiguous_html_blocks_apply_and_stray_prose_preserves_incoming_rewrites() {
+        let ctx = Context::default();
+        let (_f, mut app) = space(&ctx);
+        let mut files = parse::Files::new();
+        for html in [
+            "<a href='docs/Old&#46;md'>link</a>",
+            "<div>\n<img src='docs/Old.md'\n</div>",
+        ] {
+            fs::write(app.root.join("Incoming.md"), format!(
+                "if a <b then <a href=\"docs/Old.md\">see</a>\n\nliteral <!-- here <img src='docs/Old.md'>\n\n{html}"
+            )).unwrap();
+            parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+            app.g = Arc::new(Graph::build(&files));
+            let p = preview(&app);
+            assert_eq!(p.plan.changes["Incoming.md"].len(), 2);
+            assert!(p
+                .plan
+                .blocked
+                .iter()
+                .any(|s| s.contains("Incoming.md") && s.contains("manual review")));
+            assert!(app.commit_rename(&ctx, p).is_err());
+            assert!(app.root.join(FROM).exists());
+        }
+    }
+
+    #[test]
     fn unsafe_unindexed_paths_block_apply_and_stale_graph_is_rejected() {
         let ctx = Context::default();
         let (_f, mut app) = space(&ctx);
@@ -995,6 +1044,62 @@ mod tests {
             "external"
         );
         assert!(app.root.join(FROM).exists() && !app.root.join(TO).exists());
+    }
+
+    #[test]
+    fn retained_rename_failure_renders_file_errors_and_backup_locations_in_recovery() {
+        let ctx = Context::default();
+        let (_f, mut app) = space(&ctx);
+        let p = preview(&app);
+        let root = app.root.clone();
+        app.start_batch(
+            &ctx,
+            "Moving note",
+            move |store, _| {
+                let mut outcome =
+                    store.apply_batch(&p.plan.edits, p.plan.movement.as_ref(), |_, _, path| {
+                        if path == TO {
+                            fs::write(root.join(TO), "occupied").unwrap();
+                            fs::write(root.join("Ref.md"), "external").unwrap();
+                        }
+                    });
+                let BatchOutcome::Failed { still_modified, .. } = &mut outcome else {
+                    panic!("expected late collision")
+                };
+                assert_eq!(still_modified[0].0, "Ref.md");
+                // Model ReplaceFileW's displaced concurrent version diagnostic.
+                still_modified[0].1 = "Disk version preserved at Ref.bak".into();
+                (p, outcome)
+            },
+            App::complete_rename,
+        )
+        .unwrap();
+        app.finish_batch(&ctx);
+        assert!(app.rename.is_none());
+        assert!(app.author.batch_store().unwrap().check_intent().is_err());
+        let mut render = || {
+            ctx.run(RawInput::default(), |ctx| {
+                let _scope = app.apply_appearance(ctx);
+                app.batch_dialog(ctx);
+            })
+        };
+        render();
+        render();
+        let output = render();
+        for label in [
+            "Batch recovery",
+            "Rollback failed · Ref.md",
+            "Ref.bak",
+            "Roll back",
+        ] {
+            assert!(
+                output
+                    .shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(label))),
+                "{label}"
+            );
+        }
     }
 
     #[test]

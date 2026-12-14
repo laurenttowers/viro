@@ -9,23 +9,35 @@ pub struct LinkSpan {
 }
 
 pub fn editable_links(source: &str) -> Vec<LinkSpan> {
-    move_links(source).0
+    scan_move_links(source).links
 }
 
 /// Return unspliceable destinations separately so a move can fail closed.
 pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
+    let MoveLinks {
+        links,
+        mut manual,
+        ambiguous,
+    } = scan_move_links(source);
+    manual.extend(ambiguous);
+    manual.sort_unstable_by_key(|r| r.offset);
+    (links, manual)
+}
+
+/// A manual destination can be resolved but not spliced. Ambiguous HTML
+/// cannot be resolved reliably, so it must block even when lookup fails.
+pub struct MoveLinks {
+    pub links: Vec<LinkSpan>,
+    pub manual: Vec<super::Reference>,
+    pub ambiguous: Vec<super::Reference>,
+}
+
+pub fn scan_move_links(source: &str) -> MoveLinks {
     use pulldown_cmark::{Event, Parser, Tag};
     use std::sync::LazyLock;
-    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(
-            r#"(?is)<!--.*?(?:-->|\z)|</?([a-z][\w:-]*)(?:\s(?:[^"'>]|"[^"]*"|'[^']*')*)?/?>"#,
-        )
-        .expect("HTML tag pattern")
-    });
-    static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| {
-        // Consume all values so text inside another quoted attribute is inert.
-        regex::Regex::new(r#"\s([^\s=<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
-            .expect("HTML link attribute pattern")
+    static ENTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]+;)")
+            .expect("HTML character reference")
     });
     let parser = Parser::new(source);
     let mut manual = Vec::new();
@@ -69,57 +81,52 @@ pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
     let mut html = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         match event {
-            Event::Html(_) | Event::InlineHtml(_) => html.push(range),
+            // Individual Html events omit container prefixes and CR bytes.
+            // Use the whole block range so comments can span those gaps.
+            Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_) => html.push(range),
             Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => mask(&mut masked, range),
             _ => {}
         }
     }
-    // Block HTML events can split a single comment or tag across many lines.
-    let mut hidden = Vec::new();
-    let mut code = None;
-    if !html.is_empty() {
-        for tag in TAG.captures_iter(&masked) {
-            let full = tag.get(0).unwrap();
-            let i = html.partition_point(|r| r.end <= full.start());
-            if !html.get(i).is_some_and(|r| r.contains(&full.start())) {
-                continue;
+    let mut ambiguous = Vec::new();
+    let hidden = scan_html(&masked, html, |offset, dest, parsed| {
+        if parsed {
+            // A numeric entity contains '#'. Decode before splitting off the
+            // fragment, but never splice decoded offsets into encoded text.
+            let encoded = ENTITY.find(dest).is_some_and(|m| {
+                let prefix = dest[..m.start()].trim_start();
+                !prefix.contains([':', '?', '#']) && !prefix.starts_with("//")
+            });
+            if !encoded {
+                return report(offset, dest, Some(offset));
             }
-            if let Some((start, name)) = code {
-                if full.as_str().starts_with("</")
-                    && tag
-                        .get(1)
-                        .is_some_and(|t| t.as_str().eq_ignore_ascii_case(name))
-                {
-                    hidden.push(start..full.end());
-                    code = None;
+            let mut known = true;
+            let decoded = ENTITY.replace_all(dest, |cap: &regex::Captures<'_>| {
+                let entity = &cap[0];
+                let mut value = String::new();
+                for event in Parser::new(entity) {
+                    if let Event::Text(text) = event {
+                        value.push_str(&text);
+                    }
                 }
-                continue;
-            }
-            hidden.push(full.range());
-            let Some(name) = tag.get(1) else { continue };
-            if !full.as_str().starts_with("</")
-                && ["pre", "code", "script", "style"]
-                    .iter()
-                    .any(|n| name.as_str().eq_ignore_ascii_case(n))
-            {
-                code = Some((full.start(), name.as_str()));
-            }
-            for cap in ATTR.captures_iter(full.as_str()) {
-                if cap[1].eq_ignore_ascii_case("href") || cap[1].eq_ignore_ascii_case("src") {
-                    let dest = cap.iter().skip(2).flatten().next().unwrap();
-                    let offset = full.start() + dest.start();
-                    report(offset, dest.as_str(), Some(offset));
-                }
+                known &= !value.is_empty() && value != entity;
+                value
+            });
+            if known {
+                return report(offset, &decoded, None);
             }
         }
-    }
-    if let Some((start, _)) = code {
-        hidden.push(start..source.len());
-    }
+        ambiguous.push(super::Reference {
+            offset,
+            wiki: false,
+            target: dest.to_owned(),
+        });
+    });
     for range in hidden {
         mask(&mut masked, range);
     }
-    let mut comment = Some(false);
+    // Real comments are masked. A literal "<!--" in prose must not start one.
+    let mut comment = None;
     let mut base = 0;
     for line in masked.split_inclusive('\n') {
         scan_line(
@@ -137,7 +144,104 @@ pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
     }
     links.sort_unstable_by_key(|l| l.span.start);
     manual.sort_unstable_by_key(|r| r.offset);
-    (links, manual)
+    MoveLinks {
+        links,
+        manual,
+        ambiguous,
+    }
+}
+
+// Markdown prose must never consume a later HTML event, but one block tag
+// or comment can span several lines.
+fn scan_html(
+    source: &str,
+    html: Vec<Range<usize>>,
+    mut report: impl FnMut(usize, &str, bool),
+) -> Vec<Range<usize>> {
+    use std::sync::LazyLock;
+    static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?is)<!--.*?(?:-->|\z)|</?([a-z][\w:-]*)(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>"#,
+        )
+        .expect("HTML tag pattern")
+    });
+    static ATTR: LazyLock<regex::Regex> = LazyLock::new(|| {
+        // Consume all values so text inside another quoted attribute is inert.
+        regex::Regex::new(r#"\s([^\s=<>]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))"#)
+            .expect("HTML link attribute pattern")
+    });
+    static SUSPECT: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)\b(?:href|src)\s*=").expect("HTML link attribute")
+    });
+    static END: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"(?i)</(pre|code|script|style|textarea|title)\s*>")
+            .expect("protected HTML closing tag")
+    });
+    let mut hidden = Vec::new();
+    let mut protected = None;
+    for range in html {
+        let block = &source[range.clone()];
+        let mut pos = 0;
+        while pos < block.len() {
+            if let Some((start, name)) = protected {
+                // Text such as "<!--" in a script must not hide its closing tag.
+                let Some(end) = END
+                    .captures_iter(&block[pos..])
+                    .find(|cap| cap[1].eq_ignore_ascii_case(name))
+                else {
+                    break;
+                };
+                pos += end.get(0).expect("closing tag").end();
+                hidden.push(start..range.start + pos);
+                protected = None;
+                continue;
+            }
+            let tag = TAG.captures_at(block, pos);
+            let full = tag.as_ref().and_then(|cap| cap.get(0));
+            let gap = &block[pos..full.map_or(block.len(), |m| m.start())];
+            if let Some(attr) = SUSPECT.find(gap) {
+                report(range.start + pos + attr.start(), gap.trim(), false);
+            }
+            let (Some(tag), Some(full)) = (tag, full) else {
+                break;
+            };
+            pos = full.end();
+            let start = range.start + full.start();
+            hidden.push(start..range.start + pos);
+            let Some(name) = tag.get(1) else { continue };
+            if !full.as_str().starts_with("</")
+                && ["pre", "code", "script", "style", "textarea", "title"]
+                    .iter()
+                    .any(|n| name.as_str().eq_ignore_ascii_case(n))
+            {
+                protected = Some((start, name.as_str()));
+            }
+            let mut tail = 0;
+            for cap in ATTR.captures_iter(full.as_str()) {
+                let attr = cap.get(0).expect("attribute");
+                if SUSPECT.is_match(&full.as_str()[tail..attr.start()]) {
+                    report(start + tail, full.as_str(), false);
+                }
+                tail = attr.end();
+                if cap[1].eq_ignore_ascii_case("href") || cap[1].eq_ignore_ascii_case("src") {
+                    let dest = cap
+                        .iter()
+                        .skip(2)
+                        .flatten()
+                        .next()
+                        .expect("attribute value");
+                    report(start + dest.start(), dest.as_str(), true);
+                }
+            }
+            if SUSPECT.is_match(&full.as_str()[tail..]) {
+                report(start + tail, full.as_str(), false);
+            }
+        }
+    }
+    if let Some((start, _)) = protected {
+        hidden.push(start..source.len());
+    }
+    hidden
 }
 
 fn mask(source: &mut std::borrow::Cow<'_, str>, range: Range<usize>) {
@@ -381,6 +485,50 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["old.md", "some%20note.md", "old.md", "old.md", "yes"]
         );
+    }
+
+    #[test]
+    fn prose_openers_do_not_consume_later_html_or_markdown() {
+        for prefix in ["if a <b then ", "n <k and ", "literal <!-- here "] {
+            let text = format!("{prefix}<a href=\"Old.md\">see</a> <img src='Old.md'> [[Old]]");
+            let (links, manual) = move_links(&text);
+            assert!(manual.is_empty());
+            assert_eq!(
+                links
+                    .iter()
+                    .map(|l| &text[l.span.clone()])
+                    .collect::<Vec<_>>(),
+                ["Old.md", "Old.md", "Old"],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn multiline_html_comments_ignore_markdown_container_prefixes_and_crlf() {
+        let text = "> <!--\r\n> <a href='hidden.md'>[[hidden]]</a>\r\n> -->\r\n\r\n<a href='visible.md'>ok</a>";
+        let (links, manual) = move_links(text);
+        assert!(manual.is_empty());
+        assert_eq!(links.len(), 1);
+        assert_eq!(links[0].reference.target, "visible.md");
+    }
+
+    #[test]
+    fn html_entities_need_review_and_raw_text_is_inert() {
+        let unresolved = scan_move_links("<img src='Old&#46md'>");
+        assert_eq!(unresolved.ambiguous.len(), 1);
+        for element in ["textarea", "title", "script", "style"] {
+            let text = format!(
+                "<{element}>\n<a href='ignore.md'>[[ignore]]</a>\n</{element}>\n\n\
+                 <a href='Old&#46;md'>see</a> <img src='a&amp;b.md'> <img src='ok.md'>"
+            );
+            let (links, manual) = move_links(&text);
+            assert_eq!(links.len(), 1, "{element}");
+            assert_eq!(&text[links[0].span.clone()], "ok.md");
+            assert_eq!(manual.len(), 2);
+            assert_eq!(manual[0].target, "Old.md");
+            assert_eq!(manual[1].target, "a&b.md");
+        }
     }
 
     #[test]

@@ -587,6 +587,11 @@ pub(super) struct Desk {
     close_again: bool,
 }
 impl Desk {
+    #[cfg(test)]
+    pub(super) fn open_text(&self, path: &str) -> Option<&str> {
+        self.docs.get(path).map(|doc| doc.text.as_str())
+    }
+
     pub(super) fn batch_store(&self) -> Option<&Arc<Store>> {
         self.store.as_ref()
     }

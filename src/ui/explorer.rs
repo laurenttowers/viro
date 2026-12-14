@@ -197,7 +197,9 @@ impl App {
             return;
         }
         if ui_menu_item(ui, Some(Icon::File), "Rename / move…", "", false, true).clicked() {
-            self.rename = Some(refactor::Review::new(&self.g.nodes[i].path));
+            if self.request_batch_entry() {
+                self.rename = Some(refactor::Review::new(&self.g.nodes[i].path));
+            }
             ui.close();
         }
         if ui_menu_item(

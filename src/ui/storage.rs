@@ -161,6 +161,13 @@ pub(super) use batch_recovery::Rollback;
 use batch_recovery::{Intent, PlannedWrite};
 
 const INTENT: &str = "batch.intent";
+// A second JSON value makes even older single-record readers reject rollback.
+const COMMITTED: &[u8] = b"\n{\"committed\":true}\n";
+
+pub(super) struct BatchWarning {
+    pub message: String,
+    pub committed: bool,
+}
 
 pub(super) struct Draft {
     pub name: String,
@@ -179,7 +186,7 @@ pub(super) struct FailedDraft {
 pub(super) struct Recovery {
     pub drafts: Vec<Draft>,
     pub failed: Vec<FailedDraft>,
-    pub batch_warning: Option<String>,
+    pub batch_warning: Option<BatchWarning>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -543,6 +550,33 @@ impl Store {
         }
     }
 
+    pub(super) fn batch_warning(&self) -> Option<BatchWarning> {
+        use io::{Seek, SeekFrom};
+        let error = self.check_intent().err()?;
+        let path = self.drafts.join(INTENT);
+        let committed = || -> io::Result<bool> {
+            check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
+            check_entry(&fs::symlink_metadata(&path)?, false)?;
+            let mut file = File::open(&path)?;
+            let mut tail = [0; COMMITTED.len()];
+            file.seek(SeekFrom::End(-(tail.len() as i64)))?;
+            file.read_exact(&mut tail)?;
+            Ok(tail == COMMITTED)
+        };
+        let committed = committed().unwrap_or(false);
+        Some(BatchWarning {
+            message: if committed {
+                format!(
+                    "The batch completed. Discard its leftover record at {} to enable batches.",
+                    path.display()
+                )
+            } else {
+                error.to_string()
+            },
+            committed,
+        })
+    }
+
     /// O(total file bytes) memory and journal space. Run on a worker. Calls
     /// progress(completed, total, next_path) under the writer lock before each
     /// publication. The callback must not reenter the store.
@@ -606,7 +640,7 @@ impl Store {
         }
 
         let intent = self.drafts.join(INTENT);
-        let journal = || -> io::Result<()> {
+        let journal = || -> io::Result<File> {
             let mut files: Vec<_> = writes
                 .iter()
                 .filter(|(path, _, _)| movement.is_none_or(|m| m.from != *path))
@@ -628,14 +662,18 @@ impl Store {
                 |file| {
                     let mut writer = io::BufWriter::new(file);
                     serde_json::to_writer(&mut writer, &record)?;
-                    writer.flush()
+                    writer.flush()?;
+                    // Retain the original file and EOF position even if cleanup
+                    // later fails because another process denies deletion.
+                    writer.get_ref().try_clone()
                 },
                 |tmp| publish_new(tmp, &intent),
             )
         };
-        if let Err(e) = journal() {
-            return abort(INTENT, e);
-        }
+        let mut journal = match journal() {
+            Ok(file) => file,
+            Err(e) => return abort(INTENT, e),
+        };
 
         let total = writes.len() + usize::from(movement.is_some() || create.is_some());
         let mut completed = 0;
@@ -714,12 +752,24 @@ impl Store {
                 warning,
             };
         }
-        let mut applied: Vec<_> = edits.iter().map(|e| e.path.clone()).collect();
+        let mut applied: Vec<_> = edits
+            .iter()
+            .filter(|e| e.expected_base.is_none() || !e.edits.is_empty())
+            .map(|e| e.path.clone())
+            .collect();
         applied.extend(movement.map(|m| m.to.clone()));
-        BatchOutcome::Committed {
-            applied,
-            warning: cleanup(),
-        }
+        let warning = cleanup().map(|mut warning| {
+            if let Err(e) = journal
+                .write_all(COMMITTED)
+                .and_then(|_| journal.sync_all())
+            {
+                warning.push_str(&format!(
+                    " Could not mark the batch complete. Do not roll it back. {e}"
+                ));
+            }
+            warning
+        });
+        BatchOutcome::Committed { applied, warning }
     }
 
     fn draft_path(&self, name: &str) -> io::Result<PathBuf> {
@@ -834,7 +884,7 @@ impl Store {
         Ok(Recovery {
             drafts,
             failed,
-            batch_warning: self.check_intent().err().map(|e| e.to_string()),
+            batch_warning: self.batch_warning(),
         })
     }
 }
@@ -851,16 +901,16 @@ fn temporary_path(path: &Path) -> PathBuf {
     ))
 }
 
-fn stage_with(
+fn stage_with<T>(
     path: &Path,
-    write: impl FnOnce(&mut File) -> io::Result<()>,
+    write: impl FnOnce(&mut File) -> io::Result<T>,
     publish: impl FnOnce(&Path) -> io::Result<()>,
-) -> io::Result<()> {
+) -> io::Result<T> {
     let tmp = temporary_path(path);
     let mut file = File::create_new(&tmp)?;
-    let written = write(&mut file).and_then(|_| file.sync_all());
+    let written = write(&mut file).and_then(|value| file.sync_all().map(|_| value));
     drop(file);
-    let result = written.and_then(|_| publish(&tmp));
+    let result = written.and_then(|value| publish(&tmp).map(|_| value));
     if result.is_err() {
         let _ = fs::remove_file(&tmp);
     }
@@ -1019,7 +1069,12 @@ mod tests {
             edits: vec![span(0..base.text.len(), "other\n")],
             expected_base: Some(base),
         };
-        let result = store.apply_batch(&[edit], None, |_, _, _| {});
+        let untouched = BatchEdit {
+            path: "Unchanged.md".into(),
+            expected_base: Some(store.create("Unchanged.md", "check only").unwrap()),
+            edits: Vec::new(),
+        };
+        let result = store.apply_batch(&[edit, untouched], None, |_, _, _| {});
         assert!(matches!(result, BatchOutcome::Committed { applied, .. } if applied == ["Ref.md"]));
         assert_eq!(store.load("Ref.md").unwrap().raw, "\u{feff}other\n");
         assert!(!store.drafts.join(INTENT).exists());
@@ -1118,7 +1173,7 @@ mod tests {
         drop(store);
         let store = Store::at(&root, &f.0).unwrap();
         let recovery = store.recover().unwrap();
-        assert!(recovery.batch_warning.unwrap().contains(INTENT));
+        assert!(recovery.batch_warning.unwrap().message.contains(INTENT));
         let path = store.drafts.join(INTENT);
         let record = fs::read_to_string(&path).unwrap();
         let journal: serde_json::Value = serde_json::from_str(&record).unwrap();
@@ -1191,6 +1246,88 @@ mod tests {
     }
 
     #[test]
+    fn untouched_move_without_source_edits_does_not_request_a_reload() {
+        let (_f, store) = setup();
+        let (_, mut movement) = batch(&store);
+        movement.edits.clear();
+        assert!(std::panic::catch_unwind(|| {
+            let _ = store.apply_batch(&[], Some(&movement), |_, _, _| panic!("before move"));
+        })
+        .is_err());
+        let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert_eq!(report.lines.len(), 1);
+        assert!(report.lines[0].contains("Not applied"));
+        assert!(report.restored.is_empty() && report.movement.is_none());
+        assert!(!report.retained);
+        assert_eq!(store.load("Old.md").unwrap(), movement.expected_base);
+    }
+
+    #[test]
+    fn skipped_move_keeps_rewritten_links_and_the_record_for_retry() {
+        for reason in ["changed", "occupied", "protected", "missing"] {
+            let (_f, store) = setup();
+            let (edit, movement) = batch(&store);
+            assert!(std::panic::catch_unwind(|| {
+                let _ = store.apply_batch(&[edit], Some(&movement), |_, _, path| {
+                    assert_ne!(path, "New.md");
+                });
+            })
+            .is_err());
+            let mut protected = BTreeSet::new();
+            fs::rename(store.root.join("Old.md"), store.root.join("New.md")).unwrap();
+            match reason {
+                "changed" => fs::write(store.root.join("New.md"), "autosaved").unwrap(),
+                "occupied" => fs::write(store.root.join("Old.md"), "unrelated").unwrap(),
+                "missing" => fs::remove_file(store.root.join("New.md")).unwrap(),
+                _ => {
+                    protected.insert("new.md".into());
+                }
+            }
+            let report = store.rollback_batch(&protected, |_, _| {}).unwrap();
+            assert!(report.restored.is_empty(), "{reason}");
+            assert!(report.retained && store.check_intent().is_err());
+            assert!(report.lines[1].contains("Kept"));
+            assert!(store.load("Ref.md").unwrap().text.contains("[[New]]"));
+        }
+    }
+
+    #[test]
+    fn retry_after_move_back_respects_open_copies_and_uppercase_hashes() {
+        let (_f, store) = setup();
+        let (edit, movement) = batch(&store);
+        assert!(std::panic::catch_unwind(|| {
+            let _ = store.apply_batch(&[edit], Some(&movement), |_, _, path| {
+                assert_ne!(path, "New.md");
+            });
+        })
+        .is_err());
+        fs::rename(store.root.join("Old.md"), store.root.join("New.md")).unwrap();
+        assert!(std::panic::catch_unwind(|| {
+            let _ = store.rollback_batch(&BTreeSet::new(), |i, _| assert_eq!(i, 0));
+        })
+        .is_err());
+        assert_eq!(store.load("Old.md").unwrap(), movement.expected_base);
+        assert!(!store.root.join("New.md").exists());
+        let report = store
+            .rollback_batch(&BTreeSet::from(["ref.md".into()]), |_, _| {})
+            .unwrap();
+        assert!(report.retained && report.restored.is_empty());
+        assert!(report.lines[0].contains("Not applied"));
+        assert!(report.lines[1].contains("open draft"));
+        assert!(store.load("Ref.md").unwrap().text.contains("[[New]]"));
+        let path = store.drafts.join(INTENT);
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        let hash = &mut journal["files"][0]["sha256"];
+        *hash = hash.as_str().unwrap().to_ascii_uppercase().into();
+        fs::write(path, journal.to_string()).unwrap();
+        let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert_eq!(report.restored, ["Ref.md"]);
+        assert!(!report.retained);
+        assert!(store.load("Ref.md").unwrap().text.contains("[[Old]]"));
+    }
+
+    #[test]
     fn recovery_never_overwrites_a_reused_source_or_unresolved_draft() {
         let (_f, store) = setup();
         let (edit, mut movement) = batch(&store);
@@ -1212,12 +1349,16 @@ mod tests {
         assert_eq!(store.load("Ref.md").unwrap(), base);
         assert!(store.check_intent().is_err());
         store.clear("Ref.md").unwrap();
+        // The unrelated file still occupies the source. Resolve it before retry.
+        let report = store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert!(report.retained && report.restored.is_empty());
+        fs::rename(store.root.join("Old.md"), store.root.join("Unrelated.md")).unwrap();
         assert_eq!(
             store
                 .rollback_batch(&BTreeSet::new(), |_, _| {})
                 .unwrap()
                 .restored,
-            ["Ref.md"]
+            ["Old.md", "Ref.md"]
         );
     }
 
@@ -1255,7 +1396,8 @@ mod tests {
             assert!(store.recover().unwrap().batch_warning.is_some());
             assert!(store.rollback_batch(&BTreeSet::new(), |_, _| {}).is_err());
             assert_eq!(fs::read_to_string(&path).unwrap(), record);
-            store.discard_intent().unwrap();
+            let archive = store.discard_intent().unwrap();
+            assert_eq!(fs::read_to_string(archive).unwrap(), record);
             assert_eq!(
                 &store.load("Ref.md").unwrap(),
                 edit.expected_base.as_ref().unwrap()

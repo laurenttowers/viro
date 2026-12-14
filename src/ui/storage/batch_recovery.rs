@@ -118,10 +118,22 @@ pub(in crate::ui) struct Rollback {
     pub retained: bool,
 }
 
+enum UndoStatus {
+    Restored,
+    Original,
+    Changed,
+}
+
 impl Store {
-    pub(in crate::ui) fn discard_intent(&self) -> io::Result<()> {
+    pub(in crate::ui) fn discard_intent(&self) -> io::Result<PathBuf> {
         let _guard = self.writes.lock().unwrap_or_else(|e| e.into_inner());
-        self.remove_intent()
+        check_entry(&fs::symlink_metadata(&self.drafts)?, true)?;
+        let path = self.drafts.join(INTENT);
+        check_entry(&fs::symlink_metadata(&path)?, false)?;
+        // Legacy journals can be the only remaining copy of the original.
+        let archive = temporary_path(&path).with_extension("batch.intent.discarded");
+        publish_new(&path, &archive)?;
+        Ok(archive)
     }
 
     fn remove_intent(&self) -> io::Result<()> {
@@ -145,6 +157,7 @@ impl Store {
         record.validate()?;
         let mut report = Rollback::default();
         let total = record.files.len();
+        let mut keep_links = false;
         for (i, file) in record.files.into_iter().rev().enumerate() {
             progress(i, total);
             let name = file.path.to_string();
@@ -152,13 +165,36 @@ impl Store {
                 Undo::Move { to, .. } => format!("{to} → {name}"),
                 _ => name.clone(),
             };
-            let status = match self.undo_write(file, protected, &mut report) {
-                Ok(true) => {
+            if keep_links {
+                report
+                    .lines
+                    .push(format!("{label} · Kept · move was not rolled back"));
+                continue;
+            }
+            let movement = matches!(file.undo, Undo::Move { .. });
+            let result = self.undo_write(file, protected, &mut report);
+            // The move is last in the plan and first during rollback. Only
+            // restore dependent links after verifying the original location.
+            if movement
+                && report.movement.is_none()
+                && !matches!(result, Ok(UndoStatus::Restored | UndoStatus::Original))
+            {
+                keep_links = true;
+                report.retained = true;
+            }
+            let status = match result {
+                Ok(UndoStatus::Restored) => {
                     report.restored.push(name);
                     "Restored"
                 }
-                Ok(false) => "Skipped · changed or already original",
-                Err(e) if e.kind() == ErrorKind::NotFound => "Missing",
+                Ok(UndoStatus::Original) => "Not applied or already restored",
+                Ok(UndoStatus::Changed) => "Skipped · changed",
+                Err(e)
+                    if e.kind() == ErrorKind::NotFound
+                        && !(movement && report.movement.is_some()) =>
+                {
+                    "Missing"
+                }
                 Err(e) => {
                     report.retained = true;
                     report
@@ -185,7 +221,7 @@ impl Store {
         file: PlannedWrite<'_>,
         protected: &BTreeSet<String>,
         report: &mut Rollback,
-    ) -> io::Result<bool> {
+    ) -> io::Result<UndoStatus> {
         let path = file.path.as_ref();
         let check = |name: &str| {
             if protected.contains(&name.to_lowercase()) {
@@ -200,18 +236,38 @@ impl Store {
             let dest = check(to)?;
             if dest.path.try_exists()? {
                 if target.path.try_exists()? {
-                    return Ok(false);
+                    return Ok(UndoStatus::Changed);
                 }
                 current = to;
             }
         }
+        if matches!(file.undo, Undo::Create) {
+            let backup = quarantine_path(&target.path, &file.sha256);
+            if backup.try_exists()? {
+                check_entry(&fs::symlink_metadata(&backup)?, false)?;
+                if target.path.try_exists()? || !matches_digest(&backup, &file.sha256)? {
+                    return Err(Error::other(format!(
+                        "Review the preserved file at {}",
+                        backup.display()
+                    )));
+                }
+                fs::remove_file(backup)?;
+                return Ok(UndoStatus::Restored);
+            }
+        }
         let disk = match self.load(current) {
             Ok(disk) => disk,
-            Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(false),
+            Err(e) if e.kind() == ErrorKind::InvalidData => return Ok(UndoStatus::Changed),
             Err(e) => return Err(e),
         };
-        if digest(&disk.raw) != file.sha256 {
-            return Ok(false);
+        if current == path
+            && matches!(&file.undo,
+            Undo::Edit { original } | Undo::Move { original, .. } if original == &disk.raw)
+        {
+            return Ok(UndoStatus::Original);
+        }
+        if !digest(&disk.raw).eq_ignore_ascii_case(&file.sha256) {
+            return Ok(UndoStatus::Changed);
         }
         if current != path || matches!(file.undo, Undo::Create) {
             let (source, handle) = self.writable(current)?;
@@ -219,19 +275,9 @@ impl Store {
             if current == path {
                 // Quarantine first. A concurrent rename must never cause an
                 // unrelated file at the original path to be deleted.
-                let backup = temporary_path(&source.path);
+                let backup = quarantine_path(&source.path, &file.sha256);
                 publish_new(&source.path, &backup)?;
-                if fs::read(&backup).as_deref().ok() != Some(disk.raw.as_bytes()) {
-                    publish_new(&backup, &source.path).map_err(|e| {
-                        Error::other(format!(
-                            "Concurrent change preserved at {}. {e}",
-                            backup.display()
-                        ))
-                    })?;
-                    return Ok(false);
-                }
-                fs::remove_file(&backup)?;
-                return Ok(true);
+                return finish_quarantine(&source.path, &backup, &file.sha256);
             }
             publish_new(&source.path, &target.path)?;
             report.movement = Some((current.to_owned(), path.to_owned()));
@@ -243,6 +289,73 @@ impl Store {
         if original != disk.raw {
             self.replace_locked(path, &disk, &Snapshot::decode(original.into_owned()))?;
         }
-        Ok(true)
+        Ok(UndoStatus::Restored)
+    }
+}
+
+// Include the note name and expected content so a retry can locate only
+// this creation's quarantine after a crash between rename and deletion.
+fn quarantine_path(path: &Path, hash: &str) -> PathBuf {
+    let mut key = Sha256::new();
+    key.update(path.as_os_str().as_encoded_bytes());
+    key.update(hash.to_ascii_lowercase());
+    path.with_file_name(format!(".viro-rollback-{:x}.tmp", key.finalize()))
+}
+
+fn matches_digest(path: &Path, hash: &str) -> io::Result<bool> {
+    Ok(format!("{:x}", Sha256::digest(fs::read(path)?)).eq_ignore_ascii_case(hash))
+}
+
+fn finish_quarantine(path: &Path, backup: &Path, hash: &str) -> io::Result<UndoStatus> {
+    if !matches_digest(backup, hash).unwrap_or(false) {
+        publish_new(backup, path).map_err(|e| {
+            Error::other(format!(
+                "Concurrent change preserved at {}. {e}",
+                backup.display()
+            ))
+        })?;
+        return Ok(UndoStatus::Changed);
+    }
+    fs::remove_file(backup)?;
+    Ok(UndoStatus::Restored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fixture::Fixture;
+
+    #[test]
+    fn quarantined_creation_survives_a_race_and_is_cleaned_up_after_a_crash() {
+        let f = Fixture::new();
+        let root = f.0.join("space");
+        fs::create_dir(&root).unwrap();
+        let store = Store::at(&root, &f.0).unwrap();
+        let path = store.root.join("New.md");
+        let hash = digest("created");
+        let backup = quarantine_path(&path, &hash);
+        fs::write(&backup, "concurrent edit").unwrap();
+        assert!(matches!(
+            finish_quarantine(&path, &backup, &hash),
+            Ok(UndoStatus::Changed)
+        ));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "concurrent edit");
+        fs::rename(&path, store.root.join("Other.md")).unwrap();
+
+        let next = Snapshot::decode("created".into());
+        let record = Intent::new(vec![PlannedWrite::create("New.md", &next)]);
+        fs::write(
+            store.drafts.join(INTENT),
+            serde_json::to_vec(&record).unwrap(),
+        )
+        .unwrap();
+        fs::write(&backup, "unrelated").unwrap();
+        let rollback = || store.rollback_batch(&BTreeSet::new(), |_, _| {}).unwrap();
+        assert!(rollback().retained);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "unrelated");
+        fs::write(&backup, "created").unwrap();
+        assert_eq!(rollback().restored, ["New.md"]);
+        assert!(!backup.exists() && !path.exists());
+        assert!(store.check_intent().is_ok());
     }
 }

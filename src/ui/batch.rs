@@ -30,7 +30,8 @@ impl Progress {
 }
 
 pub(super) struct Recovery {
-    warning: Option<String>,
+    warning: Option<storage::BatchWarning>,
+    pub(super) details: Vec<String>,
     lines: Vec<String>,
     confirm: bool,
     hidden: bool,
@@ -41,9 +42,10 @@ impl Recovery {
         !self.hidden
     }
 
-    pub(super) fn new(warning: String) -> Self {
+    pub(super) fn new(warning: storage::BatchWarning) -> Self {
         Self {
             warning: Some(warning),
+            details: Vec::new(),
             lines: Vec::new(),
             confirm: false,
             hidden: false,
@@ -52,6 +54,15 @@ impl Recovery {
 }
 
 impl App {
+    /// Every batch command checks recovery before opening its review.
+    pub(super) fn request_batch_entry(&mut self) -> bool {
+        if let Some(recovery) = &mut self.author.batch_recovery {
+            recovery.hidden = false;
+            return false;
+        }
+        self.batch.is_none()
+    }
+
     pub(super) fn start_batch<T: Send + 'static>(
         &mut self,
         ctx: &Context,
@@ -114,47 +125,36 @@ impl App {
 
     pub(super) fn finish_batch(&mut self, ctx: &Context) {
         let Some(job) = self.batch.take() else { return };
-        match job.worker.join() {
+        let result = job.worker.join();
+        // Establish recovery first so any job can attach its per-file errors
+        // to the dialog that will actually be shown.
+        if let Some(warning) = self.author.batch_store().and_then(|s| s.batch_warning()) {
+            let recovery = self
+                .author
+                .batch_recovery
+                .get_or_insert_with(|| Recovery::new(warning));
+            recovery.hidden = false;
+            recovery.confirm = false;
+        }
+        match result {
             Ok(finish) => finish(self, ctx),
             Err(_) => {
-                self.rename = None;
                 self.feed = watch::start(self.root.clone(), ctx.clone());
                 self.platform
                     .warning("Batch worker stopped. Review disk changes before retrying.");
             }
         }
-        if let Some(error) = self
-            .author
-            .batch_store()
-            .and_then(|s| s.check_intent().err())
-        {
-            let recovery = self
-                .author
-                .batch_recovery
-                .get_or_insert_with(|| Recovery::new(error.to_string()));
-            recovery.hidden = false;
-            recovery.confirm = false;
-        }
         ctx.request_repaint();
     }
 
-    pub(super) fn batch_dialog(&mut self, ctx: &Context) {
-        if self.batch.is_some()
-            || self.platform.close_failed
-            || self.pending_root.is_some()
-            || self.catalog_exit.is_some()
-        {
-            return;
-        }
+    pub(super) fn recovery_dialog(&mut self, ctx: &Context) {
         let Some(mut recovery) = self.author.batch_recovery.take() else {
-            self.rename_dialog(ctx);
             return;
         };
-        if recovery.hidden && self.rename.is_none() {
+        if recovery.hidden {
             self.author.batch_recovery = Some(recovery);
             return;
         }
-        recovery.hidden = false;
         let mut discard = false;
         let mut rollback = false;
         let mut close = false;
@@ -168,16 +168,16 @@ impl App {
                     .max_height((ctx.content_rect().height() - 230.).clamp(80., 340.))
                     .show(ui, |ui| {
                         if let Some(warning) = &recovery.warning {
-                            ui.colored_label(tokens().warning, warning);
+                            ui.colored_label(tokens().warning, &warning.message);
                         }
-                        for line in &recovery.lines {
+                        for line in recovery.details.iter().chain(&recovery.lines) {
                             ui.label(line);
                         }
                     });
                 if recovery.warning.is_none() {
                     close = ui_button(ui, "Done", ButtonVariant::Primary).clicked();
                 } else if recovery.confirm {
-                    ui.label("Discard this record permanently? Files will stay as they are. You won’t be able to roll back this batch.");
+                    ui.label("Archive this record and leave the files unchanged? Automatic rollback will no longer be available.");
                     ui.horizontal_wrapped(|ui| {
                         if ui_button(ui, "Cancel", ButtonVariant::Ghost).clicked() {
                             recovery.confirm = false;
@@ -185,25 +185,29 @@ impl App {
                         discard = ui_button(ui, "Confirm discard", ButtonVariant::Danger).clicked();
                     });
                 } else {
-                    ui.label("Roll back only files that still match the batch. Changed and missing files will be skipped. Choose Later to review again on the next move or restart.");
+                    let committed = recovery.warning.as_ref().is_some_and(|w| w.committed);
+                    if !committed {
+                        ui.label("Roll back only files that still match the batch. Changed and missing files will be skipped.");
+                    }
+                    ui.label("Choose Later to review again on the next batch or restart.");
                     ui.horizontal_wrapped(|ui| {
                         close = ui_button(ui, "Later", ButtonVariant::Ghost).clicked();
                         recovery.confirm =
                             ui_button(ui, "Discard record", ButtonVariant::Danger).clicked();
-                        rollback = ui_button(ui, "Roll back", ButtonVariant::Primary).clicked();
+                        if !committed {
+                            rollback = ui_button(ui, "Roll back", ButtonVariant::Primary).clicked();
+                        }
                     });
                 }
             },
         );
         if close || modal.should_close() {
-            self.rename = None;
             if recovery.warning.is_none() {
                 return;
             }
             recovery.confirm = false;
             recovery.hidden = true;
         } else if rollback || discard {
-            self.rename = None;
             recovery.confirm = false;
             let protected: BTreeSet<_> = self
                 .author
@@ -219,9 +223,12 @@ impl App {
                 },
                 move |store, progress| {
                     if discard {
-                        store.discard_intent()?;
+                        let archive = store.discard_intent()?;
                         Ok(Rollback {
-                            lines: vec!["Record discarded. Files left unchanged.".into()],
+                            lines: vec![format!(
+                                "Record archived at {}. Files left unchanged.",
+                                archive.display()
+                            )],
                             ..Default::default()
                         })
                     } else {
@@ -241,7 +248,7 @@ impl App {
         let Some(recovery) = &mut self.author.batch_recovery else {
             return;
         };
-        let report = match result {
+        let mut report = match result {
             Ok(report) => report,
             Err(e) => {
                 recovery.lines = vec![e.to_string()];
@@ -259,6 +266,12 @@ impl App {
                 .movement
                 .as_ref()
                 .map(|(a, b)| (a.as_str(), b.as_str()));
+            // The file can move successfully before restoring its text fails.
+            if let Some((_, path)) = &report.movement {
+                if !report.restored.contains(path) {
+                    report.restored.push(path.clone());
+                }
+            }
             self.author.reload_batch(movement, &report.restored);
             if let Some((from, to)) = movement {
                 refactor::restore_path(&mut self.ws, from, to);
@@ -331,6 +344,229 @@ mod tests {
         assert!(app.batch.is_none());
     }
 
+    fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) -> FullOutput {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 680.))),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let _scope = app.apply_appearance(ctx);
+                app.batch_dialog(ctx);
+            },
+        )
+    }
+
+    fn render(ctx: &Context, app: &mut App) -> FullOutput {
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![]);
+        frame(ctx, app, vec![])
+    }
+
+    fn shows(ctx: &Context, app: &mut App, text: &str) -> bool {
+        render(ctx, app)
+            .shapes
+            .iter()
+            .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)))
+    }
+
+    fn click(ctx: &Context, app: &mut App, label: &str) {
+        let pos = render(ctx, app)
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => Some(t.pos + t.galley.size() * 0.5),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("Missing {label}"));
+        for pressed in [true, false] {
+            frame(
+                ctx,
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    }
+
+    fn journal(f: &Fixture) -> std::path::PathBuf {
+        fs::read_dir(&f.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with("drafts-")
+            })
+            .unwrap()
+            .join("batch.intent")
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn locked_committed_journal_never_offers_rollback_on_restart() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+        let ctx = Context::default();
+        let (f, mut app) = setup(&ctx);
+        let store = app.author.batch_store().unwrap();
+        let edit = BatchEdit {
+            path: "Ref.md".into(),
+            expected_base: Some(store.create("Ref.md", "old").unwrap()),
+            edits: vec![SpanEdit {
+                span: 0..3,
+                replacement: "new".into(),
+            }],
+        };
+        let mut lock = None;
+        let result = store.apply_batch(&[edit], None, |_, _, _| {
+            lock = Some(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+                    .open(journal(&f))
+                    .unwrap(),
+            );
+        });
+        assert!(matches!(
+            result,
+            storage::BatchOutcome::Committed {
+                warning: Some(_),
+                ..
+            }
+        ));
+        drop(lock);
+        app.author.release();
+        app.author.reopen_from(Store::at(&app.root, &f.0));
+        assert!(shows(&ctx, &mut app, "The batch completed"));
+        assert!(!shows(&ctx, &mut app, "Roll back"));
+        let store = app.author.batch_store().unwrap();
+        assert!(store.rollback_batch(&BTreeSet::new(), |_, _| {}).is_err());
+        assert_eq!(store.load("Ref.md").unwrap().text, "new");
+        click(&ctx, &mut app, "Discard record");
+        click(&ctx, &mut app, "Confirm discard");
+        app.finish_batch(&ctx);
+        assert!(app.author.batch_store().unwrap().check_intent().is_ok());
+    }
+
+    #[test]
+    fn legacy_dialog_reopens_for_any_batch_and_archives_the_only_original() {
+        let ctx = Context::default();
+        let (f, mut app) = setup(&ctx);
+        let path = journal(&f);
+        let legacy = r#"{"files":[{"path":"Ref.md","original":"only copy","replacement":"current"}],"movement":null}"#;
+        fs::write(&path, legacy).unwrap();
+        app.author.release();
+        app.author.reopen_from(Store::at(&app.root, &f.0));
+        click(&ctx, &mut app, "Later");
+        assert!(!app.author.modal());
+        assert!(!app.request_batch_entry());
+        assert!(app.rename.is_none());
+        click(&ctx, &mut app, "Roll back");
+        app.finish_batch(&ctx);
+        assert!(shows(&ctx, &mut app, "Older or unreadable"));
+        assert_eq!(fs::read_to_string(&path).unwrap(), legacy);
+        click(&ctx, &mut app, "Discard record");
+        click(&ctx, &mut app, "Confirm discard");
+        app.finish_batch(&ctx);
+        assert!(shows(&ctx, &mut app, "Record archived at"));
+        assert!(!path.exists());
+        assert!(fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| fs::read_to_string(e.path()).is_ok_and(|s| s == legacy)));
+        click(&ctx, &mut app, "Done");
+        assert!(app.request_batch_entry());
+    }
+
+    #[test]
+    fn move_rollback_rebinds_the_open_copy_and_workspace() {
+        let ctx = Context::default();
+        let (f, mut app) = setup(&ctx);
+        let store = app.author.batch_store().unwrap();
+        let movement = storage::BatchMove {
+            from: "Old.md".into(),
+            to: "New.md".into(),
+            expected_base: store.create("Old.md", "old").unwrap(),
+            edits: vec![SpanEdit {
+                span: 0..3,
+                replacement: "new".into(),
+            }],
+        };
+        assert!(std::panic::catch_unwind(|| {
+            let _ = store.apply_batch(&[], Some(&movement), |done, _, _| assert_eq!(done, 0));
+        })
+        .is_err());
+        fs::rename(app.root.join("Old.md"), app.root.join("New.md")).unwrap();
+        app.author.release();
+        app.author.reopen_from(Store::at(&app.root, &f.0));
+        app.visit(
+            Place {
+                view: View::Note,
+                path: "New.md".into(),
+                ..Default::default()
+            },
+            0,
+        );
+        app.edit_current(true);
+        assert_eq!(app.author.open_text("New.md"), Some("new"));
+        click(&ctx, &mut app, "Roll back");
+        app.finish_batch(&ctx);
+        assert_eq!(app.ws.current().page.path, "Old.md");
+        assert_eq!(app.author.open_text("New.md"), None);
+        assert_eq!(app.author.open_text("Old.md"), Some("old"));
+        assert!(app.platform.rebuilding);
+        assert!(!app.root.join("New.md").exists());
+        click(&ctx, &mut app, "Done");
+    }
+
+    #[test]
+    fn move_back_rekeys_the_copy_even_when_text_restore_fails() {
+        let ctx = Context::default();
+        let (_f, mut app) = setup(&ctx);
+        app.author
+            .batch_store()
+            .unwrap()
+            .create("New.md", "new")
+            .unwrap();
+        app.visit(
+            Place {
+                view: View::Note,
+                path: "New.md".into(),
+                ..Default::default()
+            },
+            0,
+        );
+        app.edit_current(true);
+        fs::rename(app.root.join("New.md"), app.root.join("Old.md")).unwrap();
+        app.author.batch_recovery = Some(Recovery::new(storage::BatchWarning {
+            message: "Interrupted".into(),
+            committed: false,
+        }));
+        app.finish_recovery(
+            &ctx,
+            Ok(Rollback {
+                movement: Some(("New.md".into(), "Old.md".into())),
+                lines: vec!["Could not restore".into()],
+                retained: true,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(app.ws.current().page.path, "Old.md");
+        assert_eq!(app.author.open_text("New.md"), None);
+        assert_eq!(app.author.open_text("Old.md"), Some("new"));
+    }
+
     #[test]
     fn rendered_startup_recovery_requires_confirmation_for_discard() {
         for discard in [true, false] {
@@ -351,48 +587,7 @@ mod tests {
             .is_err());
             app.author.release();
             app.author.reopen_from(Store::at(&app.root, &f.0));
-            let frame = |app: &mut App, events| {
-                ctx.run(
-                    RawInput {
-                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(840., 680.))),
-                        events,
-                        ..Default::default()
-                    },
-                    |ctx| {
-                        let _scope = app.apply_appearance(ctx);
-                        app.batch_dialog(ctx);
-                    },
-                )
-            };
-            let click = |app: &mut App, label: &str| {
-                frame(app, vec![]);
-                frame(app, vec![]);
-                let out = frame(app, vec![]);
-                let pos = out
-                    .shapes
-                    .iter()
-                    .find_map(|s| match &s.shape {
-                        Shape::Text(t) if t.galley.text() == label => {
-                            Some(t.pos + t.galley.size() * 0.5)
-                        }
-                        _ => None,
-                    })
-                    .unwrap_or_else(|| panic!("Missing {label}"));
-                for pressed in [true, false] {
-                    frame(
-                        app,
-                        vec![
-                            Event::PointerMoved(pos),
-                            Event::PointerButton {
-                                pos,
-                                button: PointerButton::Primary,
-                                pressed,
-                                modifiers: Modifiers::NONE,
-                            },
-                        ],
-                    );
-                }
-            };
+            let click = |app: &mut App, label: &str| click(&ctx, app, label);
             click(&mut app, "Discard record");
             assert!(app.batch.is_none());
             assert!(app.author.batch_store().unwrap().check_intent().is_err());

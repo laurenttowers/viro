@@ -156,6 +156,21 @@ fn read_session(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
     Ok(data)
 }
 impl App {
+    fn batch_dialog(&mut self, ctx: &Context) {
+        if self.batch.is_some()
+            || self.platform.close_failed
+            || self.pending_root.is_some()
+            || self.catalog_exit.is_some()
+        {
+            return;
+        }
+        if self.author.batch_recovery.is_some() {
+            self.recovery_dialog(ctx);
+        } else {
+            self.rename_dialog(ctx);
+        }
+    }
+
     #[cfg(test)]
     pub fn new(root: PathBuf, ctx: &Context) -> Self {
         Self::open(root, ctx, Default::default(), false)
