@@ -109,7 +109,7 @@ pub(in crate::ui) struct Preview {
     pub(in crate::ui) follow_source: bool,
     pending_jump: Option<(u64, usize)>,
     last_caret: Option<(u64, usize)>,
-    last_anchor: Option<usize>,
+    last_paragraph: Option<usize>,
 }
 
 impl Document {
@@ -122,20 +122,27 @@ impl Document {
         let end = self
             .paragraphs
             .partition_point(|p| p.source_start().is_some_and(|start| start <= offset));
-        let p = self.paragraphs.get(end.saturating_sub(1))?;
+        let index = end.saturating_sub(1);
+        let p = self.paragraphs.get(index)?;
         let start = p.source_start()?;
         let mark = if p.anchor(&self.raw, offset).is_some() {
             offset
         } else {
             start
         };
-        Some((start, mark))
+        Some((index, mark))
     }
 }
 
 impl Preview {
     pub(in crate::ui) fn show_passage(&mut self, revision: u64, offset: usize) {
         self.pending_jump = Some((revision, offset));
+    }
+
+    pub(in crate::ui) fn leave_split(&mut self) {
+        self.pending_jump = None;
+        self.last_caret = None;
+        self.last_paragraph = None;
     }
 
     fn passage_mark(&mut self, revision: u64, editor: &editor::Editor) -> Option<usize> {
@@ -147,14 +154,21 @@ impl Preview {
         let caret = (revision, editor.caret_index());
         if !self.follow_source {
             self.last_caret = None;
-            self.last_anchor = None;
-        } else if self.last_caret.replace(caret) != Some(caret) {
-            // Only convert character indices when the caret or text changed.
-            if let Some((anchor, mark)) = doc.passage(editor.caret_byte(&doc.raw)) {
-                let previous = self.last_anchor.replace(anchor);
-                if requested.is_none() && previous.is_some_and(|old| old != anchor) {
+            self.last_paragraph = None;
+        } else if self.last_caret != Some(caret) {
+            // Edits above the caret can shift byte offsets, or even change the
+            // paragraph under a stationary caret. Refresh the baseline either way.
+            let moved = self
+                .last_caret
+                .replace(caret)
+                .is_some_and(|(_, old)| old != caret.1);
+            if let Some((index, mark)) = doc.passage(editor.caret_byte(&doc.raw)) {
+                let previous = self.last_paragraph.replace(index);
+                if requested.is_none() && moved && previous.is_some_and(|old| old != index) {
                     return Some(mark);
                 }
+            } else {
+                self.last_paragraph = None;
             }
         }
         requested.and_then(|(_, offset)| doc.passage(offset).map(|(_, mark)| mark))
@@ -218,6 +232,10 @@ impl Preview {
         text: &str,
         source: Option<&editor::Editor>,
     ) -> Option<PreviewAction> {
+        let source = source.filter(|_| !app.drawing_other);
+        if source.is_none() {
+            self.leave_split();
+        }
         if id >= app.g.notes {
             return None;
         }
@@ -253,7 +271,6 @@ impl Preview {
         if !current {
             self.request(ui.ctx(), &app.g, version, text);
         }
-        let source = source.filter(|_| !app.drawing_other);
         let mark = source
             .filter(|_| current)
             .and_then(|editor| self.passage_mark(revision, editor));
@@ -525,6 +542,55 @@ mod tests {
         preview.follow_source = false;
         assert!(editor.select_match(text, first..first));
         assert_eq!(preview.passage_mark(6, &editor), None);
+    }
+
+    #[test]
+    fn follow_ignores_edits_above_the_caret_then_tracks_the_next_block_once() {
+        let g = graph();
+        let text = "Title\n\nCurrent paragraph\n\nNext";
+        let mut preview = ready_preview(&g, text);
+        preview.follow_source = true;
+        let mut editor = editor::Editor::default();
+        let caret = text.find("paragraph").unwrap();
+        assert!(editor.select_match(text, caret..caret));
+        assert_eq!(preview.passage_mark(4, &editor), None);
+
+        let edited = "New title\n\nCurrent paragraph\n\nNext";
+        preview.shown = ready_preview(&g, edited).shown;
+        preview.shown.as_mut().unwrap().0.revision = 5;
+        let shifted = edited.find("paragraph").unwrap();
+        assert!(editor.select_match(edited, shifted..shifted));
+        assert_eq!(preview.passage_mark(5, &editor), None);
+
+        // A revision can also change the block index under a stationary caret.
+        let split = "New\n\ntitle\n\nCurrent paragraph\n\nNext";
+        preview.shown = ready_preview(&g, split).shown;
+        preview.shown.as_mut().unwrap().0.revision = 6;
+        assert_eq!(preview.passage_mark(6, &editor), None);
+        let next = split.find("Next").unwrap();
+        assert!(editor.select_match(split, next..next));
+        assert_eq!(preview.passage_mark(6, &editor), Some(next));
+        assert_eq!(preview.passage_mark(6, &editor), None);
+    }
+
+    #[test]
+    fn leaving_split_discards_a_pending_passage_jump() {
+        let ctx = Context::default();
+        let mut app = App::new(PathBuf::from("tests/fixtures/preview-jump"), &ctx);
+        app.g = graph();
+        let text = "First\n\nSecond";
+        let mut preview = ready_preview(&app.g, text);
+        let editor = editor::Editor::default();
+        for other in [false, true] {
+            app.drawing_other = other;
+            preview.show_passage(4, text.find("Second").unwrap());
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    preview.show(ui, &app, 0, 4, text, other.then_some(&editor));
+                });
+            });
+            assert_eq!(preview.passage_mark(4, &editor), None);
+        }
     }
 
     #[test]

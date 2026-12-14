@@ -1384,6 +1384,10 @@ impl App {
         };
         let mut action = None;
         let mut create = None;
+        // Write and the saved Read view bypass Preview::show entirely.
+        if !rendered || mode == Mode::Write || id.is_none() {
+            d.preview.leave_split();
+        }
         if rendered {
             if !other && mode != Mode::Read {
                 if let Some(jump) = self.author.take_jump(path) {

@@ -7,6 +7,7 @@ const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINES: usize = 8192;
 const MAX_LINE_BYTES: usize = 4096;
 const MAX_CELLS: usize = 1_000_000;
+const MAX_EDIT_DISTANCE: usize = 256;
 const DISK_PAGE_BYTES: usize = 8192;
 
 #[derive(Default)]
@@ -90,7 +91,7 @@ fn lines(text: &str) -> Option<Vec<&str>> {
     }
     let mut lines = Vec::new();
     for line in text.split_inclusive('\n') {
-        if lines.len() == MAX_LINES || line.len() > MAX_LINE_BYTES {
+        if lines.len() == MAX_LINES {
             return None;
         }
         lines.push(line);
@@ -99,7 +100,6 @@ fn lines(text: &str) -> Option<Vec<&str>> {
 }
 
 // Trim common edges before budgeting the longest-common-subsequence table.
-// Prefer removing disk lines on ties, so replacements always read '-' then '+'.
 fn edits(disk: &[&str], draft: &[&str]) -> Option<Vec<Edit>> {
     let prefix = disk.iter().zip(draft).take_while(|(a, b)| a == b).count();
     let suffix = disk[prefix..]
@@ -110,11 +110,6 @@ fn edits(disk: &[&str], draft: &[&str]) -> Option<Vec<Edit>> {
         .count();
     let a = &disk[prefix..disk.len() - suffix];
     let b = &draft[prefix..draft.len() - suffix];
-    let stride = b.len() + 1;
-    let cells = (a.len() + 1) * stride;
-    if cells > MAX_CELLS {
-        return None;
-    }
     // Intern once so even long, nearly identical lines cost one integer
     // comparison per cell. IDs are assigned in input order.
     let mut ids = std::collections::HashMap::new();
@@ -127,6 +122,21 @@ fn edits(disk: &[&str], draft: &[&str]) -> Option<Vec<Edit>> {
         })
         .collect();
     let (left, right) = keys.split_at(a.len());
+    let mut out = Vec::with_capacity(disk.len() + draft.len());
+    out.extend((0..prefix).map(|i| Edit::Same(i, i)));
+    if (left.len() + 1) * (right.len() + 1) <= MAX_CELLS {
+        lcs_edits(left, right, prefix, &mut out);
+    } else {
+        myers_edits(left, right, prefix, &mut out)?;
+    }
+    out.extend((0..suffix).map(|k| Edit::Same(disk.len() - suffix + k, draft.len() - suffix + k)));
+    Some(out)
+}
+
+// Prefer removing disk lines on ties, so replacements always read '-' then '+'.
+fn lcs_edits(left: &[usize], right: &[usize], prefix: usize, out: &mut Vec<Edit>) {
+    let stride = right.len() + 1;
+    let cells = (left.len() + 1) * stride;
     let mut lcs = vec![0u16; cells];
     for (i, x) in left.iter().enumerate().rev() {
         for (j, y) in right.iter().enumerate().rev() {
@@ -138,8 +148,6 @@ fn edits(disk: &[&str], draft: &[&str]) -> Option<Vec<Edit>> {
             };
         }
     }
-    let mut out = Vec::with_capacity(disk.len() + draft.len());
-    out.extend((0..prefix).map(|i| Edit::Same(i, i)));
     let (mut i, mut j) = (0, 0);
     while i < left.len() || j < right.len() {
         let k = i * stride + j;
@@ -155,8 +163,81 @@ fn edits(disk: &[&str], draft: &[&str]) -> Option<Vec<Edit>> {
             j += 1;
         }
     }
-    out.extend((0..suffix).map(|k| Edit::Same(disk.len() - suffix + k, draft.len() - suffix + k)));
-    Some(out)
+}
+
+// For large spans, bound work by edit distance instead of the distance
+// between edits. Each trace row stores the furthest disk index reachable
+// with d edits, indexed by the number of removals (one entry per diagonal).
+fn myers_edits(left: &[usize], right: &[usize], prefix: usize, out: &mut Vec<Edit>) -> Option<()> {
+    fn predecessor(previous: &[usize], removed: usize) -> usize {
+        if removed > 0 && (removed == previous.len() || previous[removed - 1] >= previous[removed])
+        {
+            removed - 1
+        } else {
+            removed
+        }
+    }
+
+    // The common prefix has already been consumed. Keeping only d + 1
+    // positions per row bounds the entire traceback to about 33k entries.
+    let mut trace = vec![vec![0]];
+    let mut removed = 'search: {
+        for d in 1..=MAX_EDIT_DISTANCE {
+            let previous = &trace[d - 1];
+            let mut row = Vec::with_capacity(d + 1);
+            for removed in 0..=d {
+                let prev = predecessor(previous, removed);
+                let mut x = previous[prev] + (removed - prev);
+                // x - y = removals - additions on this diagonal.
+                let mut y = x + d - 2 * removed;
+                while x < left.len() && y < right.len() && left[x] == right[y] {
+                    x += 1;
+                    y += 1;
+                }
+                if x == left.len() && y == right.len() {
+                    break 'search removed;
+                }
+                row.push(x);
+            }
+            trace.push(row);
+        }
+        return None;
+    };
+
+    // Walk back over each run of matching lines and the edit preceding it.
+    let start = out.len();
+    let (mut x, mut y) = (left.len(), right.len());
+    for (d, previous) in trace.iter().enumerate().rev() {
+        let prev = predecessor(previous, removed);
+        let px = previous[prev];
+        let py = px + d - 2 * prev;
+        while x > px && y > py {
+            x -= 1;
+            y -= 1;
+            out.push(Edit::Same(prefix + x, prefix + y));
+        }
+        out.push(if removed == prev {
+            Edit::Add(prefix + py)
+        } else {
+            Edit::Remove(prefix + px)
+        });
+        (x, y, removed) = (px, py, prev);
+    }
+    out[start..].reverse();
+    Some(())
+}
+
+fn display_line(line: &str) -> String {
+    let body = line.strip_suffix('\n').unwrap_or(line);
+    let end = body.floor_char_boundary(MAX_LINE_BYTES);
+    let mut text = body[..end].to_owned();
+    if end < body.len() {
+        text.push_str(&format!("… (+{} bytes)", body.len() - end));
+    }
+    if !line.ends_with('\n') {
+        text.push_str("  [no final newline]");
+    }
+    text
 }
 
 fn changes(disk: &str, draft: &str, context: usize) -> Option<Changes> {
@@ -185,16 +266,19 @@ fn changes(disk: &str, draft: &str, context: usize) -> Option<Changes> {
         rows.push(Row::Header(starts.len()));
         starts.push(rows.len() - 1);
         for edit in &edits[range] {
-            let line = |s: &str| match s.strip_suffix('\n') {
-                Some(body) => body.to_owned(),
-                None => format!("{s}  [no final newline]"),
-            };
             rows.push(match *edit {
-                Edit::Same(i, j) => {
-                    Row::Context(format!("  {:>4} {:>4}  {}", i + 1, j + 1, line(disk[i])))
+                Edit::Same(i, j) => Row::Context(format!(
+                    "  {:>4} {:>4}  {}",
+                    i + 1,
+                    j + 1,
+                    display_line(disk[i])
+                )),
+                Edit::Remove(i) => {
+                    Row::Removed(format!("- {:>4}       {}", i + 1, display_line(disk[i])))
                 }
-                Edit::Remove(i) => Row::Removed(format!("- {:>4}       {}", i + 1, line(disk[i]))),
-                Edit::Add(j) => Row::Added(format!("+      {:>4}  {}", j + 1, line(draft[j]))),
+                Edit::Add(j) => {
+                    Row::Added(format!("+      {:>4}  {}", j + 1, display_line(draft[j])))
+                }
             });
         }
     }
@@ -263,7 +347,7 @@ impl Changes {
         let next = self
             .active
             .saturating_add_signed(by)
-            .min(self.starts.len() - 1);
+            .min(self.starts.len().saturating_sub(1));
         let changed = next != self.active;
         self.active = next;
         changed
@@ -423,7 +507,7 @@ mod tests {
         assert!(changes(&many, "", 2).is_none());
         assert!(changes(&"a\n".repeat(1000), &"b\n".repeat(1000), 2).is_none());
         let long = format!("{}🍎tail", "a".repeat(DISK_PAGE_BYTES - 1));
-        assert!(changes(&long, "draft", 2).is_none());
+        assert!(changes(&"a".repeat(MAX_BYTES + 1), "draft", 2).is_none());
         assert_eq!(
             format!("{}{}", disk_page(&long, 0), disk_page(&long, 1)),
             long
@@ -439,6 +523,47 @@ mod tests {
     }
 
     #[test]
+    fn long_lines_compare_in_full_and_only_the_display_is_shortened() {
+        let prefix = "a".repeat(MAX_LINE_BYTES - 1);
+        let common = format!("{prefix}🍎{}", "b".repeat(1200));
+        let disk = format!("{common}x\n");
+        let draft = format!("{common}y\n");
+        let c = changes(&disk, &draft, CONTEXT).unwrap();
+        assert_eq!((c.added, c.removed), (1, 1));
+        let display = format!("{prefix}… (+1205 bytes)");
+        assert!(matches!(&c.rows[1], Row::Removed(s) if s == &format!("-    1       {display}")));
+        assert!(matches!(&c.rows[2], Row::Added(s) if s == &format!("+         1  {display}")));
+    }
+
+    #[test]
+    fn distant_edits_produce_two_exact_hunks() {
+        let middle = "unchanged\n".repeat(1487);
+        let tail = "tail\n".repeat(20);
+        let disk = format!("first\nold title\n{middle}old footer\n{tail}");
+        let draft = format!("first\nnew title\n{middle}new footer\n{tail}");
+        let c = changes(&disk, &draft, CONTEXT).unwrap();
+        assert_eq!((c.added, c.removed), (2, 2));
+        assert_eq!(c.starts, [0, 6]);
+        assert!(matches!(&c.rows[2], Row::Removed(s) if s == "-    2       old title"));
+        assert!(matches!(&c.rows[3], Row::Added(s) if s == "+         2  new title"));
+        assert!(matches!(&c.rows[9], Row::Removed(s) if s == "- 1490       old footer"));
+        assert!(matches!(&c.rows[10], Row::Added(s) if s == "+      1490  new footer"));
+    }
+
+    #[test]
+    fn distant_insertions_and_deletions_keep_independent_line_numbers() {
+        let middle = "body\n".repeat(1500);
+        let disk = format!("{middle}end\n");
+        let draft = format!("one\ntwo\n{middle}");
+        let c = changes(&disk, &draft, 1).unwrap();
+        assert_eq!((c.added, c.removed), (2, 1));
+        assert_eq!(c.starts, [0, 4]);
+        assert!(matches!(&c.rows[3], Row::Context(s) if s == "     1    3  body"));
+        assert!(matches!(&c.rows[5], Row::Context(s) if s == "  1500 1502  body"));
+        assert!(matches!(&c.rows[6], Row::Removed(s) if s == "- 1501       end"));
+    }
+
+    #[test]
     fn cursor_stops_at_first_and_last_hunk() {
         let mut c = changes("a\nkeep\nb\n", "A\nkeep\nB\n", 0).unwrap();
         assert!(!c.step(-1));
@@ -447,6 +572,7 @@ mod tests {
         assert!(!c.step(1));
         assert!(c.step(-1));
         assert_eq!(c.active, 0);
+        assert!(!changes("", "", 0).unwrap().step(1));
     }
 
     #[test]
