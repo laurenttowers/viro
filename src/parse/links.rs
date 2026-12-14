@@ -1,5 +1,11 @@
 use percent_encoding::percent_decode_str;
 use std::ops::Range;
+use std::sync::LazyLock;
+
+static ENTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]+;)")
+        .expect("HTML character reference")
+});
 
 /// Only the destination path, excluding wrappers, alias, title and fragment.
 /// Offsets are bytes in the supplied source, even for CRLF and UTF-8 BOM input.
@@ -15,10 +21,43 @@ pub fn editable_links(source: &str) -> Vec<LinkSpan> {
 /// Source ranges for literal edit warnings, including URLs that never
 /// participate in vault moves. Keep aliases, titles and fragments out.
 pub fn link_target_spans(source: &str) -> impl Iterator<Item = Range<usize>> {
-    scan_source_links(source, true)
-        .links
-        .into_iter()
-        .map(|l| l.span)
+    let mut spans = Vec::new();
+    scan_source_links(source, Some(&mut spans));
+    spans.sort_unstable_by_key(|r| r.start);
+    spans.into_iter()
+}
+
+/// Measure the original bytes before entity decoding or URL unescaping.
+fn warn_target(spans: &mut Vec<Range<usize>>, start: usize, dest: &str) {
+    let end = dest
+        .match_indices('#')
+        .find(|(i, _)| {
+            let numeric_entity = dest[..*i].ends_with('&')
+                && ENTITY
+                    .find_at(dest, i - 1)
+                    .is_some_and(|m| m.start() == i - 1);
+            !numeric_entity && !escaped_at(dest, *i)
+        })
+        .map_or(dest.len(), |(i, _)| i);
+    if end != 0 {
+        spans.push(start..start + end);
+    }
+}
+
+/// The parser already bounded the link or definition. Only isolate its
+/// destination from optional angle brackets, whitespace and the title.
+fn warn_markdown(spans: &mut Vec<Range<usize>>, end: usize, tail: &str) {
+    let tail = tail.trim_start_matches([' ', '\t', '\n', '\r']);
+    let (rest, len) = if let Some(rest) = tail.strip_prefix('<') {
+        let close = rest.match_indices('>').find(|(i, _)| !escaped_at(rest, *i));
+        (rest, close.map_or(rest.len(), |(i, _)| i))
+    } else {
+        (
+            tail,
+            tail.find([' ', '\t', '\n', '\r']).unwrap_or(tail.len()),
+        )
+    };
+    warn_target(spans, end - rest.len(), &rest[..len]);
 }
 
 /// Return unspliceable destinations separately so a move can fail closed.
@@ -42,22 +81,17 @@ pub struct MoveLinks {
 }
 
 pub fn scan_move_links(source: &str) -> MoveLinks {
-    scan_source_links(source, false)
+    scan_source_links(source, None)
 }
 
-fn scan_source_links(source: &str, include_external: bool) -> MoveLinks {
-    use pulldown_cmark::{Event, LinkType, Parser, Tag};
-    use std::sync::LazyLock;
-    static ENTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]+;)")
-            .expect("HTML character reference")
-    });
+fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>) -> MoveLinks {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag, TagEnd};
     let parser = Parser::new(source);
     let mut manual = Vec::new();
     let mut links = Vec::new();
     let mut report = |offset, dest: &str, start: Option<usize>| {
         let raw = dest.split(['#', '?']).next().unwrap_or_default().trim();
-        if !raw.is_empty() && (include_external || (!raw.contains(':') && !raw.starts_with("//"))) {
+        if !raw.is_empty() && !raw.contains(':') && !raw.starts_with("//") {
             let reference = super::Reference {
                 offset,
                 wiki: false,
@@ -77,39 +111,79 @@ fn scan_source_links(source: &str, include_external: bool) -> MoveLinks {
     let mut masked = std::borrow::Cow::Borrowed(source);
     for (_, def) in parser.reference_definitions().iter() {
         let text = &source[def.span.clone()];
-        let start = text
+        let tail = text
             .match_indices("]:")
             .find(|(i, _)| !escaped_at(text, *i))
-            .and_then(|(i, _)| {
-                let rest = text[i + 2..].trim_start();
+            .map(|(i, _)| &text[i + 2..]);
+        if let Some(spans) = &mut warnings {
+            if let Some(tail) = tail {
+                warn_markdown(spans, def.span.end, tail);
+            }
+        } else {
+            let start = tail.and_then(|tail| {
+                let rest = tail.trim_start();
                 let rest = rest.strip_prefix('<').unwrap_or(rest);
                 rest.starts_with(def.dest.as_ref())
                     .then_some(def.span.end - rest.len())
             });
-        report(def.span.start, &def.dest, start);
+            report(def.span.start, &def.dest, start);
+        }
         mask(&mut masked, def.span.clone());
     }
     // Mask code before scanning so comment markers inside multiline code
     // cannot absorb subsequent prose. Keep every original byte offset.
     let mut html = Vec::new();
+    let mut previous_end = 0;
     for (event, range) in parser.into_offset_iter() {
-        match event {
+        let end = range.end;
+        match (event, warnings.as_deref_mut()) {
             // Individual Html events omit container prefixes and CR bytes.
             // Use the whole block range so comments can span those gaps.
-            Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_) => html.push(range),
-            Event::Start(Tag::Link {
-                link_type: LinkType::Autolink | LinkType::Email,
-                ..
-            }) if include_external => {
+            (Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_), _) => html.push(range),
+            (
+                Event::Start(Tag::Link {
+                    link_type: LinkType::Autolink | LinkType::Email,
+                    ..
+                }),
+                Some(spans),
+            ) => {
                 let start = range.start + 1;
-                report(range.start, &source[start..range.end - 1], Some(start));
+                warn_target(spans, start, &source[start..end - 1]);
             }
-            Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => mask(&mut masked, range),
+            (Event::End(TagEnd::Link | TagEnd::Image), Some(spans))
+                if source[..end].ends_with(')') =>
+            {
+                // The last child ends at the close of the label, even when
+                // it's another image. Empty labels have only the start event.
+                let label = if previous_end == end {
+                    range.start
+                } else {
+                    previous_end
+                };
+                if let Some(i) = source[label..end - 1].find("](") {
+                    let close = label + i;
+                    warn_markdown(spans, end - 1, &source[close + 2..end - 1]);
+                    // Hide both delimiters so the fallback scan skips the title
+                    // and doesn't search the rest of the line for a closing ](.
+                    let open = range.start + usize::from(source[range].starts_with('!'));
+                    mask(&mut masked, open..open + 1);
+                    mask(&mut masked, close..end);
+                }
+            }
+            (Event::Code(_) | Event::Start(Tag::CodeBlock(_)), _) => mask(&mut masked, range),
             _ => {}
         }
+        previous_end = end;
     }
     let mut ambiguous = Vec::new();
     let hidden = scan_html(&masked, html, |offset, dest, parsed| {
+        if let Some(spans) = &mut warnings {
+            if parsed {
+                let value = dest.trim();
+                warn_target(spans, offset + dest.len() - dest.trim_start().len(), value);
+            }
+            return;
+        }
         if parsed {
             // A numeric entity contains '#'. Decode before splitting off the
             // fragment, but never splice decoded offsets into encoded text.
@@ -152,10 +226,14 @@ fn scan_source_links(source: &str, include_external: bool) -> MoveLinks {
         scan_line(
             line,
             base,
-            include_external,
+            warnings.is_some(),
             |reference, span| {
                 if source.get(span.clone()) == Some(&masked[span.clone()]) {
-                    links.push(LinkSpan { reference, span });
+                    if let Some(spans) = &mut warnings {
+                        spans.push(span);
+                    } else {
+                        links.push(LinkSpan { reference, span });
+                    }
                 }
             },
             None,
@@ -179,7 +257,6 @@ fn scan_html(
     html: Vec<Range<usize>>,
     mut report: impl FnMut(usize, &str, bool),
 ) -> Vec<Range<usize>> {
-    use std::sync::LazyLock;
     static TAG: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(
             r#"(?is)<!--.*?(?:-->|\z)|</?([a-z][\w:-]*)(?:\s(?:[^"'<>]|"[^"]*"|'[^']*')*)?/?>"#,

@@ -192,6 +192,80 @@ fn link_warnings_track_destination_bytes_in_html_markdown_and_opted_in_yaml() {
 }
 
 #[test]
+fn preview_warns_only_on_source_destinations_in_nested_and_multiline_links() {
+    let ctx = Context::default();
+    let note = concat!(
+        "é [![icon](icon.png)](https://example.org/apple)\n",
+        "[label](\n  https://example.org/apple\n)\n",
+        "[nested [apple]](apple.md (apple))\n",
+        "[![apple](apple.png \"apple\")](other.md \"apple\")\n",
+        "[apple](\n  <two apple.md#apple>\n  'apple')\n",
+        "[apple](path (apple)) [](/apple) ![](apple.png)\n",
+    );
+    let (_f, mut app) = setup(&ctx, &[("A.md", note)]);
+    open(&mut app, &ctx, query("apple", "pear"));
+    let review = app.replace.review.as_ref().unwrap();
+    let hits = &review.preview.as_ref().unwrap().files[0].hits;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.link)).collect::<Vec<_>>(),
+        [
+            (1, true),
+            (3, true),
+            (5, false),
+            (5, true),
+            (5, false),
+            (6, false),
+            (6, true),
+            (6, false),
+            (6, false),
+            (7, false),
+            (8, true),
+            (8, false),
+            (9, false),
+            (10, false),
+            (10, false),
+            (10, true),
+            (10, true),
+        ]
+    );
+}
+
+#[test]
+fn preview_warns_through_encoded_destinations_without_making_them_editable() {
+    let ctx = Context::default();
+    let note = concat!(
+        "<img src='apple&amp;pear.png'>\n",
+        "<a title='apple' href='pear&#46;apple&#apple'>apple</a>\n\n",
+        "[apple][ref]\n\n[ref]: apple&amp;pear.md \"apple\"\n",
+    );
+    let (_f, mut app) = setup(&ctx, &[("A.md", note)]);
+    open(&mut app, &ctx, query("apple", "plum"));
+    let review = app.replace.review.as_ref().unwrap();
+    let hits = &review.preview.as_ref().unwrap().files[0].hits;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.link)).collect::<Vec<_>>(),
+        [
+            (1, true),
+            (2, false),
+            (2, true),
+            (2, false),
+            (2, false),
+            (4, false),
+            (6, true),
+            (6, false)
+        ]
+    );
+    for literal in ["&amp;", "pear.png", "&#46;"] {
+        let preview = scan(&app, &query(literal, "plum")).unwrap();
+        assert!(preview.count > 0);
+        assert!(preview.files[0].hits.iter().all(|h| h.link));
+    }
+    let (editable, manual) = parse::move_links(note);
+    assert!(editable.is_empty());
+    assert_eq!(manual.len(), 3);
+}
+
+#[test]
 fn folder_boundaries_and_caps_do_not_return_partial_batches() {
     let ctx = Context::default();
     let (_f, app) = setup(
