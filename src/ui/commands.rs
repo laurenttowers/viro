@@ -14,6 +14,7 @@ pub(super) struct Palette {
     ranked_query: String,
     ranked_mode: u8,
     recent: Vec<String>,
+    pub(super) spaces: catalog::Picker,
 }
 impl Palette {
     pub(super) fn is_open(&self) -> bool {
@@ -278,7 +279,7 @@ impl Action {
             Self::BookmarkScope => "Restrict results to bookmarked notes",
             Self::ClearScope => "Remove the bookmark filter",
             Self::Shortcuts => "Record and manage command shortcuts",
-            Self::Profiles => "Open a folder or switch profile",
+            Self::Profiles => "Switch space or profile from the keyboard",
             Self::ResetCollection => "Clear record filters without changing saved views",
             Self::Presentation => "Convert this temporary tab to an ordinary tab",
         }
@@ -802,7 +803,7 @@ impl App {
         self.mark_session_dirty();
         if matches!(
             k,
-            Action::Open | Action::Recent | Action::Palette | Action::Layouts
+            Action::Open | Action::Recent | Action::Palette | Action::Layouts | Action::Profiles
         ) {
             self.commands.previous_focus = ctx.memory(|m| m.focused());
             self.commands.replace = false;
@@ -862,7 +863,10 @@ impl App {
                 self.search()
             }
             Action::Shortcuts => self.open_settings(settings::SHORTCUTS),
-            Action::Profiles => self.open_settings(settings::VAULT),
+            Action::Profiles => {
+                self.commands.mode = 4;
+                self.commands.spaces.reset();
+            }
             Action::ResetCollection => {
                 self.reset_filters();
                 self.show_view(View::Library)
@@ -1314,6 +1318,7 @@ impl App {
         };
         let mut chosen = None;
         let mut miss = None;
+        let mut spaces = catalog::PickerExit::Stay;
         let id = Id::new(("palette", mode));
         let window = ctx.content_rect();
         let target = if ctx.input(|i| i.modifiers.alt) {
@@ -1340,6 +1345,10 @@ impl App {
                         ui.set_width((window.width() - 64.).clamp(220., 590.));
                         if mode == 3 {
                             self.workspace_dialog(ui, ctx, max);
+                            return;
+                        }
+                        if mode == 4 {
+                            spaces = self.space_picker(ui, ctx, max);
                             return;
                         }
                         let opening = self.commands.focus;
@@ -1708,6 +1717,19 @@ impl App {
         if response.should_close() {
             self.dismiss_palette(ctx);
             return;
+        }
+        match spaces {
+            catalog::PickerExit::Stay => {}
+            catalog::PickerExit::Close => {
+                self.dismiss_palette(ctx);
+                ctx.request_repaint();
+                return;
+            }
+            catalog::PickerExit::Settings => {
+                self.dismiss_palette(ctx);
+                self.open_settings(settings::VAULT);
+                return;
+            }
         }
         if let Some(action) = miss {
             self.dismiss_palette(ctx);
