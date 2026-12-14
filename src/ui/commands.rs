@@ -1032,7 +1032,7 @@ impl App {
         }
         // A property being edited is cancelled before Escape can dismiss
         // anything else, so cancelling never turns into a commit on blur.
-        if self.reader.cancel_property_edit(ctx) {
+        if self.cancel_property_edit(ctx) {
             return;
         }
         // Leave Escape to the focused editor when the shell has nothing to dismiss.

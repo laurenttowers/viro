@@ -195,6 +195,15 @@ const UNCLOSED: &str =
 const DOTS: &str =
     "The frontmatter uses a `...` end marker, so it is edited in the Markdown source.";
 const ESCAPED_KEY: &str = "A property name uses escapes Viro can't read, so this frontmatter is edited in the Markdown source.";
+// A tag, anchor or other decoration hides a key's identity, so neither its
+// absence nor its uniqueness can be proven.
+const DECORATED: &str = "A property name uses YAML tags, anchors or other syntax Viro can't read, so this frontmatter is edited in the Markdown source.";
+const ROOT_FLOW: &str =
+    "The frontmatter is written as a flow map or list, so it is edited in the Markdown source.";
+// Later lines may hold keys at any level, so nothing after it can be trusted.
+const OPEN_FLOW: &str =
+    "A list or map continues past its line, so this frontmatter is edited in the Markdown source.";
+const COMPLEX: &str = "Complex YAML keys are edited in the Markdown source.";
 const DUPLICATE: &str = "This property is listed more than once in the frontmatter.";
 
 fn line_body(raw: &str) -> &str {
@@ -339,21 +348,36 @@ fn plain_end(rest: &str) -> usize {
     rest.len()
 }
 
+/// A key name whose identity is hidden by a tag, anchor or alias.
+fn decorated(key: &str) -> bool {
+    key.starts_with(['!', '&', '*'])
+}
+
 /// Collects every key of a flow collection (`{a: 1}`, `[b: 2]`, `{c}`) that
-/// starts on this line. Over-approximates; `Err` for an undecodable quoted key.
-fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
-    let mut stack = Vec::new();
+/// starts on this line. Over-approximates keys but never records a value.
+/// Fails for a key whose identity is unknown and for a collection that is
+/// not closed on this line.
+fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), &'static str> {
+    // Open collections, each with whether its current entry passed its `:`.
+    let mut stack: Vec<(char, bool)> = Vec::new();
     let mut token: Option<String> = None;
     let mut rest = text;
     let mut prev_blank = true;
+    let mut key = |t: String| {
+        if decorated(&t) {
+            return Err(DECORATED);
+        }
+        nested.insert(t);
+        Ok(())
+    };
     while let Some(c) = rest.chars().next() {
         match c {
             '"' | '\'' => {
                 let Some(close) = closing_quote(rest, c) else {
                     // The scalar continues on later, indented lines.
-                    return Ok(());
+                    return Err(OPEN_FLOW);
                 };
-                token = Some(decode_key(&rest[1..close], c).ok_or(())?);
+                token = Some(decode_key(&rest[1..close], c).ok_or(ESCAPED_KEY)?);
                 rest = &rest[close + 1..];
                 prev_blank = false;
                 continue;
@@ -361,18 +385,26 @@ fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
             '#' if prev_blank => break,
             ':' => {
                 if let Some(t) = token.take() {
-                    nested.insert(t);
+                    key(t)?;
+                }
+                if let Some(top) = stack.last_mut() {
+                    top.1 = true;
                 }
             }
             '{' | '[' => {
-                stack.push(c);
+                stack.push((c, false));
                 token = None;
             }
             '}' | ']' | ',' => {
-                if let Some(t) = token.take().filter(|_| stack.last() == Some(&'{')) {
-                    nested.insert(t);
+                // A bare entry of a map (`{c}`) is a key; after `:` it is a value.
+                if let Some(t) = token.take().filter(|_| stack.last() == Some(&('{', false))) {
+                    key(t)?;
                 }
-                if c != ',' {
+                if c == ',' {
+                    if let Some(top) = stack.last_mut() {
+                        top.1 = false;
+                    }
+                } else {
                     stack.pop();
                 }
             }
@@ -388,11 +420,15 @@ fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
         prev_blank = is_blank(c);
         rest = &rest[c.len_utf8()..];
     }
-    Ok(())
+    if stack.is_empty() {
+        Ok(())
+    } else {
+        Err(OPEN_FLOW)
+    }
 }
 
 /// Records the key names a nested or list line defines.
-fn nested_keys(mut text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
+fn nested_keys(mut text: &str, nested: &mut HashSet<String>) -> Result<(), &'static str> {
     loop {
         text = text.trim_start_matches(is_blank);
         match text.strip_prefix('-') {
@@ -403,7 +439,13 @@ fn nested_keys(mut text: &str, nested: &mut HashSet<String>) -> Result<(), ()> {
     if text.starts_with(['{', '[']) {
         return flow_keys(text, nested);
     }
-    if let Some((key, _, colon)) = split_key(text)? {
+    if text == "?" || text.starts_with("? ") || text.starts_with("?\t") {
+        return Err(COMPLEX);
+    }
+    if let Some((key, _, colon)) = split_key(text).map_err(|()| ESCAPED_KEY)? {
+        if decorated(&key) {
+            return Err(DECORATED);
+        }
         nested.insert(key);
         let rest = text[colon + 1..].trim_start_matches(is_blank);
         if rest.starts_with(['{', '[']) {
@@ -562,15 +604,18 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
         }
         let indented = line.starts_with(is_blank);
         if indented || line == "-" || line.starts_with("- ") || line.starts_with("-\t") {
-            if nested_keys(line, &mut scan.nested).is_err() {
-                scan.issue.get_or_insert(ESCAPED_KEY);
+            if let Err(issue) = nested_keys(line, &mut scan.nested) {
+                scan.issue.get_or_insert(issue);
             }
             mark(&mut scan, current, if indented { NESTED } else { LIST });
             continue;
         }
         if line.starts_with('?') {
-            scan.issue
-                .get_or_insert("Complex YAML keys are edited in the Markdown source.");
+            scan.issue.get_or_insert(COMPLEX);
+            continue;
+        }
+        if line.starts_with(['{', '[']) {
+            scan.issue.get_or_insert(ROOT_FLOW);
             continue;
         }
         let (key, plain, colon) = match split_key(line) {
@@ -588,14 +633,18 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
             }
         };
         let value = line[colon + 1..].trim_matches(is_blank);
-        if value.starts_with(['{', '[']) && flow_keys(value, &mut scan.nested).is_err() {
-            scan.issue.get_or_insert(ESCAPED_KEY);
+        if value.starts_with(['{', '[']) {
+            if let Err(issue) = flow_keys(value, &mut scan.nested) {
+                scan.issue.get_or_insert(issue);
+            }
         }
         let kind = if key == "<<" {
             Kind::ReadOnly("Merge keys are edited in the Markdown source.")
         } else if !plain {
             Kind::ReadOnly("Quoted property names are edited in the Markdown source.")
         } else if key.is_empty() || starts_with_indicator(&key) || has_comment(&key) {
+            // `!!str status:` or `&a status:` may name a key written elsewhere.
+            scan.issue.get_or_insert(DECORATED);
             Kind::ReadOnly(AMBIGUOUS)
         } else if COMPUTED.contains(&key.as_str()) {
             Kind::ReadOnly("Viro computes this field.")
@@ -633,43 +682,159 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
     scan
 }
 
-/// A plain scalar YAML resolves to something other than text in a common schema.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Implicit {
-    Null,
-    Bool,
-    Number,
-    Date,
-}
-
-/// Conservatively recognizes plain scalars that YAML 1.1 or 1.2 core schemas
-/// read as null, a boolean, a number or a timestamp. Over-matching only quotes.
-fn implicit(value: &str) -> Option<Implicit> {
+/// Over-matches plain scalars that some YAML 1.1 or 1.2 parser might read as
+/// null, a boolean, a number or a timestamp.
+fn might_be_typed(value: &str) -> bool {
     let lower = value.to_ascii_lowercase();
-    if matches!(lower.as_str(), "~" | "null") {
-        return Some(Implicit::Null);
-    }
     if matches!(
         lower.as_str(),
-        "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
+        "~" | "null" | "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
     ) {
-        return Some(Implicit::Bool);
+        return true;
     }
     let b = lower.as_bytes();
     if b.len() >= 8 && b[..4].iter().all(u8::is_ascii_digit) && b[4] == b'-' {
-        return Some(Implicit::Date);
+        return true;
     }
     let digits = lower.trim_start_matches(['+', '-']);
     if matches!(digits, ".inf" | ".nan") {
-        return Some(Implicit::Number);
+        return true;
     }
     let numeric_start = digits.starts_with(|c: char| c.is_ascii_digit())
         || (digits.starts_with('.') && digits[1..].starts_with(|c: char| c.is_ascii_digit()));
-    (numeric_start
+    numeric_start
         && digits
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '+' | '-')))
-    .then_some(Implicit::Number)
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '+' | '-'))
+}
+
+/// What a plain scalar is read as in one YAML schema.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Class {
+    Text,
+    Null,
+    Bool,
+    Number,
+    Time,
+    /// Parsers of this schema may disagree, so it is never assumed.
+    Unknown,
+}
+
+fn all_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn unsigned(s: &str) -> &str {
+    s.strip_prefix(['-', '+']).unwrap_or(s)
+}
+
+fn is_null(v: &str) -> bool {
+    matches!(v, "~" | "null" | "Null" | "NULL")
+}
+
+fn special_float(v: &str) -> bool {
+    matches!(unsigned(v), ".inf" | ".Inf" | ".INF") || matches!(v, ".nan" | ".NaN" | ".NAN")
+}
+
+/// The YAML 1.2 core schema, exactly as the specification resolves it.
+fn core(v: &str) -> Class {
+    if is_null(v) {
+        return Class::Null;
+    }
+    if matches!(v, "true" | "True" | "TRUE" | "false" | "False" | "FALSE") {
+        return Class::Bool;
+    }
+    let u = unsigned(v);
+    let (mantissa, exponent) = match u.find(['e', 'E']) {
+        Some(i) => (&u[..i], Some(&u[i + 1..])),
+        None => (u, None),
+    };
+    let mantissa = match mantissa.split_once('.') {
+        Some(("", fraction)) => all_digits(fraction),
+        Some((whole, fraction)) => {
+            all_digits(whole) && fraction.bytes().all(|b| b.is_ascii_digit())
+        }
+        None => all_digits(mantissa),
+    };
+    let number = (mantissa && exponent.is_none_or(|e| all_digits(unsigned(e))))
+        || v.strip_prefix("0o")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| matches!(b, b'0'..=b'7')))
+        || v.strip_prefix("0x")
+            .is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_hexdigit()))
+        || special_float(v);
+    if number {
+        Class::Number
+    } else {
+        Class::Text
+    }
+}
+
+/// YAML 1.1 as its common parsers read it: a class only where they all
+/// agree, `Unknown` where any of them might differ.
+fn legacy(v: &str) -> Class {
+    if is_null(v) {
+        return Class::Null;
+    }
+    if matches!(
+        v,
+        "y" | "Y"
+            | "yes"
+            | "Yes"
+            | "YES"
+            | "n"
+            | "N"
+            | "no"
+            | "No"
+            | "NO"
+            | "true"
+            | "True"
+            | "TRUE"
+            | "false"
+            | "False"
+            | "FALSE"
+            | "on"
+            | "On"
+            | "ON"
+            | "off"
+            | "Off"
+            | "OFF"
+    ) {
+        return Class::Bool;
+    }
+    let u = unsigned(v);
+    let int = u == "0" || (all_digits(u) && !u.starts_with('0'));
+    let float = u
+        .split_once('.')
+        .is_some_and(|(whole, fraction)| all_digits(whole) && all_digits(fraction));
+    if int || float || special_float(v) {
+        return Class::Number;
+    }
+    let b = v.as_bytes();
+    if b.len() == 10
+        && [0, 1, 2, 3, 5, 6, 8, 9]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
+        && b[4] == b'-'
+        && b[7] == b'-'
+    {
+        return Class::Time;
+    }
+    if might_be_typed(v) || core(v) != Class::Text {
+        Class::Unknown
+    } else {
+        Class::Text
+    }
+}
+
+/// Whether `value` may be written as a plain scalar: every schema reads it as
+/// text, or as the same type the plain value it replaces (`old`) already had.
+/// Uncertain cases are quoted, which always keeps them text.
+fn plain_keeps_type(value: &str, old: Option<&str>) -> bool {
+    let schemas: [fn(&str) -> Class; 2] = [legacy, core];
+    schemas.into_iter().all(|read| {
+        let class = read(value);
+        class == Class::Text || (class != Class::Unknown && old.is_some_and(|o| read(o) == class))
+    })
 }
 
 fn needs_quotes(value: &str) -> bool {
@@ -681,9 +846,9 @@ fn needs_quotes(value: &str) -> bool {
 }
 
 /// Encodes `value` as text. A plain value that YAML would type is quoted,
-/// unless it replaces a plain value of the same type (`keep`), such as a
-/// number edited to another number.
-fn encode(value: &str, quote: Quote, keep: Option<Implicit>) -> Result<String, &'static str> {
+/// unless it replaces a plain value (`old`) of the same type in every schema,
+/// such as a number edited to another number.
+fn encode(value: &str, quote: Quote, old: Option<&str>) -> Result<String, &'static str> {
     if value
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{feff}'))
@@ -693,7 +858,7 @@ fn encode(value: &str, quote: Quote, keep: Option<Implicit>) -> Result<String, &
     Ok(match quote {
         Quote::Double => format!("\"{}\"", value.replace('\\', "\\\\").replace('"', "\\\"")),
         Quote::Single => format!("'{}'", value.replace('\'', "''")),
-        Quote::Plain if needs_quotes(value) || implicit(value).is_some_and(|t| Some(t) != keep) => {
+        Quote::Plain if needs_quotes(value) || !plain_keeps_type(value, old) => {
             encode(value, Quote::Single, None)?
         }
         Quote::Plain => value.to_owned(),
@@ -706,14 +871,10 @@ fn verified(
     out: String,
     key: &str,
     value: &str,
-    keep: Option<Implicit>,
+    old: Option<&str>,
 ) -> Result<String, &'static str> {
     match inspect(&out).writable(key) {
-        Ok(s)
-            if s.text == value
-                && (s.quote != Quote::Plain
-                    || implicit(&s.text).is_none_or(|t| Some(t) == keep)) =>
-        {
+        Ok(s) if s.text == value && (s.quote != Quote::Plain || plain_keeps_type(&s.text, old)) => {
             Ok(out)
         }
         _ => Err("Viro could not write this value safely."),
@@ -727,10 +888,8 @@ fn replace_in(
     new_value: &str,
 ) -> Result<String, &'static str> {
     let scalar = scan.writable(key)?;
-    let keep = (scalar.quote == Quote::Plain && !scalar.empty)
-        .then(|| implicit(&scalar.text))
-        .flatten();
-    let encoded = encode(new_value, scalar.quote, keep)?;
+    let old = (scalar.quote == Quote::Plain && !scalar.empty).then_some(scalar.text.as_str());
+    let encoded = encode(new_value, scalar.quote, old)?;
     let mut out = String::with_capacity(source.len() + encoded.len() + 1);
     out.push_str(&source[..scalar.span.start]);
     if scalar.pad {
@@ -738,7 +897,7 @@ fn replace_in(
     }
     out.push_str(&encoded);
     out.push_str(&source[scalar.span.end..]);
-    verified(out, key, new_value, keep)
+    verified(out, key, new_value, old)
 }
 
 fn insert_in(
@@ -1303,6 +1462,118 @@ mod tests {
         let i = scan.at_line(outer).unwrap();
         assert_eq!(scan.writable_at(i).unwrap().text, "outer");
         assert_eq!(scan.at_line(src.find("  status").unwrap()), None);
+    }
+
+    /// Tags, anchors and root flow maps hide which keys exist, so absence and
+    /// uniqueness can't be proven: nothing is inserted or replaced.
+    #[test]
+    fn decorated_keys_and_root_flows_refuse_every_write() {
+        for (src, issue) in [
+            (
+                "---\n!!str \"st\\u0061tus\": old\nother: x\n---\n",
+                DECORATED,
+            ),
+            ("---\n&id status: old\nother: x\n---\n", DECORATED),
+            ("---\n!!str status: old\nother: x\n---\n", DECORATED),
+            ("---\nother: x\n*a : old\n---\n", DECORATED),
+            (
+                "---\nmeta:\n  !!str status: inner\nother: x\n---\n",
+                DECORATED,
+            ),
+            ("---\nmeta: {&k status: inner}\nother: x\n---\n", DECORATED),
+            (
+                "---\nmeta:\n  ? status\n  : inner\nother: x\n---\n",
+                COMPLEX,
+            ),
+            ("---\n{status: todo}\n---\n", ROOT_FLOW),
+            ("---\n[status, todo]\n---\n", ROOT_FLOW),
+        ] {
+            let scan = inspect(src);
+            assert_eq!(scan.issue, Some(issue), "{src:?}");
+            assert!(scan.lane_field("status").expected().is_err(), "{src:?}");
+            assert!(
+                set_expected(src, "status", &Expected::Absent, "done").is_err(),
+                "{src:?}"
+            );
+            assert!(
+                set_or_insert_scalar(src, "status", "done").is_err(),
+                "{src:?}"
+            );
+            assert!(replace_scalar(src, "other", "y").is_err(), "{src:?}");
+            assert!(set_or_insert_scalar(src, "other", "y").is_err(), "{src:?}");
+        }
+    }
+
+    #[test]
+    fn flow_values_are_not_keys_and_open_flows_refuse_writes() {
+        // A flow value spelled like the name does not block a new field.
+        for src in [
+            "---\nmeta: {other: status}\n---\n",
+            "---\nmeta: [{a: status}, b]\n---\n",
+        ] {
+            assert_eq!(inspect(src).issue, None, "{src:?}");
+            assert_eq!(
+                set_expected(src, "status", &Expected::Absent, "done").unwrap(),
+                format!("{}status: done\n---\n", &src[..src.len() - 4]),
+            );
+        }
+        // A map or list that continues on later lines hides their keys.
+        for src in [
+            "---\nmeta: {a: 1,\n  x: y, status: inner}\nother: x\n---\n",
+            "---\nmeta: {a: 1,\n  \"st\\u0061tus\": inner}\nother: x\n---\n",
+            "---\nmeta: {a: 1,\n  \"\\q\": inner}\nother: x\n---\n",
+            "---\nmeta:\n  - {a: 1,\n    status: inner}\nother: x\n---\n",
+            "---\ntags: [a,\n  b]\nother: x\n---\n",
+            "---\nmeta: {a: 'x\n  y', b: 2}\nother: x\n---\n",
+        ] {
+            assert_eq!(inspect(src).issue, Some(OPEN_FLOW), "{src:?}");
+            assert!(
+                set_expected(src, "status", &Expected::Absent, "done").is_err(),
+                "{src:?}"
+            );
+            assert!(replace_scalar(src, "other", "y").is_err(), "{src:?}");
+        }
+    }
+
+    /// The same type check is made per schema with strict literals, so text
+    /// that only looks typed is quoted instead of being retyped.
+    #[test]
+    fn existing_text_is_never_retyped_by_a_plain_write() {
+        for (src, value, expected) in [
+            ("---\nv: 1st\n---\n", "42", "v: '42'"),
+            ("---\nv: 1.0.0\n---\n", "42", "v: '42'"),
+            ("---\nv: 1.0.0\n---\n", "2.5", "v: '2.5'"),
+            (
+                "---\nv: 2025-roadmap\n---\n",
+                "2026-12-14",
+                "v: '2026-12-14'",
+            ),
+            ("---\nv: 007\n---\n", "8", "v: '8'"),
+            ("---\nv: 1e3\n---\n", "2e3", "v: '2e3'"),
+            ("---\nv: yes\n---\n", "true", "v: 'true'"),
+            ("---\nv: 3\n---\n", "0x1F", "v: '0x1F'"),
+            // Text stays plain, and so does a value of the same type in
+            // both YAML 1.1 and 1.2.
+            ("---\nv: 1st\n---\n", "first", "v: first"),
+            ("---\nv: yes\n---\n", "no", "v: no"),
+            ("---\nv: 2026-01-01\n---\n", "2026-12-14", "v: 2026-12-14"),
+            ("---\nv: 3\n---\n", "4.5", "v: 4.5"),
+        ] {
+            let out = replace_scalar(src, "v", value).unwrap();
+            assert_eq!(out, format!("---\n{expected}\n---\n"), "{src:?} -> {value}");
+            assert_eq!(writable(&out, "v").text, value);
+        }
+        // A lane move into a numeric-looking lane keeps the card's text type.
+        assert_eq!(
+            set_expected(
+                "---\nstatus: 1st\n---\n",
+                "status",
+                &Expected::Text("1st".into()),
+                "42"
+            )
+            .unwrap(),
+            "---\nstatus: '42'\n---\n"
+        );
     }
 
     /// Duplicate detection and lookups are linear: tens of thousands of keys,

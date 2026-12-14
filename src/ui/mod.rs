@@ -465,7 +465,7 @@ impl App {
                 self.reader.mark = None;
                 self.reader.scroll = false;
                 if !self.selected.is_some_and(|i| g.nodes[i].kind == Kind::Note) {
-                    self.reader = Default::default()
+                    self.reader.reset()
                 }
                 self.route.rebind(&self.g, &g);
 

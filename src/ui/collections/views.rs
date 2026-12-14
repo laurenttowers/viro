@@ -621,18 +621,23 @@ impl App {
                     Ok(author::EditOutcome::Unchanged) => self
                         .platform
                         .notify(&format!("{title} is already in {to}."), false),
-                    Ok(author::EditOutcome::Draft) => self.platform.notify(
-                        &format!(
-                            "Moved {title} to {to} in its unsaved draft. Save the note to keep it."
-                        ),
-                        false,
-                    ),
-                    Ok(author::EditOutcome::Saving) => {
+                    // Both are followed to their save, which reports the move
+                    // and makes it undoable; a draft waits for its autosave.
+                    Ok(outcome) => {
                         let after = self.author.draft_text(&path).unwrap_or_default().to_owned();
-                        self.author
-                            .track_move(author::BoardMove::new(&path, &title, &to, before, after));
-                        self.platform
-                            .notify(&format!("Moving {title} to {to}…"), false);
+                        let tracked =
+                            author::BoardMove::new(&path, &title, key, &to, before, after);
+                        self.author.track_move(tracked);
+                        self.platform.notify(
+                            &if outcome == author::EditOutcome::Saving {
+                                format!("Moving {title} to {to}…")
+                            } else {
+                                format!(
+                                    "Moved {title} to {to} in its unsaved draft. It's saved with the note."
+                                )
+                            },
+                            false,
+                        );
                     }
                     Err(e) if e == frontmatter::CHANGED => self.platform.warning(&format!(
                         "{title} changed since the board was shown, so it was not moved."
@@ -1666,6 +1671,121 @@ mod tests {
         b.act(action);
         assert_eq!(b.app.author.draft_text("S.md").map(str::to_owned), draft);
         b.quiet();
+    }
+
+    impl Board {
+        /// One tick, as one frame does.
+        fn tick(&mut self) -> Vec<(String, bool)> {
+            let app = &mut self.app;
+            app.author
+                .tick(&self.ctx, &mut app.feed, &app.root, &app.ws.tabs);
+            app.author.take_reports()
+        }
+        /// Ticks until the draft of `path` has nothing left to write, and
+        /// returns every report on the way.
+        fn drain(&mut self, path: &str) -> Vec<(String, bool)> {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            let mut reports = self.tick();
+            while self.app.author.busy(path) {
+                assert!(std::time::Instant::now() < deadline, "{path} stays busy");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                reports.extend(self.tick());
+            }
+            reports.extend(self.tick());
+            reports
+        }
+        fn set(&mut self, path: &str, value: &'static str) {
+            self.app
+                .edit_frontmatter(path, false, |s| {
+                    crate::ui::frontmatter::set_or_insert_scalar(s, "status", value)
+                })
+                .unwrap();
+        }
+    }
+
+    /// A move that waits in a dirty draft is confirmed by that draft's
+    /// autosave, then undone without losing the other change it was saved with.
+    #[test]
+    fn draft_moves_become_undoable_once_their_save_is_confirmed() {
+        let todo = "---\nstatus: todo\n---\n# V\n";
+        let mut b = Board::new(&[("V.md", todo)]);
+        b.app
+            .edit_frontmatter("V.md", false, |s| Ok(format!("{s}more\n")))
+            .unwrap();
+        b.move_to("V.md", "done");
+        b.quiet();
+        assert!(b.app.author.last_move().is_none());
+        assert_eq!(b.disk("V.md"), todo);
+
+        b.app.author.backdate("V.md");
+        assert_eq!(b.settle(), [("Moved V to done.".to_owned(), false)]);
+        let both = "---\nstatus: done\n---\n# V\nmore\n";
+        assert_eq!(b.disk("V.md"), both);
+        // No tab owns the card, so its clean draft is gone; undo remains.
+        assert_eq!(b.app.author.draft_text("V.md"), None);
+        assert!(b.app.author.last_move().is_some());
+
+        b.act(LaneAction::Undo);
+        assert_eq!(b.settle(), [("Moved V back.".to_owned(), false)]);
+        assert_eq!(b.disk("V.md"), both.replace("done", "todo"));
+        assert!(b.app.author.last_move().is_none());
+    }
+
+    /// Only a save of the move's own copy and revision that wrote its value
+    /// reports it; superseded or cancelled moves never enter Undo.
+    #[test]
+    fn superseded_or_cancelled_moves_are_never_reported_or_undoable() {
+        let note = |name: &str| format!("---\nstatus: todo\n---\n# {name}\n");
+        let (t, u, w, a) = (note("T"), note("U"), note("W"), note("A"));
+        let mut b = Board::new(&[("T.md", &t), ("U.md", &u), ("W.md", &w), ("A.md", &a)]);
+
+        // Reverted before its save was dispatched: nothing to save or report.
+        b.move_to("T.md", "done");
+        b.set("T.md", "todo");
+        assert_eq!(b.drain("T.md"), []);
+        b.quiet();
+        assert_eq!(b.disk("T.md"), t);
+        assert!(b.app.author.last_move().is_none());
+
+        // Changed again right after its save was dispatched: that save is
+        // superseded, so neither it nor the newer autosave reports the move.
+        b.move_to("U.md", "done");
+        assert_eq!(b.tick(), []);
+        b.set("U.md", "blocked");
+        b.app.author.backdate("U.md");
+        assert_eq!(b.drain("U.md"), []);
+        assert_eq!(b.disk("U.md"), u.replace("todo", "blocked"));
+        assert!(b.app.author.last_move().is_none());
+
+        // Reloaded before saving: reported as not moved.
+        b.move_to("W.md", "done");
+        b.app.author.reload_batch(None, &["W.md".to_owned()]);
+        let reports = b.settle();
+        assert_eq!(reports.len(), 1, "{reports:?}");
+        assert!(reports[0].1, "{reports:?}");
+        assert!(
+            reports[0].0.starts_with("W wasn't moved to done."),
+            "{reports:?}"
+        );
+        assert_eq!(b.disk("W.md"), w);
+        assert!(b.app.author.last_move().is_none());
+
+        // Repeated undo walks back through each saved move in turn.
+        b.move_to("A.md", "doing");
+        assert_eq!(b.settle(), [("Moved A to doing.".to_owned(), false)]);
+        b.reindex();
+        b.move_to("A.md", "done");
+        assert_eq!(b.settle(), [("Moved A to done.".to_owned(), false)]);
+        b.act(LaneAction::Undo);
+        assert_eq!(b.settle(), [("Moved A back.".to_owned(), false)]);
+        assert_eq!(b.disk("A.md"), a.replace("todo", "doing"));
+        b.act(LaneAction::Undo);
+        assert_eq!(b.settle(), [("Moved A back.".to_owned(), false)]);
+        assert_eq!(b.disk("A.md"), a);
+        assert!(b.app.author.last_move().is_none());
+        b.act(LaneAction::Undo);
+        b.quiet();
+        assert_eq!(b.disk("A.md"), a);
     }
 
     #[test]

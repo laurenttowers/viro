@@ -317,6 +317,10 @@ enum DiscardOutcome {
 /// confuses a reopened note with the copy it replaced.
 static NEXT_COPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A finished save of a copy: the revision written and the snapshot now on
+/// disk, or why the save failed.
+type SaveReply = (u64, Result<Arc<Snapshot>, String>);
+
 struct Copy {
     id: u64,
     base: Arc<Snapshot>,
@@ -336,6 +340,8 @@ struct Copy {
     ratio: f32,
     review: Option<DiskReview>,
     dirty: bool,
+    /// Save replies not yet matched with board moves.
+    replies: Vec<SaveReply>,
 }
 impl Copy {
     fn new(base: Snapshot) -> Self {
@@ -358,6 +364,7 @@ impl Copy {
             ratio: 0.5,
             review: None,
             dirty: false,
+            replies: Vec::new(),
         }
     }
     fn begin_review(&mut self, store: &Store, path: &str) {
@@ -485,14 +492,18 @@ impl Copy {
                             self.error.clear();
                             self.journal_error.clear();
                             self.review = None;
+                            self.replies.push((reply.revision, Ok(self.base.clone())));
                             saved = true;
                         }
-                        Err(e) if saving && e.kind() == io::ErrorKind::PermissionDenied => {
-                            self.error =
+                        Err(e) if saving => {
+                            self.error = if e.kind() == io::ErrorKind::PermissionDenied {
                                 "Write access denied. Save a copy or restore access and retry."
-                                    .into();
+                                    .into()
+                            } else {
+                                e.to_string()
+                            };
+                            self.replies.push((reply.revision, Err(self.error.clone())));
                         }
-                        Err(e) if saving => self.error = e.to_string(),
                         Err(e) => self.journal_error = e.to_string(),
                     }
                 }
@@ -500,6 +511,7 @@ impl Copy {
                     let dropped = self.pending.pop_front().unwrap();
                     let msg = "Storage worker stopped. Retry saving.".to_owned();
                     if dropped.kind.saves() {
+                        self.replies.push((dropped.revision, Err(msg.clone())));
                         self.error = msg;
                     } else {
                         self.journal_error = msg;
@@ -604,6 +616,8 @@ const BOARD_UNDO: usize = 8;
 pub(super) struct BoardMove {
     pub path: String,
     pub title: String,
+    /// The lane property and the lane shown to the user.
+    pub key: String,
     pub lane: String,
     /// Draft text before and after the move. Undo restores `before` only
     /// while the note still holds exactly `after`.
@@ -611,18 +625,32 @@ pub(super) struct BoardMove {
     pub after: String,
     /// This entry reverts an earlier move and is not undoable itself.
     pub undo: bool,
+    /// The working copy and draft revision the move was made in. Only a save
+    /// of that copy at this revision or later can confirm it.
+    copy: u64,
+    revision: u64,
     saved: bool,
 }
 
 impl BoardMove {
-    pub(super) fn new(path: &str, title: &str, lane: &str, before: String, after: String) -> Self {
+    pub(super) fn new(
+        path: &str,
+        title: &str,
+        key: &str,
+        lane: &str,
+        before: String,
+        after: String,
+    ) -> Self {
         Self {
             path: path.to_owned(),
             title: title.to_owned(),
+            key: key.to_owned(),
             lane: lane.to_owned(),
             before,
             after,
             undo: false,
+            copy: 0,
+            revision: 0,
             saved: false,
         }
     }
@@ -882,6 +910,8 @@ impl Desk {
                 doc.schedule(ctx, &store, lane, path);
             }
         }
+        // Replies taken here still settle their board moves.
+        self.track_moves();
         if self
             .docs
             .values()
@@ -1797,27 +1827,49 @@ impl Desk {
     pub(super) fn draft_version(&self, path: &str) -> Option<(u64, u64)> {
         self.docs.get(path).map(|d| (d.id, d.revision))
     }
-    /// Follows tracked board moves to their save and reports each outcome once.
+    /// Matches tracked board moves with the save replies of their own copy
+    /// and reports each outcome once. A move is done only when a save at its
+    /// revision or later wrote its value and the draft still holds it; it is
+    /// undoable only while that save and the draft hold exactly its text.
     fn track_moves(&mut self) {
+        let mut replies: std::collections::HashMap<String, Vec<SaveReply>> = Default::default();
+        for (path, d) in &mut self.docs {
+            if !d.replies.is_empty() {
+                replies.insert(path.clone(), std::mem::take(&mut d.replies));
+            }
+        }
         let (docs, reports) = (&self.docs, &mut self.reports);
         self.moves.retain_mut(|m| {
             if m.saved {
                 return true;
             }
-            let Some(d) = docs.get(&m.path) else {
-                reports.push((m.failed("Its draft was closed before saving."), true));
+            let Some(d) = docs.get(&m.path).filter(|d| d.id == m.copy) else {
+                let why = "Its draft was closed or reloaded before saving.";
+                reports.push((m.failed(why), true));
                 return false;
             };
-            if !d.error.is_empty() {
-                reports.push((m.failed(&d.error), true));
-                return false;
+            let reply = replies
+                .get(&m.path)
+                .and_then(|r| r.iter().find(|(revision, _)| *revision >= m.revision));
+            match reply {
+                Some((_, Err(e))) => {
+                    reports.push((m.failed(e), true));
+                    false
+                }
+                Some((_, Ok(saved))) => {
+                    let lane = |text: &str| frontmatter::inspect(text).lane_field(&m.key);
+                    let target = lane(&m.after);
+                    if lane(&saved.text) != target || lane(&d.text) != target {
+                        // A later edit of the field superseded the move.
+                        return false;
+                    }
+                    reports.push((m.done(), false));
+                    m.saved = true;
+                    !m.undo && saved.text == m.after && d.text == m.after
+                }
+                // Nothing is left to save it: the draft matches the disk again.
+                None => d.dirty || d.has_pending(),
             }
-            if d.dirty || d.requested || d.saving() {
-                return true;
-            }
-            m.saved = true;
-            reports.push((m.done(), false));
-            !m.undo
         });
         while self.moves.iter().filter(|m| m.saved).count() > BOARD_UNDO {
             if let Some(i) = self.moves.iter().position(|m| m.saved) {
@@ -1825,8 +1877,13 @@ impl Desk {
             }
         }
     }
-    pub(super) fn track_move(&mut self, m: BoardMove) {
-        self.moves.push_back(m);
+    /// Follows a move made in the current draft of its note to its save.
+    pub(super) fn track_move(&mut self, mut m: BoardMove) {
+        if let Some(d) = self.docs.get(&m.path) {
+            m.copy = d.id;
+            m.revision = d.revision;
+            self.moves.push_back(m);
+        }
     }
     /// The most recent saved board move that can still be undone.
     pub(super) fn last_move(&self) -> Option<&BoardMove> {
@@ -1835,6 +1892,23 @@ impl Desk {
     fn take_last_move(&mut self) -> Option<BoardMove> {
         let i = self.moves.iter().rposition(|m| m.saved && !m.undo)?;
         self.moves.remove(i)
+    }
+    /// Lets autosave run as if the last edit were long ago.
+    #[cfg(test)]
+    pub(super) fn backdate(&mut self, path: &str) {
+        if let Some(d) = self.docs.get_mut(path) {
+            d.last_edit = d
+                .last_edit
+                .checked_sub(Duration::from_secs(9))
+                .unwrap_or(d.last_edit);
+        }
+    }
+    /// Whether the draft of `path` still has unsaved or unwritten work.
+    #[cfg(test)]
+    pub(super) fn busy(&self, path: &str) -> bool {
+        self.docs
+            .get(path)
+            .is_some_and(|d| d.dirty || d.requested || d.has_pending())
     }
     #[cfg(test)]
     pub(super) fn take_reports(&mut self) -> Vec<(String, bool)> {
@@ -1925,9 +1999,15 @@ impl App {
             }
         });
         match result {
-            Ok(EditOutcome::Saving) => {
-                self.platform
-                    .notify(&format!("Moving {} back…", m.title), false);
+            Ok(outcome @ (EditOutcome::Saving | EditOutcome::Draft)) => {
+                self.platform.notify(
+                    &if outcome == EditOutcome::Saving {
+                        format!("Moving {} back…", m.title)
+                    } else {
+                        format!("Moved {} back in its unsaved draft.", m.title)
+                    },
+                    false,
+                );
                 self.author.track_move(BoardMove {
                     before: m.after,
                     after: m.before,
@@ -1936,10 +2016,9 @@ impl App {
                     ..m
                 });
             }
-            Ok(_) => self.platform.notify(
-                &format!("Moved {} back in its unsaved draft.", m.title),
-                false,
-            ),
+            Ok(EditOutcome::Unchanged) => self
+                .platform
+                .notify(&format!("{} is already back.", m.title), false),
             Err(e) => self
                 .platform
                 .warning(&format!("Can't undo moving {}. {e}", m.title)),
