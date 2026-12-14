@@ -59,31 +59,81 @@ pub(in crate::ui) struct PropertyText {
     edit: Option<PropertyEdit>,
     unsaved: Vec<Unsaved>,
     next_recovery: u64,
+    recovery_keys: [RecoveryKey; 2],
 }
 
-/// egui synthesizes clicks for every Enter or Space press, including repeats.
-/// A simultaneous pointer click or fresh press still counts.
-fn recovery_clicked(button: Response) -> bool {
-    if !button.clicked() {
-        return false;
-    }
-    button.clicked_by(PointerButton::Primary)
-        || button.ctx.input(|i| {
-            if !i.key_pressed(Key::Enter) && !i.key_pressed(Key::Space) {
-                return true; // Accessibility click.
-            }
-            i.events.iter().any(|event| {
-                matches!(
-                    event,
-                    eframe::egui::Event::Key {
-                        key: Key::Enter | Key::Space,
-                        pressed: true,
-                        repeat: false,
-                        ..
+#[derive(Clone, Copy, Default)]
+enum RecoveryKey {
+    #[default]
+    Ready,
+    AwaitPress,
+    AwaitRelease,
+}
+
+enum RecoveryInput {
+    Allow,
+    Repeat,
+    Rearming,
+}
+
+impl PropertyText {
+    /// egui clears held keys on blur and recomputes repeat, so even the first
+    /// "fresh" press after refocus can be a repeat. Ignore the entire focus
+    /// transition (including synthetic releases), then require a full cycle
+    /// for each key before trusting that key again, across all drafts.
+    fn recovery_input(&mut self, input: &InputState) -> RecoveryInput {
+        use eframe::egui::Event;
+        if !input.focused
+            || input
+                .raw
+                .events
+                .iter()
+                .any(|e| matches!(e, Event::WindowFocused(_)))
+        {
+            self.recovery_keys = [RecoveryKey::AwaitPress; 2];
+            return RecoveryInput::Rearming;
+        }
+        let mut blocked = RecoveryInput::Repeat;
+        let mut pressed = false;
+        let mut fresh = false;
+        for (key, state) in [Key::Enter, Key::Space]
+            .into_iter()
+            .zip(&mut self.recovery_keys)
+        {
+            let ready = matches!(state, RecoveryKey::Ready);
+            for event in &input.events {
+                let Event::Key {
+                    key: k,
+                    pressed: down,
+                    repeat,
+                    ..
+                } = event
+                else {
+                    continue;
+                };
+                if *k != key {
+                    continue;
+                }
+                pressed |= down;
+                match (ready, down) {
+                    (true, true) => fresh |= !repeat,
+                    (false, true) => {
+                        *state = RecoveryKey::AwaitRelease;
+                        blocked = RecoveryInput::Rearming;
                     }
-                )
-            })
-        })
+                    (_, false) if matches!(state, RecoveryKey::AwaitRelease) => {
+                        *state = RecoveryKey::Ready;
+                    }
+                    (_, false) => {}
+                }
+            }
+        }
+        if fresh || !pressed {
+            RecoveryInput::Allow // Fresh press or accessibility click.
+        } else {
+            blocked
+        }
+    }
 }
 
 /// The root window's pass counter. The detached inspector draws in its own
@@ -567,6 +617,18 @@ impl App {
         if self.property_text.unsaved.is_empty() {
             return;
         }
+        let input = ctx.input(|i| self.property_text.recovery_input(i));
+        let mut hint = false;
+        let mut recovery_clicked = |button: Response| {
+            if !button.clicked() {
+                return false;
+            }
+            if button.clicked_by(PointerButton::Primary) {
+                return true;
+            }
+            hint |= matches!(input, RecoveryInput::Rearming);
+            matches!(input, RecoveryInput::Allow)
+        };
         let mut chosen = None;
         TopBottomPanel::bottom("property-recovery")
             .frame(bottom_bar_frame())
@@ -613,6 +675,11 @@ impl App {
             } else {
                 self.property_text.unsaved.remove(k);
             }
+        } else if hint {
+            self.platform.notify(
+                "Release the key and press it again to confirm, or click the button.",
+                false,
+            );
         }
     }
 
@@ -1256,8 +1323,17 @@ mod property_tests {
         /// One frame in the shell's order: shortcuts first, then the inspector.
         fn frame(&mut self, events: Vec<Event>, inspector: bool) -> FullOutput {
             let app = &mut self.app;
+            let focused = events
+                .iter()
+                .rev()
+                .find_map(|event| match event {
+                    Event::WindowFocused(focused) => Some(*focused),
+                    _ => None,
+                })
+                .unwrap_or_else(|| self.ctx.input(|i| i.raw.focused));
             let out = self.ctx.run(
                 RawInput {
+                    focused,
                     events,
                     screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
                     ..Default::default()
@@ -1378,6 +1454,18 @@ mod property_tests {
             assert_eq!(saved[0].key, "status");
             assert_eq!(saved[0].text, expected);
         }
+        fn assert_exit_blocked(&mut self) {
+            let out = self.ctx.run(RawInput::default(), |ctx| {
+                self.app.handle_close_request(ctx)
+            });
+            assert!(out.viewport_output[&ViewportId::ROOT]
+                .commands
+                .iter()
+                .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
+            self.app.pending_root = Some(self._fixture.0.join("next"));
+            assert!(!self.app.drafts_ready_to_leave(&self.ctx));
+            assert!(self.app.pending_root.is_none());
+        }
         fn draft(&self) -> Option<&str> {
             self.app.author.draft_text("N.md")
         }
@@ -1410,6 +1498,14 @@ mod property_tests {
         let mut event = key_event(key);
         if let Event::Key { pressed, .. } = &mut event {
             *pressed = false;
+        }
+        event
+    }
+
+    fn repeat(key: Key) -> Event {
+        let mut event = key_event(key);
+        if let Event::Key { repeat, .. } = &mut event {
+            *repeat = true;
         }
         event
     }
@@ -1477,6 +1573,111 @@ mod property_tests {
     }
 
     #[test]
+    fn recovery_held_key_cannot_activate_another_draft_after_refocus() {
+        for key in [Key::Enter, Key::Space] {
+            for (action, row) in [("Copy", 2), ("Discard", 1)] {
+                let mut s = Shell::with_recovery();
+                let first = s.app.property_text.unsaved[0].id;
+                s.focus_label("Copy", 0);
+                s.frame(vec![key_event(key)], true);
+                s.focus_label(action, row);
+                s.frame(vec![key_event(key)], true);
+                assert_eq!(s.copied, ["same"]);
+                assert_eq!(s.app.property_text.unsaved.len(), 3);
+
+                s.frame(vec![release(key), Event::WindowFocused(false)], true);
+                s.frame(vec![Event::WindowFocused(true)], true);
+                for _ in 0..3 {
+                    s.frame(vec![repeat(key)], true);
+                }
+                assert_eq!(s.copied, ["same"]);
+                assert_eq!(s.app.property_text.unsaved.len(), 3);
+                assert!(s
+                    .app
+                    .platform
+                    .toast_text()
+                    .unwrap()
+                    .contains("press it again"));
+                assert!(!s.app.drafts_ready_to_leave(&s.ctx));
+
+                s.frame(vec![release(key)], true);
+                s.key(key);
+                if action == "Copy" {
+                    assert_eq!(s.copied, ["same", "last"]);
+                    assert_eq!(s.app.property_text.unsaved.len(), 3);
+                } else {
+                    assert_eq!(s.copied, ["same"]);
+                    assert_eq!(s.app.property_text.unsaved.len(), 2);
+                    assert_eq!(s.app.property_text.unsaved[0].id, first);
+                    assert_eq!(s.app.property_text.unsaved[1].text, "last");
+                }
+                s.assert_exit_blocked();
+            }
+        }
+    }
+
+    #[test]
+    fn recovery_ignores_keys_in_a_focus_transition_and_requires_a_new_cycle() {
+        for key in [Key::Enter, Key::Space] {
+            let mut s = Shell::with_recovery();
+            s.focus_label("Discard", 0);
+            let lost = Event::WindowFocused(false);
+            let gained = Event::WindowFocused(true);
+            for events in [
+                vec![lost.clone(), release(key), gained.clone(), repeat(key)],
+                vec![repeat(key), lost.clone(), gained.clone(), release(key)],
+                vec![lost, gained, repeat(key), release(key)],
+            ] {
+                s.frame(events, true);
+                assert_eq!(s.app.property_text.unsaved.len(), 3);
+            }
+            // A stray release alone is insufficient. A complete tap re-arms
+            // the button, and only the subsequent press may activate it.
+            s.frame(vec![release(key)], true);
+            s.key(key);
+            assert_eq!(s.app.property_text.unsaved.len(), 3);
+            // Cycling Enter must not authorize a held Space or vice versa.
+            let other = if key == Key::Enter {
+                Key::Space
+            } else {
+                Key::Enter
+            };
+            s.frame(vec![repeat(other)], true);
+            assert_eq!(s.app.property_text.unsaved.len(), 3);
+            s.key(key);
+            assert_eq!(s.app.property_text.unsaved.len(), 2);
+            assert!(s.copied.is_empty());
+        }
+    }
+
+    #[test]
+    fn recovery_pointer_click_still_works_during_a_repeat_after_refocus() {
+        for (key, action) in [(Key::Enter, "Copy"), (Key::Space, "Discard")] {
+            let mut s = Shell::with_recovery();
+            s.focus_label("Copy", 2);
+            s.frame(vec![key_event(key)], true);
+            s.frame(vec![Event::WindowFocused(false), release(key)], true);
+            s.frame(vec![Event::WindowFocused(true)], true);
+            let pos = s.label_pos(action, 0);
+            let click = |pressed| Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            };
+            s.frame(vec![Event::PointerMoved(pos), click(true)], true);
+            s.frame(vec![repeat(key), click(false)], true);
+            if action == "Copy" {
+                assert_eq!(s.copied, ["last", "same"]);
+                assert_eq!(s.app.property_text.unsaved.len(), 3);
+            } else {
+                assert_eq!(s.copied, ["last"]);
+                assert_eq!(s.app.property_text.unsaved.len(), 2);
+            }
+        }
+    }
+
+    #[test]
     fn blank_canvas_click_keeps_conflicted_text_until_explicit_discard() {
         for action in ["Copy", "Discard"] {
             let mut s = Shell::new();
@@ -1501,16 +1702,7 @@ mod property_tests {
             s.click_label(action);
             if action == "Copy" {
                 assert_eq!(s.app.property_text.unsaved[0].text, typed);
-                let out = s
-                    .ctx
-                    .run(RawInput::default(), |ctx| s.app.handle_close_request(ctx));
-                assert!(out.viewport_output[&ViewportId::ROOT]
-                    .commands
-                    .iter()
-                    .any(|cmd| matches!(cmd, ViewportCommand::CancelClose)));
-                s.app.pending_root = Some(s._fixture.0.join("next"));
-                assert!(!s.app.drafts_ready_to_leave(&s.ctx));
-                assert!(s.app.pending_root.is_none());
+                s.assert_exit_blocked();
                 s.click_label("Discard");
                 assert_eq!(s.copied, [typed]);
             } else {
