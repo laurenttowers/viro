@@ -21,6 +21,41 @@ fn property(ui: &mut Ui, key: &str, add_value: impl FnOnce(&mut Ui)) {
     );
 }
 
+/// An inline property edit in progress, kept in egui memory per note.
+#[derive(Clone)]
+struct PropertyEdit {
+    key: String,
+    buffer: String,
+    focus: bool,
+}
+
+enum PropertyOutcome {
+    Keep,
+    Commit,
+    Cancel,
+}
+
+fn edit_property(ui: &mut Ui, edit: &mut PropertyEdit) -> PropertyOutcome {
+    let r = ui.add(
+        TextEdit::singleline(&mut edit.buffer)
+            .desired_width(f32::INFINITY)
+            .font(TextStyle::Body),
+    );
+    if std::mem::take(&mut edit.focus) {
+        r.request_focus();
+        return PropertyOutcome::Keep;
+    }
+    if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            PropertyOutcome::Cancel
+        } else {
+            PropertyOutcome::Commit
+        }
+    } else {
+        PropertyOutcome::Keep
+    }
+}
+
 impl App {
     pub(in crate::ui) fn note_properties(&mut self, ui: &mut Ui, i: usize) {
         let graph = self.g.clone();
@@ -65,12 +100,67 @@ impl App {
                 });
             });
         }
-        for (key, value) in search::properties(&n.info.source) {
+        // Show the working draft when one exists, so an edit is visible at once.
+        let draft = self.author.draft_text(&n.path).map(str::to_owned);
+        let source = draft.as_deref().unwrap_or(&n.info.source);
+        let scan = self
+            .author
+            .can_edit(&n.path)
+            .then(|| frontmatter::inspect(source));
+        let edit_id = Id::new(("viro-property-edit", &n.path));
+        let mut editing = ui.data(|d| d.get_temp::<PropertyEdit>(edit_id));
+        let mut editing_seen = false;
+        let mut commit = None;
+        for (key, value) in search::properties(source) {
             if key == "tags" && !n.info.tags.is_empty() {
                 continue;
             }
+            let status = scan
+                .as_ref()
+                .map(|scan| scan.writable(&key).map(|s| s.text.clone()));
             property(ui, &key, |ui| {
-                ui.add(Label::new(&value).wrap().selectable(true));
+                match (&status, editing.as_mut().filter(|e| e.key == key)) {
+                    (Some(Ok(current)), Some(edit)) => {
+                        editing_seen = true;
+                        match edit_property(ui, edit) {
+                            PropertyOutcome::Keep => {}
+                            PropertyOutcome::Cancel => editing = None,
+                            PropertyOutcome::Commit => {
+                                if edit.buffer != *current {
+                                    commit = Some((key.clone(), edit.buffer.clone()));
+                                }
+                                editing = None;
+                            }
+                        }
+                        return;
+                    }
+                    (Some(Ok(current)), _) => {
+                        let text = if value.is_empty() {
+                            RichText::new("Empty").color(tokens().muted)
+                        } else {
+                            RichText::new(&value)
+                        };
+                        let r = ui
+                            .add(Label::new(text).wrap().sense(Sense::click()))
+                            .on_hover_cursor(CursorIcon::Text)
+                            .on_hover_text("Click to edit · Enter to save · Esc to cancel");
+                        if r.clicked() {
+                            editing_seen = true;
+                            editing = Some(PropertyEdit {
+                                key: key.clone(),
+                                buffer: current.clone(),
+                                focus: true,
+                            });
+                        }
+                    }
+                    (Some(Err(reason)), _) => {
+                        ui.add(Label::new(&value).wrap().selectable(true))
+                            .on_hover_text(*reason);
+                    }
+                    (None, _) => {
+                        ui.add(Label::new(&value).wrap().selectable(true));
+                    }
+                }
                 if value.contains("[[") {
                     let key = Id::new("viro-reader-documents");
                     let docs = ui
@@ -95,6 +185,18 @@ impl App {
                     }
                 }
             });
+        }
+        ui.data_mut(|d| match editing.filter(|_| editing_seen) {
+            Some(edit) => d.insert_temp(edit_id, edit),
+            None => d.remove::<PropertyEdit>(edit_id),
+        });
+        if let Some((key, value)) = commit {
+            let path = n.path.clone();
+            if let Err(e) = self.edit_frontmatter(&path, false, |src| {
+                frontmatter::replace_scalar(src, &key, &value)
+            }) {
+                self.platform.warning(&e);
+            }
         }
     }
 

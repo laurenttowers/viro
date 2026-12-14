@@ -532,7 +532,44 @@ impl Library {
         }
     }
 }
+/// A Kanban edit chosen in a lane. Lanes only offer these in writable spaces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum LaneAction {
+    /// Set the lane property of note `.0` to `.1` through its draft.
+    Move(usize, String),
+    /// Open New note prefilled with this lane value.
+    New(String),
+}
 impl App {
+    /// The lane property, when this window may write it to notes.
+    pub(super) fn writable_lane_key(&self) -> Option<String> {
+        let key = field(&self.ws.db.projection.lane_key, "status");
+        (self.author.is_open() && frontmatter::is_writable_lane_key(key)).then(|| key.to_owned())
+    }
+    pub(super) fn lane_action(&mut self, key: &str, action: LaneAction) {
+        match action {
+            LaneAction::Move(i, lane) => {
+                let Some(n) = self.g.nodes.get(i).filter(|_| i < self.g.notes) else {
+                    return;
+                };
+                let (path, title) = (n.path.clone(), n.title.clone());
+                match self.edit_frontmatter(&path, true, |src| {
+                    frontmatter::set_or_insert_scalar(src, key, &lane)
+                }) {
+                    Ok(_) => self
+                        .platform
+                        .notify(&format!("Moved {title} to {lane}."), false),
+                    Err(e) => self.platform.warning(&format!("Can't move {title}. {e}")),
+                }
+            }
+            LaneAction::New(lane) => match frontmatter::set_or_insert_scalar("", key, &lane) {
+                Ok(text) => self.new_note_with_text("", text),
+                Err(e) => self
+                    .platform
+                    .warning(&format!("Can't start a note in this lane. {e}")),
+            },
+        }
+    }
     fn projected_card(&mut self, ui: &mut Ui, i: usize) {
         let n = &self.g.nodes[i];
         let k = field(&self.ws.db.projection.card, "Tags");
@@ -580,7 +617,16 @@ impl App {
             self.open_note(i, None, commands::open_mode(ui.ctx()));
         }
     }
-    fn kanban_lane(&mut self, ui: &mut Ui, key: &str, ids: &[usize]) {
+    fn kanban_lane(
+        &mut self,
+        ui: &mut Ui,
+        key: &str,
+        ids: &[usize],
+        lanes: &[String],
+        writable: bool,
+    ) -> Option<LaneAction> {
+        let mut action = None;
+        let new_here = writable && !key.is_empty();
         squircle_panel(
             ui,
             tokens().panel,
@@ -604,7 +650,12 @@ impl App {
                             tokens().muted,
                         )
                         .size()
-                        .x;
+                        .x
+                        + if new_here {
+                            CONTROL + ui.spacing().item_spacing.x
+                        } else {
+                            0.
+                        };
                     ui.allocate_ui_with_layout(
                         vec2(
                             (ui.available_width() - reserved - ui.spacing().item_spacing.x).max(1.),
@@ -616,6 +667,9 @@ impl App {
                         },
                     );
                     ui.weak(count);
+                    if new_here && icon_button(ui, Icon::Plus, "New in this lane").clicked() {
+                        action = Some(LaneAction::New(key.to_owned()));
+                    }
                 });
                 ui.spacing_mut().item_spacing.y = SPACE_SM;
                 let height = ui.available_height().max(80.);
@@ -669,16 +723,37 @@ impl App {
                             r.widget_info(|| {
                                 WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &n.title)
                             });
-                            if r.on_hover_cursor(CursorIcon::PointingHand)
-                                .on_hover_text(format!("{}\n{detail}", n.path))
-                                .clicked()
-                            {
+                            let r = r
+                                .on_hover_cursor(CursorIcon::PointingHand)
+                                .on_hover_text(format!("{}\n{detail}", n.path));
+                            if writable {
+                                studio_context_menu(&r, 236., |ui| {
+                                    ui.label(
+                                        RichText::new("Move to lane")
+                                            .font(medium(12.))
+                                            .color(tokens().muted),
+                                    );
+                                    let mut any = false;
+                                    for lane in lanes.iter().filter(|l| l.as_str() != key) {
+                                        any = true;
+                                        if ui_menu_item(ui, None, lane, "", false, true).clicked() {
+                                            action = Some(LaneAction::Move(i, lane.clone()));
+                                            ui.close();
+                                        }
+                                    }
+                                    if !any {
+                                        ui.weak("No other lanes yet.");
+                                    }
+                                });
+                            }
+                            if r.clicked() {
                                 self.open_note(i, None, commands::open_mode(ui.ctx()));
                             }
                         }
                     });
             },
         );
+        action
     }
     fn projected_list(&mut self, ui: &mut Ui, key: &str, ids: &[usize]) {
         ui.horizontal(|ui| {
@@ -720,14 +795,33 @@ impl App {
         }
         let buckets = std::mem::take(&mut self.library.buckets);
         if mode == 4 {
-            ui.small("Open a note and edit its Markdown property to move it between lanes.");
+            let lane_key = self.writable_lane_key();
+            ui.small(if lane_key.is_some() {
+                "Right-click a card to move it to another lane, or add a note with + on a lane."
+            } else {
+                "Open a note and edit its Markdown property to move it between lanes."
+            });
+            let lanes = buckets
+                .keys()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut action = None;
             ScrollArea::horizontal().id_salt("lanes").show(ui, |ui| {
                 ui.horizontal_top(|ui| {
                     for (key, ids) in &buckets {
-                        ui.vertical(|ui| self.kanban_lane(ui, key, ids));
+                        let picked = ui
+                            .vertical(|ui| {
+                                self.kanban_lane(ui, key, ids, &lanes, lane_key.is_some())
+                            })
+                            .inner;
+                        action = action.take().or(picked);
                     }
                 });
             });
+            if let (Some(key), Some(action)) = (&lane_key, action) {
+                self.lane_action(key, action);
+            }
         } else if mode == 5 {
             let months = buckets
                 .keys()
@@ -1153,5 +1247,85 @@ mod tests {
         a.refresh_records();
         assert_eq!(a.library.rows, [0]);
         assert_eq!(before, a.g.nodes[0].info.source);
+    }
+
+    #[test]
+    fn kanban_lane_actions_use_drafts_and_never_write_new_notes_early() {
+        use crate::fixture::Fixture;
+        use std::fs;
+        let fixture = Fixture::new();
+        let root = fixture.0.join("space");
+        fs::create_dir(&root).unwrap();
+        let store = crate::ui::storage::Store::at(&root, &fixture.0).unwrap();
+        let notes = [
+            ("A.md", "---\n# lane\nstatus: todo\nowner: me\n---\n# A\n"),
+            ("B.md", "---\nstatus: [todo]\n---\n# B\n"),
+            ("C.md", "# C\n"),
+            ("D.md", "---\nstatus: todo # soon\n---\n# D\n"),
+        ];
+        for (path, text) in notes {
+            store.create(path, text).unwrap();
+        }
+        let files: crate::parse::Files = notes
+            .iter()
+            .map(|(path, text)| {
+                (
+                    (*path).into(),
+                    crate::parse::File {
+                        stamp: (std::time::UNIX_EPOCH, 0),
+                        data: Some(crate::parse::scan(text)),
+                    },
+                )
+            })
+            .collect();
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        app.g = Arc::new(Graph::build(&files));
+        assert_eq!(app.writable_lane_key(), None, "read-only window");
+        app.author.reopen_from(Ok(store));
+        assert_eq!(app.writable_lane_key().as_deref(), Some("status"));
+        let id = |app: &App, p: &str| app.g.path_id(p).unwrap();
+
+        // Move edits only the lane value, in the draft, preserving the rest.
+        app.lane_action(
+            "status",
+            LaneAction::Move(id(&app, "A.md"), "In review".into()),
+        );
+        assert_eq!(
+            app.author.draft_text("A.md"),
+            Some("---\n# lane\nstatus: In review\nowner: me\n---\n# A\n")
+        );
+        assert!(app.author.dirty("A.md"));
+        assert_eq!(fs::read_to_string(root.join("A.md")).unwrap(), notes[0].1);
+
+        // Notes without frontmatter gain a clean block.
+        app.lane_action("status", LaneAction::Move(id(&app, "C.md"), "Done".into()));
+        assert_eq!(
+            app.author.draft_text("C.md"),
+            Some("---\nstatus: Done\n---\n\n# C\n")
+        );
+
+        // Complex or commented YAML is refused and left byte-identical.
+        for (path, text) in [notes[1], notes[3]] {
+            app.lane_action("status", LaneAction::Move(id(&app, path), "Done".into()));
+            assert!(!app.author.dirty(path), "{path}");
+            assert!(app.author.draft_text(path).is_none_or(|t| t == text));
+        }
+
+        // New in this lane only prepares the confirmation dialog.
+        let before = fs::read_dir(&root).unwrap().count();
+        app.lane_action("status", LaneAction::New("a: b".into()));
+        assert!(app.author.modal());
+        assert_eq!(
+            app.author.create_text(),
+            Some("---\nstatus: 'a: b'\n---\n\n")
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), before);
+
+        // Computed or invalid lane properties are never offered for writing.
+        for key in ["Tags", "Modified", "a:b", "null"] {
+            app.ws.db.projection.lane_key = key.into();
+            assert_eq!(app.writable_lane_key(), None, "{key}");
+        }
     }
 }

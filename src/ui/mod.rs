@@ -6,6 +6,7 @@ mod dock;
 mod editor;
 mod extensions;
 mod folio;
+mod frontmatter;
 mod platform;
 mod squircle;
 mod storage;

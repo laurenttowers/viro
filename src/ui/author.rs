@@ -1720,6 +1720,66 @@ impl App {
         }
     }
 }
+impl Desk {
+    /// The working draft for `path`, when one is open.
+    pub(super) fn draft_text(&self, path: &str) -> Option<&str> {
+        self.docs.get(path).map(|d| d.text.as_str())
+    }
+    #[cfg(test)]
+    pub(super) fn create_text(&self) -> Option<&str> {
+        self.create.as_ref().map(|c| c.text.as_str())
+    }
+}
+impl App {
+    /// Opens the New note dialog with prepared text. Nothing is written
+    /// until the user confirms the dialog.
+    pub(super) fn new_note_with_text(&mut self, name: &str, text: String) {
+        self.new_note(name);
+        if let Some(form) = &mut self.author.create {
+            form.text = text;
+        }
+    }
+    /// Applies a frontmatter edit to the note's draft as one undoable step, so
+    /// checkpoints, autosave and conflict checks work as for typing. With
+    /// `save_if_clean`, a draft that had no other unsaved edits is saved now.
+    /// Returns whether the draft changed.
+    pub(super) fn edit_frontmatter(
+        &mut self,
+        path: &str,
+        save_if_clean: bool,
+        edit: impl FnOnce(&str) -> Result<String, &'static str>,
+    ) -> Result<bool, String> {
+        if self.author.store.is_none() {
+            return Err("This window is read-only.".into());
+        }
+        if let Some(reason) = self.author.blocked_reason(path) {
+            return Err(reason);
+        }
+        if !self.author.docs.contains_key(path) {
+            self.begin(path, Mode::Read);
+            if let Some(doc) = self.author.docs.get_mut(path) {
+                doc.focus = false;
+            }
+        }
+        let Some(doc) = self.author.docs.get_mut(path) else {
+            return Err(format!("Could not open {path}."));
+        };
+        if doc.editor.composing() {
+            return Err("Finish typing in the editor first.".into());
+        }
+        let next = edit(&doc.text).map_err(str::to_owned)?;
+        let was_clean = !doc.dirty && doc.error.is_empty();
+        if !doc.editor.replace_text(&mut doc.text, next) {
+            return Ok(false);
+        }
+        doc.changed();
+        doc.focus = false;
+        if save_if_clean && was_clean {
+            doc.requested = true;
+        }
+        Ok(true)
+    }
+}
 impl App {
     pub(super) fn start_split(&mut self) {
         self.edit_current(true);
@@ -2444,5 +2504,68 @@ mod tests {
         });
         assert!(app.reader.find_open);
         assert_eq!(app.author.docs["Note.md"].text, "Edited draft completely\n");
+    }
+
+    #[test]
+    fn frontmatter_edit_uses_draft_undo_and_saves_original_line_endings() {
+        let (dir, store) = store();
+        let root = dir.0.join("space");
+        let path = "Card.md";
+        let raw = "\u{feff}---\r\n# keep\r\nstatus: todo\r\nlist:\r\n  - a\r\n---\r\nbody\r\n";
+        store.create(path, raw).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        app.author = Desk {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let set = |v: &'static str| {
+            move |src: &str| crate::ui::frontmatter::replace_scalar(src, "status", v)
+        };
+
+        // Complex YAML stays untouched and opens no dirty draft.
+        let err = app
+            .edit_frontmatter(path, false, |src| {
+                crate::ui::frontmatter::replace_scalar(src, "list", "x")
+            })
+            .unwrap_err();
+        assert!(err.contains("source"), "{err}");
+        assert!(!app.author.dirty(path));
+
+        // A property edit is one undoable draft step; disk is untouched.
+        assert_eq!(app.edit_frontmatter(path, false, set("done")), Ok(true));
+        let edited = "---\n# keep\nstatus: done\nlist:\n  - a\n---\nbody\n";
+        let doc = app.author.docs.get_mut(path).unwrap();
+        assert_eq!(doc.text, edited);
+        assert!(doc.dirty && !doc.requested && !doc.focus);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), raw);
+        assert!(doc.editor.undo(&mut doc.text));
+        assert_eq!(doc.text, store.load(path).unwrap().text);
+        doc.changed();
+        assert!(!doc.dirty);
+
+        // From a clean draft, a save request goes through the normal write lane.
+        assert_eq!(app.edit_frontmatter(path, true, set("done")), Ok(true));
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
+        let doc = app.author.docs.get_mut(path).unwrap();
+        assert!(doc.requested);
+        doc.schedule(&ctx, &store, &lane, path);
+        finish(doc, &ctx);
+        assert!(!doc.dirty);
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            raw.replace("status: todo", "status: done")
+        );
+
+        // Later edits on a draft with other unsaved changes never auto-save.
+        doc.text.push_str("more\n");
+        doc.changed();
+        assert_eq!(app.edit_frontmatter(path, true, set("later")), Ok(true));
+        assert!(!app.author.docs[path].requested);
+
+        // Read-only windows refuse without creating a draft.
+        app.author = Desk::default();
+        assert!(app.edit_frontmatter(path, false, set("x")).is_err());
+        assert!(app.author.draft_text(path).is_none());
     }
 }

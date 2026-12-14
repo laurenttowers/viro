@@ -158,6 +158,28 @@ impl Editor {
         true
     }
 
+    /// Replaces the whole buffer as one undo step, e.g. for a property edit
+    /// made outside the source pane. Refuses while an IME composition is open.
+    pub(super) fn replace_text(&mut self, text: &mut String, next: String) -> bool {
+        if self.composition.is_some() || *text == next {
+            return false;
+        }
+        let len = next.chars().count();
+        let after = range(
+            self.sel.secondary.index.min(len),
+            self.sel.primary.index.min(len),
+        );
+        self.history
+            .record((std::mem::replace(text, next), self.sel), after, None);
+        self.sel = after;
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn undo(&mut self, text: &mut String) -> bool {
+        self.apply(text, Action::Undo)
+    }
+
     fn apply(&mut self, text: &mut String, action: Action) -> bool {
         self.reveal = true;
         if matches!(action, Action::Undo | Action::Redo) {
