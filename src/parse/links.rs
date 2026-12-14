@@ -12,6 +12,15 @@ pub fn editable_links(source: &str) -> Vec<LinkSpan> {
     scan_move_links(source).links
 }
 
+/// Source ranges for literal edit warnings, including URLs that never
+/// participate in vault moves. Keep aliases, titles and fragments out.
+pub fn link_target_spans(source: &str) -> impl Iterator<Item = Range<usize>> {
+    scan_source_links(source, true)
+        .links
+        .into_iter()
+        .map(|l| l.span)
+}
+
 /// Return unspliceable destinations separately so a move can fail closed.
 pub fn move_links(source: &str) -> (Vec<LinkSpan>, Vec<super::Reference>) {
     let MoveLinks {
@@ -33,7 +42,11 @@ pub struct MoveLinks {
 }
 
 pub fn scan_move_links(source: &str) -> MoveLinks {
-    use pulldown_cmark::{Event, Parser, Tag};
+    scan_source_links(source, false)
+}
+
+fn scan_source_links(source: &str, include_external: bool) -> MoveLinks {
+    use pulldown_cmark::{Event, LinkType, Parser, Tag};
     use std::sync::LazyLock;
     static ENTITY: LazyLock<regex::Regex> = LazyLock::new(|| {
         regex::Regex::new(r"&(?:#[0-9]+;?|#[xX][0-9a-fA-F]+;?|[a-zA-Z][a-zA-Z0-9]+;)")
@@ -44,7 +57,7 @@ pub fn scan_move_links(source: &str) -> MoveLinks {
     let mut links = Vec::new();
     let mut report = |offset, dest: &str, start: Option<usize>| {
         let raw = dest.split(['#', '?']).next().unwrap_or_default().trim();
-        if !raw.is_empty() && !raw.contains(':') && !raw.starts_with("//") {
+        if !raw.is_empty() && (include_external || (!raw.contains(':') && !raw.starts_with("//"))) {
             let reference = super::Reference {
                 offset,
                 wiki: false,
@@ -84,6 +97,13 @@ pub fn scan_move_links(source: &str) -> MoveLinks {
             // Individual Html events omit container prefixes and CR bytes.
             // Use the whole block range so comments can span those gaps.
             Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_) => html.push(range),
+            Event::Start(Tag::Link {
+                link_type: LinkType::Autolink | LinkType::Email,
+                ..
+            }) if include_external => {
+                let start = range.start + 1;
+                report(range.start, &source[start..range.end - 1], Some(start));
+            }
             Event::Code(_) | Event::Start(Tag::CodeBlock(_)) => mask(&mut masked, range),
             _ => {}
         }
@@ -132,6 +152,7 @@ pub fn scan_move_links(source: &str) -> MoveLinks {
         scan_line(
             line,
             base,
+            include_external,
             |reference, span| {
                 if source.get(span.clone()) == Some(&masked[span.clone()]) {
                     links.push(LinkSpan { reference, span });
@@ -268,6 +289,7 @@ pub fn line(
     scan_line(
         l,
         base,
+        false,
         |reference, _| out.push(reference),
         Some(tags),
         comment,
@@ -287,6 +309,7 @@ fn escaped_at(text: &str, pos: usize) -> bool {
 fn scan_line(
     l: &str,
     base: usize,
+    include_external: bool,
     mut emit: impl FnMut(super::Reference, Range<usize>),
     mut tags: Option<&mut Vec<String>>,
     comment: &mut Option<bool>,
@@ -388,9 +411,10 @@ fn scan_line(
                                     .find(|(idx, _)| !escaped_at(path, *idx))
                                     .map_or(path, |(idx, _)| &path[..idx]);
                                 if !raw.is_empty()
-                                    && !raw.ends_with('/')
-                                    && !raw.contains(':')
-                                    && !raw.starts_with("//")
+                                    && (include_external
+                                        || (!raw.ends_with('/')
+                                            && !raw.contains(':')
+                                            && !raw.starts_with("//")))
                                 {
                                     let pos = base + start + l[start..j].len()
                                         - l[start..j].trim_start().len()

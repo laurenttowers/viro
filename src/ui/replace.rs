@@ -46,6 +46,9 @@ impl Inverse {
             .expected_base
             .as_ref()
             .ok_or("Missing preview snapshot.")?;
+        if base.text.contains('\0') || edit.edits.iter().any(|e| e.replacement.contains('\0')) {
+            return Err(scan::NUL_NOTE.into());
+        }
         let next = base.splice(&edit.edits).map_err(|e| e.to_string())?;
         let mut edits = Vec::new();
         let (mut old, mut new) = (0, 0);
@@ -230,7 +233,7 @@ enum Request {
 }
 
 impl Review {
-    fn show(&mut self, ui: &mut Ui, writable: bool, undo: Option<usize>) -> Option<Request> {
+    fn contents(&mut self, ui: &mut Ui, writable: bool) -> (bool, bool) {
         let q = &mut self.query;
         let mut changed = false;
         ui.horizontal(|ui| {
@@ -287,6 +290,17 @@ impl Review {
             .preview
             .as_mut()
             .is_some_and(|p| p.rows(ui, &mut self.confirmed));
+        (scope_ok && !q.find.is_empty(), ready)
+    }
+
+    fn show(&mut self, ui: &mut Ui, writable: bool, undo: Option<usize>) -> Option<Request> {
+        // Leave room for modal margins, the title and a fixed action row.
+        let reserved = 2. * 18. + CONTROL_MD * 2. + SPACE_MD * 3.;
+        let (can_preview, ready) = ScrollArea::vertical()
+            .id_salt("replace-review")
+            .max_height((ui.ctx().content_rect().height() - reserved).max(1.))
+            .show(ui, |ui| self.contents(ui, writable))
+            .inner;
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
             if ui_button(ui, "Close", ButtonVariant::Ghost).clicked() {
@@ -294,7 +308,7 @@ impl Review {
             }
             if ui_button_enabled(
                 ui,
-                writable && scope_ok && !q.find.is_empty(),
+                writable && can_preview,
                 "Preview",
                 ButtonVariant::Secondary,
             )

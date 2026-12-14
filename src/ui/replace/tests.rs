@@ -107,6 +107,91 @@ fn metadata_code_and_links_use_original_line_numbers() {
 }
 
 #[test]
+fn nul_notes_are_skipped_through_apply_and_a_late_encoding_change_aborts() {
+    let ctx = Context::default();
+    let original = "\u{feff}a\r\né\na";
+    let (_f, mut app) = setup(&ctx, &[("A.md", "a\0b\0"), ("B.md", original)]);
+    let a = app.root.join("A.md");
+    let b = app.root.join("B.md");
+    open(&mut app, &ctx, query("a", "xy"));
+    let preview = app
+        .replace
+        .review
+        .as_ref()
+        .unwrap()
+        .preview
+        .as_ref()
+        .unwrap();
+    assert_eq!(preview.count, 2);
+    assert_eq!(preview.files.len(), 1);
+    assert!(preview
+        .skipped
+        .iter()
+        .any(|s| s.contains("A.md") && s.contains("NUL")));
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    assert_eq!(fs::read(&a).unwrap(), b"a\0b\0");
+    assert_eq!(fs::read(&b).unwrap(), "\u{feff}xy\r\né\nxy".as_bytes());
+
+    open(&mut app, &ctx, query("x", "z"));
+    fs::write(&b, b"x\0y\0").unwrap();
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    assert!(app.replace.review.as_ref().unwrap().messages[0].contains("B.md"));
+    assert_eq!(fs::read(&b).unwrap(), b"x\0y\0");
+    assert!(scan(&app, &query("x", "z\0")).is_err());
+}
+
+#[test]
+fn link_warnings_track_destination_bytes_in_html_markdown_and_opted_in_yaml() {
+    let ctx = Context::default();
+    let note = concat!(
+        "---\ntitle: apple\nrelated: \"[[apple|apple]]\"\n---\n",
+        "é <a title='apple' href=\"apple.md\">apple</a>\n",
+        "<img src='img/apple.png' alt='apple'>\n\n",
+        "[apple](apple.md \"apple\") [[apple|apple]]\n",
+        "<!-- <img src='apple'> -->\n",
+        "\n[apple](https://example.org/apple/) <https://example.org/apple>\n",
+        "<a href='https://example.org/apple'>apple</a>\n",
+    );
+    let (_f, app) = setup(&ctx, &[("A.md", note)]);
+    let mut q = query("apple", "pear");
+    for frontmatter in [false, true] {
+        q.frontmatter = frontmatter;
+        let preview = scan(&app, &q).unwrap();
+        let hits = &preview.files[0].hits;
+        let mut expected = Vec::new();
+        if frontmatter {
+            expected.extend([(2, false), (3, true), (3, false)]);
+        }
+        expected.extend([
+            (5, false),
+            (5, true),
+            (5, false),
+            (6, true),
+            (6, false),
+            (8, false),
+            (8, true),
+            (8, false),
+            (8, true),
+            (8, false),
+            (9, false),
+            (11, false),
+            (11, true),
+            (11, true),
+            (12, true),
+            (12, false),
+        ]);
+        assert_eq!(
+            hits.iter().map(|h| (h.line, h.link)).collect::<Vec<_>>(),
+            expected
+        );
+        assert!(hits.iter().all(|h| &note[h.span.clone()] == "apple"));
+    }
+    assert!(parse::editable_links(note)
+        .iter()
+        .all(|link| !note[link.span.clone()].contains("https:")));
+}
+
+#[test]
 fn folder_boundaries_and_caps_do_not_return_partial_batches() {
     let ctx = Context::default();
     let (_f, app) = setup(
@@ -214,6 +299,148 @@ fn undo_checks_every_digest_on_open_and_again_at_publication() {
     assert!(app.replace.undo.is_none());
     assert_eq!(fs::read_to_string(&a).unwrap(), original);
     assert_eq!(fs::read_to_string(&b).unwrap(), "é!\n");
+}
+
+#[test]
+fn crowded_minimum_window_keeps_actions_reachable_and_confirmation_scrollable() {
+    let ctx = Context::default();
+    let screen = Rect::from_min_size(Pos2::ZERO, vec2(640., 360.));
+    let original = "[[apple]]\n".repeat(251);
+    let (_f, mut app) = setup(&ctx, &[("A.md", &original), ("B.md", "old")]);
+    open(&mut app, &ctx, query("old", "new"));
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    fs::write(app.root.join("B.md"), "external").unwrap();
+    let mut q = query("apple", "pear");
+    q.scope = Scope::Folder;
+    q.folder = Some(String::new());
+    open(&mut app, &ctx, q.clone());
+    let review = app.replace.review.as_ref().unwrap();
+    assert!(!review.undo_blocked.is_empty());
+    assert_eq!(review.preview.as_ref().unwrap().count, 251);
+
+    let frame = |app: &mut App, events| {
+        ctx.run(
+            RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                let _scope = app.apply_appearance(ctx);
+                app.batch_dialog(ctx);
+            },
+        )
+    };
+    let click = |app: &mut App, label: &str| {
+        for _ in 0..3 {
+            frame(app, vec![]);
+        }
+        let pos = frame(app, vec![])
+            .shapes
+            .iter()
+            .find_map(|s| {
+                let Shape::Text(t) = &s.shape else {
+                    return None;
+                };
+                let rect = t.visual_bounding_rect();
+                (t.galley.text() == label && screen.intersect(s.clip_rect).contains_rect(rect))
+                    .then_some(rect.center())
+            })
+            .unwrap_or_else(|| panic!("Missing or clipped {label}"));
+        for pressed in [true, false] {
+            frame(
+                app,
+                vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button: PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ],
+            );
+        }
+    };
+    click(&mut app, "Close");
+    assert!(!app.replace.open());
+    open(&mut app, &ctx, q);
+    click(&mut app, "Preview");
+    assert!(app.batch.is_some());
+    app.finish_batch(&ctx);
+    click(&mut app, "Undo last replace");
+    click(&mut app, "Apply selected");
+    assert!(app.batch.is_none());
+    frame(
+        &mut app,
+        vec![
+            Event::PointerMoved(pos2(320., 110.)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0., -500.),
+                modifiers: Modifiers::NONE,
+            },
+        ],
+    );
+    click(&mut app, "I reviewed this large batch and want to apply it");
+    click(&mut app, "Apply selected");
+    assert!(app.batch.is_some());
+    app.finish_batch(&ctx);
+    assert_eq!(
+        fs::read_to_string(app.root.join("A.md")).unwrap(),
+        "[[pear]]\n".repeat(251)
+    );
+    assert_eq!(
+        fs::read_to_string(app.root.join("B.md")).unwrap(),
+        "external"
+    );
+}
+
+#[test]
+fn interrupted_undo_recovers_the_exact_post_replace_bytes() {
+    let ctx = Context::default();
+    let original = "\u{feff}one\r\none\n";
+    let (f, mut app) = setup(&ctx, &[("A.md", original), ("B.md", "one")]);
+    open(&mut app, &ctx, query("one", "longer"));
+    submit(&mut app, &ctx, Request::Apply).unwrap();
+    let store = app.author.batch_store().unwrap();
+    let edits: Vec<_> = app
+        .replace
+        .undo
+        .as_ref()
+        .unwrap()
+        .iter()
+        .map(|file| BatchEdit {
+            path: file.path.clone(),
+            expected_base: Some(file.check(store).unwrap()),
+            edits: file.edits.clone(),
+        })
+        .collect();
+    assert!(std::panic::catch_unwind(|| {
+        let _ = store.apply_batch(&edits, None, |done, _, _| assert_eq!(done, 0));
+    })
+    .is_err());
+    assert_eq!(
+        fs::read(app.root.join("A.md")).unwrap(),
+        original.as_bytes()
+    );
+    app.author.release();
+    app.author.reopen_from(Store::at(&app.root, &f.0));
+    app.open_replace(&ctx);
+    assert!(!app.replace.open());
+    let store = app.author.batch_store().unwrap();
+    assert!(
+        !store
+            .rollback_batch(&BTreeSet::new(), |_, _| {})
+            .unwrap()
+            .retained
+    );
+    assert_eq!(
+        fs::read(app.root.join("A.md")).unwrap(),
+        "\u{feff}longer\r\nlonger\n".as_bytes()
+    );
+    assert_eq!(fs::read(app.root.join("B.md")).unwrap(), b"longer");
+    assert!(store.check_intent().is_ok());
 }
 
 #[test]

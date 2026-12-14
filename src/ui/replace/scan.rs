@@ -8,6 +8,7 @@ use std::ops::Range;
 const MAX_FILES: usize = 500;
 const MAX_MATCHES: usize = 10_000;
 const MAX_BYTES: usize = 64 * 1024 * 1024;
+pub(super) const NUL_NOTE: &str = "Contains NUL bytes. Check for UTF-16 or binary data.";
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) enum Scope {
@@ -68,6 +69,9 @@ impl Query {
     }
 
     fn matcher(&self) -> Result<Regex, String> {
+        if self.find.contains('\0') || self.replacement.contains('\0') {
+            return Err("Find and replace text cannot contain NUL bytes.".into());
+        }
         if self.find.is_empty()
             || self.find.contains(['\r', '\n'])
             || self.replacement.contains(['\r', '\n'])
@@ -110,6 +114,11 @@ impl Query {
                     continue;
                 }
             };
+            // BOM-less UTF-16 containing ASCII also decodes as valid UTF-8.
+            if base.text.contains('\0') {
+                preview.skipped.push(format!("{path} · {NUL_NOTE}"));
+                continue;
+            }
             let hits = self.hits(&base.text, &matcher, &mut preview.count)?;
             if hits.is_empty() {
                 continue;
@@ -145,27 +154,22 @@ impl Query {
         if !matcher.is_match(&text[start..]) {
             return Ok(hits);
         }
-        let parser = Parser::new_ext(
-            body,
-            Options::ENABLE_WIKILINKS | Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES,
-        );
-        let mut links: Vec<_> = parser
-            .reference_definitions()
-            .iter()
-            .map(|(_, def)| def.span.clone())
-            .collect();
         let mut code = Vec::new();
-        for (event, range) in parser.into_offset_iter() {
-            match event {
-                Event::Start(Tag::CodeBlock(_)) | Event::Code(_) if !self.code => code.push(range),
-                Event::Start(Tag::Link { .. } | Tag::Image { .. }) => links.push(range),
-                _ => {}
+        if !self.code {
+            let parser = Parser::new_ext(
+                body,
+                Options::ENABLE_WIKILINKS | Options::ENABLE_TABLES | Options::ENABLE_FOOTNOTES,
+            );
+            for (event, range) in parser.into_offset_iter() {
+                if matches!(event, Event::Start(Tag::CodeBlock(_)) | Event::Code(_)) {
+                    code.push(range);
+                }
             }
         }
-        // Nested images and their surrounding links can overlap.
-        links.sort_unstable_by_key(|r| r.start);
+        // Sorted destination paths only. Masking is confined to link detection,
+        // never to the literal search or the bytes used for the edit.
+        let mut links = crate::parse::link_target_spans(&text[start..]).peekable();
         let mut link_end = 0;
-        let mut links = links.into_iter().peekable();
         let mut code = code.into_iter().peekable();
         let mut line = 1;
         let mut cursor = 0;
@@ -180,8 +184,8 @@ impl Query {
             if code.peek().is_some_and(|r| offset + r.start < span.end) {
                 continue;
             }
-            while let Some(range) = links.next_if(|r| offset + r.start < span.end) {
-                link_end = link_end.max(offset + range.end);
+            while let Some(range) = links.next_if(|r| start + r.start < span.end) {
+                link_end = link_end.max(start + range.end);
             }
             *count += 1;
             if *count > MAX_MATCHES {
