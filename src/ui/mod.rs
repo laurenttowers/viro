@@ -91,6 +91,8 @@ pub struct App {
     inspector_docks: bool,
     nav_popup: bool,
     inspector_popup: bool,
+    /// Inline property text, kept here so replacing the Reader never drops it.
+    property_text: reader::PropertyText,
     category: usize,
     restore_error: bool,
     writer: Option<std::fs::File>,
@@ -267,6 +269,7 @@ impl App {
             inspector_docks: true,
             nav_popup: false,
             inspector_popup: false,
+            property_text: Default::default(),
             category: 0,
             restore_error,
             writer,
@@ -465,7 +468,7 @@ impl App {
                 self.reader.mark = None;
                 self.reader.scroll = false;
                 if !self.selected.is_some_and(|i| g.nodes[i].kind == Kind::Note) {
-                    self.reader.reset()
+                    self.reader = Default::default()
                 }
                 self.route.rebind(&self.g, &g);
 
@@ -501,12 +504,22 @@ impl App {
         }
         self.sync();
     }
+    /// Settle the inline field before the desk checkpoints its drafts. A
+    /// conflict needs a decision, so cancel any queued switch as well.
+    fn drafts_ready_to_leave(&mut self, ctx: &Context) -> bool {
+        if !self.property_text_ready_to_leave() {
+            self.pending_root = None;
+            self.platform.pending_profile = None;
+            return false;
+        }
+        self.author.ready_to_leave(ctx)
+    }
     fn handle_close_request(&mut self, ctx: &Context) {
         let restarting = update::RESTART
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        let author_ready = self.author.ready_to_leave(ctx);
+        let author_ready = self.drafts_ready_to_leave(ctx);
         let updater_ready = self.update.ready_to_close(ctx);
         if !author_ready || !updater_ready {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -683,7 +696,7 @@ impl eframe::App for App {
                 },
             );
         }
-        let mut switch_ready = self.pending_root.is_some() && self.author.ready_to_leave(ctx);
+        let mut switch_ready = self.pending_root.is_some() && self.drafts_ready_to_leave(ctx);
         if self.author.cancel_switch {
             self.pending_root = None;
             self.platform.pending_profile = None;
@@ -782,11 +795,13 @@ impl eframe::App for App {
             self.shortcuts(ctx);
         }
         self.draft_strip(ctx);
+        self.property_recovery(ctx);
         let search_displayed = self.panels(ctx);
         self.sync();
         if !search_displayed {
             chrome::main_pane(ctx, |ui| self.desktop(ui));
         }
+        self.settle_property_text(ctx);
         chrome::caption(ctx);
         self.palette(ctx);
         self.author_dialogs(ctx);

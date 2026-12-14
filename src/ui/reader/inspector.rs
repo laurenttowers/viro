@@ -31,14 +31,39 @@ pub(in crate::ui) struct PropertyEdit {
     original: String,
     buffer: String,
     focus: bool,
-    /// The last pass that showed this edit.
+    /// The last root pass that showed this edit.
     pass: u64,
     /// The inspector state that last showed it.
     owner: Owner,
     notice: Option<String>,
-    /// The value changed elsewhere. Only Enter replaces it, against the value
-    /// the notice shows; leaving the field or switching rows never does.
+    /// The value changed elsewhere. Only a fresh Enter press or Replace
+    /// overwrites it, against the value the notice shows; leaving the field,
+    /// switching rows or a held, repeating Enter never does.
     conflict: bool,
+}
+
+/// Typed property text that could not be saved. It stays in the app, never
+/// silently on the clipboard, until the user copies or discards it.
+struct Unsaved {
+    path: String,
+    key: String,
+    text: String,
+    why: String,
+}
+
+/// Inline property text. It lives on the app, not the Reader, so replacing
+/// the Reader (selection, reindex, navigation) can never drop it; replacing
+/// or closing the app first asks [`App::property_text_ready_to_leave`].
+#[derive(Default)]
+pub(in crate::ui) struct PropertyText {
+    edit: Option<PropertyEdit>,
+    unsaved: Vec<Unsaved>,
+}
+
+/// The root window's pass counter. The detached inspector draws in its own
+/// viewport, whose counter differs, so every check uses this one.
+fn root_pass(ctx: &Context) -> u64 {
+    ctx.cumulative_pass_nr_for(ViewportId::ROOT)
 }
 
 /// The shell state that puts a note's properties on screen.
@@ -86,17 +111,6 @@ fn switch_property(editing: &mut Option<PropertyEdit>, next: PropertyEdit) -> Op
         .filter(|old| old.buffer != old.original)
 }
 
-impl Reader {
-    /// Starts over for a newly bound page. An inline property edit is kept,
-    /// so an index refresh of its note doesn't lose it; if its note or panel
-    /// is gone, the next check hands its text back instead.
-    pub(in crate::ui) fn reset(&mut self) {
-        let edit = self.property_edit.take();
-        *self = Self::default();
-        self.property_edit = edit;
-    }
-}
-
 /// The text the inspector rows were built from.
 #[derive(Clone)]
 enum Version {
@@ -133,13 +147,21 @@ impl PropertyCache {
                 let target = line.and_then(|line| scan.as_ref()?.at_line(line));
                 // A writable row shows the name and decoded value the writer
                 // sees, so its label never names another key than it edits.
-                // Read-only rows keep the display parser's text.
+                // Read-only rows keep the display parser's text, except that
+                // invisible or unusual characters in a name are spelled out.
                 let decoded = target.and_then(|i| {
                     let scan = scan.as_ref()?;
                     let s = scan.writable_at(i).ok()?;
                     Some((scan.properties[i].key.clone(), s.text.clone()))
                 });
-                let (key, value) = decoded.unwrap_or((key, value));
+                let unclear = || {
+                    let i = target?;
+                    frontmatter::visible_name(&scan.as_ref()?.properties[i].key)
+                };
+                let (key, value) = match decoded {
+                    Some(decoded) => decoded,
+                    None => (unclear().unwrap_or(key), value),
+                };
                 (key, value, target)
             })
             .collect();
@@ -168,27 +190,81 @@ impl PropertyCache {
 #[derive(Debug, PartialEq, Eq)]
 enum PropertyOutcome {
     Keep,
-    /// Enter: commit, and the only way to replace a conflicting value.
+    /// Enter, or Replace on a conflict: commit. The only way to replace a
+    /// conflicting value.
     Enter,
     /// Tab, a click elsewhere or another blur.
     Leave,
+    /// Esc, or Keep newer on a conflict.
     Cancel,
+}
+
+/// A press of Enter that is not a key repeat. egui marks every press of a
+/// key that is still held as a repeat, so this needs a release in between.
+fn fresh_enter(i: &InputState) -> bool {
+    i.events.iter().any(|e| {
+        matches!(
+            e,
+            eframe::egui::Event::Key {
+                key: Key::Enter,
+                pressed: true,
+                repeat: false,
+                modifiers,
+                ..
+            } if modifiers.is_none()
+        )
+    })
 }
 
 fn edit_property(ui: &mut Ui, edit: &mut PropertyEdit) -> PropertyOutcome {
     let id = edit.id();
+    // While a conflict waits, Enter no longer ends the field: the press that
+    // raised the notice, held down and repeating, can't also confirm it.
+    let return_key = (!edit.conflict).then(|| KeyboardShortcut::new(Modifiers::NONE, Key::Enter));
     let r = ui.add(
         TextEdit::singleline(&mut edit.buffer)
             .id(id)
+            .return_key(return_key)
             .desired_width(f32::INFINITY)
             .font(TextStyle::Body),
     );
     if let Some(notice) = &edit.notice {
         ui.add(Label::new(RichText::new(notice).size(12.).color(tokens().warning)).wrap());
     }
+    let mut choice = None;
+    if edit.conflict {
+        ui.horizontal(|ui| {
+            // egui also synthesizes button clicks from repeating Enter
+            // when Tab has moved focus from the field onto a button.
+            let allow = ui.input(|i| !i.key_pressed(Key::Enter) || fresh_enter(i));
+            if ui
+                .small_button("Replace")
+                .on_hover_text("Write your value over the newer one")
+                .clicked()
+                && allow
+            {
+                choice = Some(PropertyOutcome::Enter);
+            }
+            if ui
+                .small_button("Keep newer")
+                .on_hover_text("Discard your value")
+                .clicked()
+                && allow
+            {
+                choice = Some(PropertyOutcome::Cancel);
+            }
+        });
+    }
+    if let Some(choice) = choice {
+        return choice;
+    }
     if std::mem::take(&mut edit.focus) {
         r.request_focus();
         return PropertyOutcome::Keep;
+    }
+    if edit.conflict && r.has_focus() && ui.input(fresh_enter) {
+        r.surrender_focus();
+        return PropertyOutcome::Enter;
     }
     if !r.lost_focus() {
         return PropertyOutcome::Keep;
@@ -196,7 +272,7 @@ fn edit_property(ui: &mut Ui, edit: &mut PropertyEdit) -> PropertyOutcome {
     ui.input(|i| {
         if i.key_pressed(Key::Escape) {
             PropertyOutcome::Cancel
-        } else if i.key_pressed(Key::Enter) {
+        } else if i.key_pressed(Key::Enter) && !edit.conflict {
             PropertyOutcome::Enter
         } else {
             PropertyOutcome::Leave
@@ -248,7 +324,7 @@ impl App {
                 });
             });
         }
-        let pass = ui.ctx().cumulative_pass_nr();
+        let pass = root_pass(ui.ctx());
         let owner = self.property_owner();
         // An edit belongs to one note and panel and lives while it stays on screen.
         self.settle_property_edit(ui.ctx(), Some(&n.path));
@@ -266,7 +342,7 @@ impl App {
                 PropertyCache::build(&n.path, version, editable, source)
             }
         };
-        let mut editing = self.reader.property_edit.take();
+        let mut editing = self.property_text.edit.take();
         let mut commit: Option<PropertyEdit> = None;
         for (key, value, target) in &cache.rows {
             if key == "tags" && !n.info.tags.is_empty() {
@@ -280,7 +356,7 @@ impl App {
                         edit.owner = owner;
                         match edit_property(ui, edit) {
                             PropertyOutcome::Keep => {}
-                            // A conflicting value waits for Enter or Esc.
+                            // A conflicting value waits for Enter, Replace or Esc.
                             PropertyOutcome::Leave if edit.conflict => {}
                             PropertyOutcome::Cancel => editing = None,
                             PropertyOutcome::Enter | PropertyOutcome::Leave => {
@@ -355,22 +431,22 @@ impl App {
                     .unwrap_or("It can no longer be edited here."),
                 None => "This window can't edit notes.",
             };
-            self.strand_property_edit(ui.ctx(), edit, why);
+            self.strand_property_edit(edit, why);
         }
         self.reader.property_cache = Some(cache);
         if let Some(edit) = commit {
-            if let Some(failed) = self.commit_property(ui.ctx(), edit) {
+            if let Some(failed) = self.commit_property(edit) {
                 editing = Some(PropertyEdit { pass, ..failed });
             }
         }
-        self.reader.property_edit = editing;
+        self.property_text.edit = editing;
     }
 
     /// Writes an inline edit to the note's draft while the property still holds
     /// the value the edit started from. On a conflict or error the edit comes
     /// back with the typed text intact and a notice, or, when the property can
-    /// no longer be edited here, the text goes to the clipboard.
-    fn commit_property(&mut self, ctx: &Context, mut edit: PropertyEdit) -> Option<PropertyEdit> {
+    /// no longer be edited here, the text is kept for the user to recover.
+    fn commit_property(&mut self, mut edit: PropertyEdit) -> Option<PropertyEdit> {
         let expected = frontmatter::Expected::Text(edit.original.clone());
         let (key, value) = (edit.key.clone(), edit.buffer.clone());
         let e = self
@@ -384,7 +460,7 @@ impl App {
                 .map(|s| s.text.clone())
         });
         let Some(Ok(current)) = now else {
-            self.strand_property_edit(ctx, edit, &e);
+            self.strand_property_edit(edit, &e);
             return None;
         };
         edit.notice = Some(if e == frontmatter::CHANGED {
@@ -395,12 +471,115 @@ impl App {
             };
             edit.original = current;
             edit.conflict = true;
-            format!("Changed elsewhere {shown}. Enter replaces it; Esc keeps it.")
+            format!("Changed elsewhere {shown}. Press Enter again or Replace to overwrite it; Esc keeps it.")
         } else {
             e
         });
         edit.focus = true;
         Some(edit)
+    }
+
+    /// Settles inline property text before the window closes or the space
+    /// switches, and tells whether leaving may go on. A changed value that
+    /// can be written safely goes to its note's draft first, so the draft
+    /// journal keeps it; a conflict, or text that can't be saved, keeps the
+    /// window open with that text on screen. Nothing is approved implicitly.
+    pub(in crate::ui) fn property_text_ready_to_leave(&mut self) -> bool {
+        if let Some(edit) = self.property_text.edit.take() {
+            let key = edit.key.clone();
+            let kept = if edit.conflict {
+                Some(PropertyEdit {
+                    focus: true,
+                    ..edit
+                })
+            } else if edit.buffer != edit.original {
+                self.commit_property(edit)
+            } else {
+                None
+            };
+            if let Some(kept) = kept {
+                self.property_text.edit = Some(kept);
+                self.platform.warning(&format!(
+                    "Your change to {key} needs a decision in the inspector first."
+                ));
+                return false;
+            }
+        }
+        if self.property_text.unsaved.is_empty() {
+            return true;
+        }
+        self.platform
+            .warning("Copy or discard the property text that wasn't saved first.");
+        false
+    }
+
+    /// The canvas can clear the selection after the inspector drew its row.
+    /// Recover that text in the same pass, just like a row no longer drawn.
+    pub(in crate::ui) fn settle_property_text(&mut self, ctx: &Context) {
+        if self.property_text.edit.is_none() {
+            return;
+        }
+        let pass = root_pass(ctx);
+        let path = self
+            .selected
+            .and_then(|i| self.g.nodes.get(i))
+            .map(|n| n.path.as_str());
+        if let Some(edit) = self
+            .property_text
+            .edit
+            .take_if(|e| e.pass != pass || path != Some(&e.path))
+        {
+            self.strand_property_edit(edit, "The inspector stopped showing it.");
+            ctx.request_repaint();
+        }
+    }
+
+    /// Property text that could not be saved, on screen until the user
+    /// copies or discards it.
+    pub(in crate::ui) fn property_recovery(&mut self, ctx: &Context) {
+        if self.property_text.unsaved.is_empty() {
+            return;
+        }
+        let mut chosen = None;
+        TopBottomPanel::bottom("property-recovery")
+            .frame(bottom_bar_frame())
+            .show(ctx, |ui| {
+                bottom_bar_fill(ui);
+                // Keep both actions reachable even for a long paste, a
+                // narrow window or several recovered edits.
+                ScrollArea::vertical()
+                    .max_height(ctx.content_rect().height() * 0.3)
+                    .show(ui, |ui| {
+                        for (k, u) in self.property_text.unsaved.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                glyph(ui, Icon::Warning, tokens().warning);
+                                if ui_button(ui, "Copy", ButtonVariant::Secondary)
+                                    .on_hover_text("Copy the text to the clipboard and dismiss it")
+                                    .clicked()
+                                {
+                                    chosen = Some((k, true));
+                                }
+                                if ui_button(ui, "Discard", ButtonVariant::Ghost).clicked() {
+                                    chosen = Some((k, false));
+                                }
+                                ui.add(
+                                    Label::new(format!(
+                                        "Unsaved {} in {} · “{}”",
+                                        u.key, u.path, u.text
+                                    ))
+                                    .truncate(),
+                                )
+                                .on_hover_text(&u.why);
+                            });
+                        }
+                    });
+            });
+        if let Some((k, copy)) = chosen {
+            let u = self.property_text.unsaved.remove(k);
+            if copy {
+                ctx.copy_text(u.text);
+            }
+        }
     }
 
     fn property_owner(&self) -> Owner {
@@ -415,24 +594,31 @@ impl App {
     /// Takes the inline edit when its inspector no longer shows it: hidden,
     /// switched to another panel or note, or not drawn since the last pass.
     fn settle_property_edit(&mut self, ctx: &Context, note: Option<&str>) {
-        let (owner, pass) = (self.property_owner(), ctx.cumulative_pass_nr());
-        let stale = self.reader.property_edit.as_ref().is_some_and(|e| {
+        let (owner, pass) = (self.property_owner(), root_pass(ctx));
+        let stale = self.property_text.edit.as_ref().is_some_and(|e| {
             !e.shown_since(pass) || e.owner != owner || note != Some(e.path.as_str())
         });
-        if let Some(edit) = self.reader.property_edit.take_if(|_| stale) {
-            self.strand_property_edit(ctx, edit, "The inspector stopped showing it.");
+        if let Some(edit) = self.property_text.edit.take_if(|_| stale) {
+            self.strand_property_edit(edit, "The inspector stopped showing it.");
         }
     }
 
     /// Gives an active property edit first refusal on Escape, before any
     /// shell shortcut can use the key to close Find or the inspector popup.
-    /// Only an edit still on screen in the same panel, holding the keyboard,
+    /// Only an edit the inspector still shows this frame, by the same layout
+    /// rules the panels use, in the same panel and holding the keyboard,
     /// takes it.
     pub(in crate::ui) fn cancel_property_edit(&mut self, ctx: &Context) -> bool {
+        if self.property_text.edit.is_none() || !ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return false;
+        }
         let g = self.g.clone();
-        let note = self.selected.and_then(|i| g.nodes.get(i));
+        let note = self
+            .selected
+            .and_then(|i| g.nodes.get(i))
+            .filter(|_| self.inspector_visible(ctx));
         self.settle_property_edit(ctx, note.map(|n| n.path.as_str()));
-        let Some(edit) = &self.reader.property_edit else {
+        let Some(edit) = &self.property_text.edit else {
             return false;
         };
         // egui drops focus on Escape before this runs, so last pass counts.
@@ -443,22 +629,28 @@ impl App {
         }
         let cancel = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         if cancel {
-            self.reader.property_edit = None;
+            self.property_text.edit = None;
         }
         cancel
     }
 
-    /// Typed text that can't be saved here goes to the clipboard with the
-    /// reason, never silently away.
-    fn strand_property_edit(&mut self, ctx: &Context, edit: PropertyEdit, why: &str) {
+    /// Typed text that can't be saved here is kept with the reason, on screen
+    /// until the user copies or discards it; never silently dropped, and
+    /// never put on the clipboard unasked.
+    fn strand_property_edit(&mut self, edit: PropertyEdit, why: &str) {
         if edit.buffer == edit.original {
             return;
         }
         self.platform.warning(&format!(
-            "Your change to {} was not saved. {why} Your text was copied to the clipboard.",
+            "Your change to {} was not saved. {why} Your text is kept at the bottom of the window.",
             edit.key
         ));
-        ctx.copy_text(edit.buffer);
+        self.property_text.unsaved.push(Unsaved {
+            path: edit.path,
+            key: edit.key,
+            text: edit.buffer,
+            why: why.to_owned(),
+        });
     }
 
     pub(in crate::ui) fn note_outline(&mut self, ui: &mut Ui, i: usize) {
@@ -1026,37 +1218,42 @@ mod property_tests {
             self.app.load(&self.ctx);
         }
         /// One frame in the shell's order: shortcuts first, then the inspector.
-        fn frame(&mut self, events: Vec<Event>, inspector: bool) {
+        fn frame(&mut self, events: Vec<Event>, inspector: bool) -> FullOutput {
             let app = &mut self.app;
             let out = self.ctx.run(
                 RawInput {
                     events,
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1320., 820.))),
                     ..Default::default()
                 },
                 |ctx| {
                     app.shortcuts(ctx);
-                    if inspector {
+                    app.property_recovery(ctx);
+                    if app.ws.view() == View::Graph {
+                        app.panels(ctx);
+                        CentralPanel::default().show(ctx, |ui| app.canvas(ui));
+                    } else if inspector {
                         let i = app.selected.unwrap_or(0);
                         CentralPanel::default().show(ctx, |ui| app.note_properties(ui, i));
                     }
+                    app.settle_property_text(ctx);
                 },
             );
-            self.copied.extend(
-                out.platform_output
-                    .commands
-                    .into_iter()
-                    .filter_map(|c| match c {
-                        OutputCommand::CopyText(text) => Some(text),
-                        _ => None,
-                    }),
-            );
+            self.copied
+                .extend(out.platform_output.commands.iter().filter_map(|c| match c {
+                    OutputCommand::CopyText(text) => Some(text.clone()),
+                    _ => None,
+                }));
+            out
         }
         fn key(&mut self, key: Key) {
-            self.frame(vec![key_event(key)], true);
+            self.frame(vec![key_event(key), release(key)], true);
         }
         /// A press and release of the pointer far from any row.
         fn click_away(&mut self) {
-            let pos = pos2(9000., 9000.);
+            self.click(pos2(440., 610.));
+        }
+        fn click(&mut self, pos: Pos2) {
             let button = |pressed| Event::PointerButton {
                 pos,
                 button: PointerButton::Primary,
@@ -1066,10 +1263,24 @@ mod property_tests {
             self.frame(vec![Event::PointerMoved(pos), button(true)], true);
             self.frame(vec![button(false)], true);
         }
+        fn click_label(&mut self, label: &str) {
+            let out = self.frame(vec![], true);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            self.click(pos);
+        }
         /// Starts editing `status` as a click would, then focuses the field.
         fn start(&mut self, original: &str) {
             let owner = self.app.property_owner();
-            self.app.reader.property_edit = Some(PropertyEdit::new(
+            self.app.property_text.edit = Some(PropertyEdit::new(
                 "N.md",
                 "status",
                 original,
@@ -1089,7 +1300,15 @@ mod property_tests {
             self.frame(vec![Event::Text(text.into())], true);
         }
         fn edit(&mut self) -> Option<&mut PropertyEdit> {
-            self.app.reader.property_edit.as_mut()
+            self.app.property_text.edit.as_mut()
+        }
+        fn assert_recovery(&self, expected: &str) {
+            assert!(self.copied.is_empty());
+            let saved = &self.app.property_text.unsaved;
+            assert_eq!(saved.len(), 1);
+            assert_eq!(saved[0].path, "N.md");
+            assert_eq!(saved[0].key, "status");
+            assert_eq!(saved[0].text, expected);
         }
         fn draft(&self) -> Option<&str> {
             self.app.author.draft_text("N.md")
@@ -1117,6 +1336,144 @@ mod property_tests {
             repeat: false,
             modifiers: Modifiers::NONE,
         }
+    }
+
+    fn release(key: Key) -> Event {
+        let mut event = key_event(key);
+        if let Event::Key { pressed, .. } = &mut event {
+            *pressed = false;
+        }
+        event
+    }
+
+    #[test]
+    fn a_held_enter_cannot_accept_a_conflict() {
+        let mut s = Shell::new();
+        s.start("todo");
+        s.type_text("X");
+        let typed = s.edit().unwrap().buffer.clone();
+        s.set_draft("blocked");
+        // egui computes repeat from key state, even if the backend didn't.
+        for _ in 0..5 {
+            s.frame(vec![key_event(Key::Enter)], true);
+            let edit = s.edit().expect("confirmation is still pending");
+            assert!(edit.conflict);
+            assert_eq!(edit.buffer, typed);
+            assert_eq!(s.draft(), Some(SOURCE.replace("todo", "blocked").as_str()));
+        }
+        s.frame(vec![release(Key::Enter)], true);
+        s.key(Key::Enter);
+        assert!(s.edit().is_none());
+        assert_eq!(s.draft(), Some(SOURCE.replace("todo", &typed).as_str()));
+    }
+
+    #[test]
+    fn blank_canvas_click_keeps_conflicted_text_until_copy_or_discard() {
+        for action in ["Copy", "Discard"] {
+            let mut s = Shell::new();
+            s.app.show_graph(false);
+            s.app.ws.inspector = 4;
+            s.app.frame.pos = vec![Vec2::ZERO];
+            s.app.frame.pinned = vec![false];
+            s.app.sync();
+            s.start("todo");
+            s.type_text("X");
+            let typed = s.edit().unwrap().buffer.clone();
+            assert_ne!(typed, "todo");
+            s.set_draft("blocked");
+            s.key(Key::Enter);
+            assert!(s.edit().unwrap().conflict);
+            s.frame(vec![], true);
+            s.click_away();
+            assert_eq!(s.app.selected, None);
+            assert!(s.edit().is_none());
+            s.assert_recovery(&typed);
+            assert!(!s.app.drafts_ready_to_leave(&s.ctx));
+            s.click_label(action);
+            assert!(s.app.property_text.unsaved.is_empty());
+            if action == "Copy" {
+                assert_eq!(s.copied, [typed]);
+            } else {
+                assert!(s.copied.is_empty());
+            }
+            assert_eq!(s.draft(), Some(SOURCE.replace("todo", "blocked").as_str()));
+            assert_eq!(s.disk(), SOURCE);
+        }
+    }
+
+    #[test]
+    fn close_and_space_switch_checkpoint_text_or_stop_for_a_conflict() {
+        for switch in [false, true] {
+            for conflict in [false, true] {
+                let mut s = Shell::new();
+                s.start("todo");
+                s.type_text("X");
+                let typed = s.edit().unwrap().buffer.clone();
+                assert_ne!(typed, "todo");
+                if conflict {
+                    s.set_draft("blocked");
+                }
+                if switch {
+                    let next = s._fixture.0.join("next");
+                    std::fs::create_dir(&next).unwrap();
+                    s.app.pending_root = Some(next.clone());
+                    if s.app.drafts_ready_to_leave(&s.ctx) {
+                        s.app.finish_switch(&s.ctx);
+                    }
+                    assert!(s.app.pending_root.is_none());
+                    assert_eq!(s.app.root == next, !conflict);
+                } else {
+                    let out = s
+                        .ctx
+                        .run(RawInput::default(), |ctx| s.app.handle_close_request(ctx));
+                    let stopped = out.viewport_output[&ViewportId::ROOT]
+                        .commands
+                        .iter()
+                        .any(|cmd| matches!(cmd, ViewportCommand::CancelClose));
+                    assert_eq!(stopped, conflict);
+                }
+                if conflict {
+                    let edit = s.edit().unwrap();
+                    assert!(edit.conflict);
+                    assert_eq!(edit.buffer, typed);
+                    assert!(!s.app.drafts_ready_to_leave(&s.ctx));
+                    assert_eq!(s.draft(), Some(SOURCE.replace("todo", "blocked").as_str()));
+                } else {
+                    assert!(s.edit().is_none());
+                    s.app.author.release();
+                    let store = crate::ui::storage::Store::at(&s.root, &s._fixture.0).unwrap();
+                    let recovered = store.recover().unwrap();
+                    assert_eq!(recovered.drafts.len(), 1);
+                    assert_eq!(recovered.drafts[0].text, SOURCE.replace("todo", &typed));
+                }
+                assert_eq!(s.disk(), SOURCE);
+            }
+        }
+    }
+
+    #[test]
+    fn escape_on_resize_goes_to_find_and_recovers_the_hidden_edit() {
+        let mut s = Shell::new();
+        s.app.ws.inspector = 4;
+        s.app.reader.find_open = true;
+        s.start("todo");
+        s.type_text("X");
+        let typed = s.edit().unwrap().buffer.clone();
+        let _ = s.ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(610., 700.))),
+                events: vec![key_event(Key::Escape)],
+                ..Default::default()
+            },
+            |ctx| {
+                s.app.shortcuts(ctx);
+                s.app.panels(ctx);
+                s.app.settle_property_text(ctx);
+            },
+        );
+        assert!(!s.app.inspector_docks);
+        assert!(!s.app.reader.find_open);
+        s.assert_recovery(&typed);
     }
 
     #[test]
@@ -1170,7 +1527,7 @@ mod property_tests {
         assert!(s.edit().is_none());
         assert_eq!(s.draft(), None);
         assert_eq!(s.disk(), SOURCE);
-        assert_eq!(s.copied, ["typed"]);
+        s.assert_recovery("typed");
         assert!(s.app.platform.toast_text().unwrap().contains("not saved"));
     }
 
@@ -1188,7 +1545,7 @@ mod property_tests {
         s.frame(vec![key_event(Key::Escape)], false);
         assert!(s.edit().is_none());
         assert!(!s.app.reader.find_open, "Escape closed Find");
-        assert_eq!(s.copied, [typed]);
+        s.assert_recovery(&typed);
         assert_eq!(s.draft(), None);
     }
 
@@ -1270,7 +1627,7 @@ mod property_tests {
         let owner = s.app.property_owner();
         let pass = s.ctx.cumulative_pass_nr();
         let other = PropertyEdit::new("N.md", "other", "x", pass, owner);
-        assert!(switch_property(&mut s.app.reader.property_edit, other).is_none());
+        assert!(switch_property(&mut s.app.property_text.edit, other).is_none());
         assert_eq!(s.edit().unwrap().key, "status", "switching rows");
         s.frame(vec![], true);
         s.frame(vec![], true);
@@ -1338,7 +1695,7 @@ mod property_tests {
             s.refresh(&["N.md"]);
             s.frame(vec![], true);
             assert!(s.edit().is_none(), "{changed:?}");
-            assert_eq!(s.copied, std::slice::from_ref(&typed), "{changed:?}");
+            s.assert_recovery(&typed);
             assert!(s.app.platform.toast_text().unwrap().contains("not saved"));
             assert_eq!(s.draft(), None);
             assert_eq!(s.disk(), changed);

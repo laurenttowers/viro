@@ -493,6 +493,15 @@ fn first_weekday(y: u32, m: u32) -> u32 {
     let prev = y - 1;
     (prev * 365 + prev / 4 - prev / 100 + prev / 400 + (1..m).map(|m| days(y, m)).sum::<u32>()) % 7
 }
+// Only YAML blanks around a lane name are padding. Trimming Unicode
+// whitespace could redirect a write to a different property.
+fn lane_key(s: &str) -> &str {
+    match s.trim_matches([' ', '\t']) {
+        "" => "status",
+        key => key,
+    }
+}
+
 fn field<'a>(s: &'a str, default: &'a str) -> &'a str {
     if s.trim().is_empty() {
         default
@@ -510,7 +519,7 @@ impl Library {
         }
         let lane = c.mode == 4;
         let key = if lane {
-            field(&c.projection.lane_key, "status")
+            lane_key(&c.projection.lane_key)
         } else {
             field(&c.projection.date_key, "date")
         };
@@ -583,7 +592,7 @@ pub(super) enum LaneAction {
 impl App {
     /// The lane property, when this window may write it to notes.
     pub(super) fn writable_lane_key(&self) -> Option<String> {
-        let key = field(&self.ws.db.projection.lane_key, "status");
+        let key = lane_key(&self.ws.db.projection.lane_key);
         (self.author.is_open() && frontmatter::is_writable_lane_key(key)).then(|| key.to_owned())
     }
     /// The Move action for card `i`, checked against the field its card shows.
@@ -1513,7 +1522,16 @@ mod tests {
         assert_eq!(std::fs::read_dir(&b.root).unwrap().count(), before);
 
         // Computed or invalid lane properties are never offered for writing.
-        for key in ["Tags", "Modified", "a:b", "null"] {
+        for key in [
+            "Tags",
+            "Modified",
+            "a:b",
+            "null",
+            "01",
+            "1",
+            "status\u{a0}",
+            "\u{a0}",
+        ] {
             b.app.ws.db.projection.lane_key = key.into();
             assert_eq!(b.app.writable_lane_key(), None, "{key}");
         }
@@ -1728,6 +1746,42 @@ mod tests {
         b.act(LaneAction::Undo);
         assert_eq!(b.settle(), [("Moved V back.".to_owned(), false)]);
         assert_eq!(b.disk("V.md"), both.replace("done", "todo"));
+        assert!(b.app.author.last_move().is_none());
+    }
+
+    #[test]
+    fn coalesced_moves_report_and_undo_only_the_last_move_of_a_field() {
+        let original = "---\nstatus: todo\n---\n# A\n";
+        let mut b = Board::new(&[("A.md", original)]);
+        b.app
+            .edit_frontmatter("A.md", false, |s| Ok(format!("{s}more\n")))
+            .unwrap();
+        // All these edits happen before the desk gets its next tick. The
+        // board still shows the indexed value each time the move is offered.
+        b.move_to("A.md", "done");
+        b.set("A.md", "todo");
+        b.move_to("A.md", "done");
+        b.app.author.backdate("A.md");
+        assert_eq!(b.drain("A.md"), [("Moved A to done.".into(), false)]);
+        assert_eq!(
+            b.disk("A.md"),
+            format!("{}more\n", original.replace("todo", "done"))
+        );
+        b.act(LaneAction::Undo);
+        assert_eq!(b.drain("A.md"), [("Moved A back.".into(), false)]);
+        assert_eq!(b.disk("A.md"), format!("{original}more\n"));
+        assert!(b.app.author.last_move().is_none());
+
+        // Restoring a superseded destination by typing isn't a board move.
+        b.move_to("A.md", "done");
+        b.set("A.md", "todo");
+        b.set("A.md", "done");
+        b.app.author.backdate("A.md");
+        assert!(b.drain("A.md").is_empty());
+        assert_eq!(
+            b.disk("A.md"),
+            format!("{}more\n", original.replace("todo", "done"))
+        );
         assert!(b.app.author.last_move().is_none());
     }
 

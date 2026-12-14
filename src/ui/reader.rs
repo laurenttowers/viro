@@ -8,6 +8,7 @@ use std::ops::Range;
 mod code;
 mod find;
 mod inspector;
+pub(super) use inspector::PropertyText;
 mod media;
 pub(super) use media::{thumbnail, viewer};
 pub(super) fn invalidate_media(ctx: &Context) {
@@ -197,8 +198,6 @@ pub(super) struct Reader {
     pub source: bool,
     source_match: bool,
     pub doc: Option<Arc<Document>>,
-    /// The inline property edit in progress, if any.
-    property_edit: Option<inspector::PropertyEdit>,
     /// Inspector rows of the shown note, rebuilt only when its text changes.
     property_cache: Option<inspector::PropertyCache>,
 }

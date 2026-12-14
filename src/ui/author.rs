@@ -629,6 +629,10 @@ pub(super) struct BoardMove {
     /// of that copy at this revision or later can confirm it.
     copy: u64,
     revision: u64,
+    /// The lane field the move wrote, and the last draft revision checked
+    /// to still hold it.
+    field: frontmatter::LaneField,
+    checked: u64,
     saved: bool,
 }
 
@@ -651,6 +655,8 @@ impl BoardMove {
             undo: false,
             copy: 0,
             revision: 0,
+            field: frontmatter::LaneField::Absent,
+            checked: 0,
             saved: false,
         }
     }
@@ -1832,6 +1838,7 @@ impl Desk {
     /// revision or later wrote its value and the draft still holds it; it is
     /// undoable only while that save and the draft hold exactly its text.
     fn track_moves(&mut self) {
+        self.supersede_moves();
         let mut replies: std::collections::HashMap<String, Vec<SaveReply>> = Default::default();
         for (path, d) in &mut self.docs {
             if !d.replies.is_empty() {
@@ -1858,8 +1865,7 @@ impl Desk {
                 }
                 Some((_, Ok(saved))) => {
                     let lane = |text: &str| frontmatter::inspect(text).lane_field(&m.key);
-                    let target = lane(&m.after);
-                    if lane(&saved.text) != target || lane(&d.text) != target {
+                    if lane(&saved.text) != m.field || lane(&d.text) != m.field {
                         // A later edit of the field superseded the move.
                         return false;
                     }
@@ -1877,11 +1883,33 @@ impl Desk {
             }
         }
     }
+    /// Drops waiting board moves whose field a later revision of their draft
+    /// changed: a newer edit superseded them, so no later save, even one
+    /// that happens to hold the same value again, may confirm them.
+    fn supersede_moves(&mut self) {
+        let docs = &self.docs;
+        self.moves.retain_mut(|m| {
+            let Some(d) = docs
+                .get(&m.path)
+                .filter(|d| !m.saved && d.id == m.copy && d.revision != m.checked)
+            else {
+                return true;
+            };
+            m.checked = d.revision;
+            frontmatter::inspect(&d.text).lane_field(&m.key) == m.field
+        });
+    }
     /// Follows a move made in the current draft of its note to its save.
     pub(super) fn track_move(&mut self, mut m: BoardMove) {
         if let Some(d) = self.docs.get(&m.path) {
             m.copy = d.id;
             m.revision = d.revision;
+            m.checked = d.revision;
+            m.field = frontmatter::inspect(&m.after).lane_field(&m.key);
+            // One save confirms at most one move of a field: a newer move of
+            // the same field in the same draft replaces any still waiting.
+            self.moves
+                .retain(|o| o.saved || o.copy != m.copy || o.key != m.key);
             self.moves.push_back(m);
         }
     }
@@ -1966,11 +1994,15 @@ impl App {
         }
         doc.changed();
         doc.focus = false;
-        if save_if_clean && was_clean {
+        let outcome = if save_if_clean && was_clean {
             doc.requested = true;
-            return Ok(EditOutcome::Saving);
-        }
-        Ok(EditOutcome::Draft)
+            EditOutcome::Saving
+        } else {
+            EditOutcome::Draft
+        };
+        // A waiting move of a field this edit changed no longer applies.
+        self.author.supersede_moves();
+        Ok(outcome)
     }
     /// Reports and clears what ticking the desk produced.
     pub(super) fn tick_author(&mut self, ctx: &Context) {

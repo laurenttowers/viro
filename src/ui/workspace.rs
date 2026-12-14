@@ -666,7 +666,7 @@ impl App {
         self.ws.section = p.view.section(self.ws.section);
         let id = self.g.path_id(&p.path);
         self.selected = id;
-        self.reader.reset();
+        self.reader = Default::default();
         self.reader.expanded = p.view == View::Note;
         self.reader.mark = p
             .mark

@@ -83,6 +83,9 @@ pub(super) struct FrontmatterScan {
     nested: HashSet<String>,
     /// First property index for each decoded key.
     index: HashMap<String, usize>,
+    /// Top-level names with invisible or unusual spacing, as they look on
+    /// screen. A new key that looks the same is never added beside them.
+    lookalike: HashSet<String>,
 }
 
 /// A property value as it was when an edit started or a lane action was offered.
@@ -205,6 +208,12 @@ const OPEN_FLOW: &str =
     "A list or map continues past its line, so this frontmatter is edited in the Markdown source.";
 const COMPLEX: &str = "Complex YAML keys are edited in the Markdown source.";
 const DUPLICATE: &str = "This property is listed more than once in the frontmatter.";
+// `1`, `01` and `0x1` may all name the same key, so neither the identity nor
+// the absence of such a name can be proven.
+const TYPED_KEY: &str = "Property names that YAML may read as a number, date or other value are edited in the Markdown source.";
+const UNCLEAR_KEY: &str = "Property names with invisible characters or unusual spacing are edited in the Markdown source.";
+const LOOKALIKE: &str =
+    "Another property name looks the same as this one, so it is edited in the Markdown source.";
 
 fn line_body(raw: &str) -> &str {
     let line = raw.strip_suffix('\n').unwrap_or(raw);
@@ -235,7 +244,15 @@ fn split_key(line: &str) -> Result<Option<KeyAt>, ()> {
     let bytes = line.as_bytes();
     let colon = (0..bytes.len())
         .find(|&i| bytes[i] == b':' && bytes.get(i + 1).is_none_or(|&b| b == b' ' || b == b'\t'));
-    Ok(colon.map(|colon| (line[..colon].trim_end().to_owned(), true, colon)))
+    // Only spaces and tabs separate a key from its colon; any other
+    // character, even one that looks blank, is part of the name.
+    Ok(colon.map(|colon| {
+        (
+            line[..colon].trim_end_matches(is_blank).to_owned(),
+            true,
+            colon,
+        )
+    }))
 }
 
 /// Byte index of the quote closing a scalar that opens at index 0.
@@ -353,6 +370,81 @@ fn decorated(key: &str) -> bool {
     key.starts_with(['!', '&', '*'])
 }
 
+/// Skips the tags and anchors in front of a node (`&a !!map {`), so the
+/// collection they decorate is read like an undecorated one.
+fn undecorated(mut s: &str) -> &str {
+    while s.starts_with(['&', '!']) {
+        let end = if s.starts_with("!<") {
+            s.find('>').map_or(s.len(), |i| i + 1)
+        } else {
+            s.find(|c: char| is_blank(c) || flow_indicator(c))
+                .unwrap_or(s.len())
+        };
+        s = s[end..].trim_start_matches(is_blank);
+    }
+    s
+}
+
+/// A character that is invisible or looks like a plain space, so a name
+/// holding it can't be told apart from another on screen.
+fn unclear_char(c: char) -> bool {
+    (c.is_whitespace() && c != ' ')
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{ad}'
+                | '\u{34f}'
+                | '\u{61c}'
+                | '\u{115f}'
+                | '\u{1160}'
+                | '\u{17b4}'
+                | '\u{17b5}'
+                | '\u{180b}'..='\u{180f}'
+                | '\u{200b}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2060}'..='\u{206f}'
+                | '\u{3164}'
+                | '\u{fe00}'..='\u{fe0f}'
+                | '\u{feff}'
+                | '\u{ffa0}'
+        )
+}
+
+/// How a name with unclear characters looks: invisible ones dropped, other
+/// spacing shown as a plain space.
+fn looks_like(key: &str) -> String {
+    let shown: String = key
+        .chars()
+        .filter_map(|c| match c {
+            c if c.is_whitespace() => Some(' '),
+            c if unclear_char(c) => None,
+            c => Some(c),
+        })
+        .collect();
+    shown.trim_matches(' ').to_owned()
+}
+
+/// A property name for display, with each unclear character spelled out
+/// (`status⟨U+00A0⟩`), or `None` when the name has none.
+pub(super) fn visible_name(key: &str) -> Option<String> {
+    key.chars().any(unclear_char).then(|| {
+        key.chars()
+            .map(|c| {
+                if unclear_char(c) {
+                    format!("⟨U+{:04X}⟩", u32::from(c))
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect()
+    })
+}
+
+/// A plain key that every supported schema reads as this exact string.
+fn plain_text_key(key: &str) -> bool {
+    plain_keeps_type(key, None)
+}
+
 /// Collects every key of a flow collection (`{a: 1}`, `[b: 2]`, `{c}`) that
 /// starts on this line. Over-approximates keys but never records a value.
 /// Fails for a key whose identity is unknown and for a collection that is
@@ -360,29 +452,34 @@ fn decorated(key: &str) -> bool {
 fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), &'static str> {
     // Open collections, each with whether its current entry passed its `:`.
     let mut stack: Vec<(char, bool)> = Vec::new();
-    let mut token: Option<String> = None;
+    // The last scalar read, and whether it was plain: only a plain `&a` or
+    // `!t` is a decoration, a quoted "&a" is just that text.
+    let mut token: Option<(String, bool)> = None;
     let mut rest = text;
     let mut prev_blank = true;
-    let mut key = |t: String| {
-        if decorated(&t) {
+    let mut key = |(t, plain): (String, bool)| {
+        if plain && decorated(&t) {
             return Err(DECORATED);
         }
         nested.insert(t);
         Ok(())
     };
     while let Some(c) = rest.chars().next() {
+        let after = rest[c.len_utf8()..].chars().next();
         match c {
             '"' | '\'' => {
                 let Some(close) = closing_quote(rest, c) else {
                     // The scalar continues on later, indented lines.
                     return Err(OPEN_FLOW);
                 };
-                token = Some(decode_key(&rest[1..close], c).ok_or(ESCAPED_KEY)?);
+                token = Some((decode_key(&rest[1..close], c).ok_or(ESCAPED_KEY)?, false));
                 rest = &rest[close + 1..];
                 prev_blank = false;
                 continue;
             }
             '#' if prev_blank => break,
+            // `? key` names an entry whose key may be any node.
+            '?' if after.is_none_or(|n| is_blank(n) || flow_indicator(n)) => return Err(COMPLEX),
             ':' => {
                 if let Some(t) = token.take() {
                     key(t)?;
@@ -411,7 +508,7 @@ fn flow_keys(text: &str, nested: &mut HashSet<String>) -> Result<(), &'static st
             ' ' | '\t' => {}
             _ => {
                 let end = plain_end(rest);
-                token = Some(rest[..end].trim_end_matches(is_blank).to_owned());
+                token = Some((rest[..end].trim_end_matches(is_blank).to_owned(), true));
                 rest = &rest[end..];
                 prev_blank = false;
                 continue;
@@ -436,18 +533,21 @@ fn nested_keys(mut text: &str, nested: &mut HashSet<String>) -> Result<(), &'sta
             _ => break,
         }
     }
-    if text.starts_with(['{', '[']) {
-        return flow_keys(text, nested);
+    // A tag or anchor before a key may change its identity, so only a
+    // decorated collection is read through; a decorated key is refused below.
+    let collection = undecorated(text);
+    if collection.starts_with(['{', '[']) {
+        return flow_keys(collection, nested);
     }
     if text == "?" || text.starts_with("? ") || text.starts_with("?\t") {
         return Err(COMPLEX);
     }
-    if let Some((key, _, colon)) = split_key(text).map_err(|()| ESCAPED_KEY)? {
-        if decorated(&key) {
+    if let Some((key, plain, colon)) = split_key(text).map_err(|()| ESCAPED_KEY)? {
+        if plain && decorated(&key) {
             return Err(DECORATED);
         }
         nested.insert(key);
-        let rest = text[colon + 1..].trim_start_matches(is_blank);
+        let rest = undecorated(text[colon + 1..].trim_start_matches(is_blank));
         if rest.starts_with(['{', '[']) {
             flow_keys(rest, nested)?;
         }
@@ -633,10 +733,22 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
             }
         };
         let value = line[colon + 1..].trim_matches(is_blank);
-        if value.starts_with(['{', '[']) {
-            if let Err(issue) = flow_keys(value, &mut scan.nested) {
+        let collection = undecorated(value);
+        if collection.starts_with(['{', '[']) {
+            if let Err(issue) = flow_keys(collection, &mut scan.nested) {
                 scan.issue.get_or_insert(issue);
             }
+        }
+        // A multiline quote can hide later keys even when this key itself
+        // is read-only (for example, a number or a quoted name).
+        if let Some(q @ ('\'' | '"')) = collection.chars().next() {
+            if closing_quote(collection, q).is_none() {
+                scan.issue.get_or_insert(UNCLOSED);
+            }
+        }
+        let unclear = key.chars().any(unclear_char);
+        if unclear {
+            scan.lookalike.insert(looks_like(&key));
         }
         let kind = if key == "<<" {
             Kind::ReadOnly("Merge keys are edited in the Markdown source.")
@@ -646,14 +758,15 @@ pub(super) fn inspect(source: &str) -> FrontmatterScan {
             // `!!str status:` or `&a status:` may name a key written elsewhere.
             scan.issue.get_or_insert(DECORATED);
             Kind::ReadOnly(AMBIGUOUS)
+        } else if !plain_text_key(&key) {
+            Kind::ReadOnly(TYPED_KEY)
+        } else if unclear {
+            Kind::ReadOnly(UNCLEAR_KEY)
         } else if COMPUTED.contains(&key.as_str()) {
             Kind::ReadOnly("Viro computes this field.")
         } else {
             classify(line, base, colon + 1)
         };
-        if kind == Kind::ReadOnly(UNCLOSED) {
-            scan.issue.get_or_insert(UNCLOSED);
-        }
         current = Some(scan.properties.len());
         scan.properties.push(Property {
             key,
@@ -775,14 +888,13 @@ fn legacy(v: &str) -> Class {
     if is_null(v) {
         return Class::Null;
     }
+    // Single-letter `y` and `n` are booleans in the YAML 1.1 spec but text
+    // to PyYAML, so they fall through to `Unknown`.
     if matches!(
         v,
-        "y" | "Y"
-            | "yes"
+        "yes"
             | "Yes"
             | "YES"
-            | "n"
-            | "N"
             | "no"
             | "No"
             | "NO"
@@ -912,6 +1024,9 @@ fn insert_in(
     if scan.nested.contains(key) {
         return Err(NESTED);
     }
+    if scan.lookalike.contains(key) {
+        return Err(LOOKALIKE);
+    }
     if !is_writable_lane_key(key) {
         return Err("This property name can't be written safely.");
     }
@@ -984,12 +1099,13 @@ pub(super) fn set_expected(
 }
 
 /// Whether `key` can be added to frontmatter as a plain YAML property name.
+/// Only names every supported schema reads as this exact string qualify, so
+/// no other spelling (`1`, `01`, `0x1`) can name the same key.
 pub(super) fn is_writable_lane_key(key: &str) -> bool {
-    let reserved = ["true", "false", "null", "yes", "no", "on", "off", "~"];
     !key.is_empty()
         && key.trim() == key
+        && plain_text_key(key)
         && !COMPUTED.contains(&key)
-        && !reserved.iter().any(|r| r.eq_ignore_ascii_case(key))
         && key
             .chars()
             .next()
@@ -1149,10 +1265,10 @@ mod tests {
     #[test]
     fn typed_plain_values_keep_their_type_when_edited_to_the_same_type() {
         for (src, value, expected) in [
-            ("---\nn: 3\n---\n", "5", "n: 5"),
-            ("---\nn: 3\n---\n", "2.5", "n: 2.5"),
-            ("---\nn: 3\n---\n", "five", "n: five"),
-            ("---\nn: 3\n---\n", "true", "n: 'true'"),
+            ("---\nnum: 3\n---\n", "5", "num: 5"),
+            ("---\nnum: 3\n---\n", "2.5", "num: 2.5"),
+            ("---\nnum: 3\n---\n", "five", "num: five"),
+            ("---\nnum: 3\n---\n", "true", "num: 'true'"),
             ("---\nflag: true\n---\n", "false", "flag: false"),
             ("---\nflag: true\n---\n", "null", "flag: 'null'"),
             (
@@ -1574,6 +1690,186 @@ mod tests {
             .unwrap(),
             "---\nstatus: '42'\n---\n"
         );
+    }
+
+    /// `1`, `01` and `0x1` may all be the integer 1, so a plain name that any
+    /// schema might type is never written, inserted or proven absent.
+    #[test]
+    fn typed_or_uncertain_key_names_are_never_written() {
+        for key in [
+            "1",
+            "01",
+            "0x1",
+            "0o1",
+            "1.0",
+            "1e3",
+            "1_0",
+            "y",
+            "Y",
+            "n",
+            "N",
+            "~",
+            "Null",
+            "TRUE",
+            "2026-01-01",
+            "1st",
+        ] {
+            assert!(!is_writable_lane_key(key), "{key}");
+            let has = format!("---\n{key}: old\nother: x\n---\n");
+            assert_eq!(inspect(&has).writable(key), Err(TYPED_KEY), "{key}");
+            assert!(
+                set_expected(&has, key, &Expected::Text("old".into()), "new").is_err(),
+                "{key}"
+            );
+            for spelling in ["1", "01", "0x1"] {
+                let other = format!("---\n{spelling}: old\n---\n");
+                assert!(
+                    set_expected(&other, key, &Expected::Absent, "new").is_err(),
+                    "{key} beside {spelling}"
+                );
+                assert!(set_or_insert_scalar(&other, key, "new").is_err());
+            }
+        }
+        // Plain text names beside typed ones stay writable.
+        let hidden = "---\n01: \"multiline\nstatus: hidden\n  end\"\n---\n";
+        assert_eq!(inspect(hidden).issue, Some(UNCLOSED));
+        let src = "---\n1: old\nstatus: todo\n---\n";
+        assert_eq!(
+            set_expected(src, "status", &Expected::Text("todo".into()), "done").unwrap(),
+            "---\n1: old\nstatus: done\n---\n"
+        );
+    }
+
+    /// YAML separates a key from its colon only with spaces and tabs; a
+    /// no-break or zero-width character is part of a different name, which
+    /// is never edited, relabeled or shadowed by a look-alike.
+    #[test]
+    fn unclear_key_names_are_never_confused_with_plain_ones() {
+        for (src, name) in [
+            ("---\nstatus\u{a0}: todo\n---\n", "status\u{a0}"),
+            ("---\nsta\u{200b}tus: todo\n---\n", "sta\u{200b}tus"),
+            ("---\n\u{3000}status: todo\n---\n", "\u{3000}status"),
+        ] {
+            let scan = inspect(src);
+            assert_eq!(scan.issue, None, "{src:?}");
+            assert_eq!(scan.properties[0].key, name);
+            assert_eq!(scan.writable(name), Err(UNCLEAR_KEY), "{src:?}");
+            assert!(scan.writable("status").is_err(), "{src:?}");
+            assert_eq!(
+                set_expected(src, "status", &Expected::Text("todo".into()), "done"),
+                Err(CHANGED)
+            );
+            assert_eq!(
+                set_expected(src, "status", &Expected::Absent, "done"),
+                Err(LOOKALIKE)
+            );
+            assert!(set_or_insert_scalar(src, "status", "done").is_err());
+            assert!(visible_name(name).unwrap().contains("⟨U+"), "{name:?}");
+        }
+        assert_eq!(
+            visible_name("status\u{a0}").as_deref(),
+            Some("status⟨U+00A0⟩")
+        );
+        assert_eq!(visible_name("due date"), None);
+        // A plain sibling is its own key; only its line changes.
+        let src = "---\nstatus\u{a0}: todo\nstatus: x\n---\n";
+        assert_eq!(
+            set_expected(src, "status", &Expected::Text("x".into()), "done").unwrap(),
+            "---\nstatus\u{a0}: todo\nstatus: done\n---\n"
+        );
+        // Blanks before the colon are not part of the name.
+        let src = "---\nstatus \t: todo\n---\n";
+        assert_eq!(inspect(src).properties[0].key, "status");
+        assert_eq!(
+            replace_scalar(src, "status", "done").unwrap(),
+            "---\nstatus \t: done\n---\n"
+        );
+    }
+
+    /// PyYAML reads `Y` and `n` as text while the YAML 1.1 spec reads them as
+    /// booleans, so neither direction may write a plain boolean.
+    #[test]
+    fn single_letter_booleans_never_authorize_a_plain_boolean() {
+        for (old, value) in [
+            ("Y", "on"),
+            ("n", "yes"),
+            ("N", "false"),
+            ("y", "True"),
+            ("on", "Y"),
+            ("yes", "n"),
+            ("false", "N"),
+        ] {
+            let src = format!("---\nv: {old}\n---\n");
+            let quoted = format!("---\nv: '{value}'\n---\n");
+            assert_eq!(replace_scalar(&src, "v", value).unwrap(), quoted, "{old}");
+            assert_eq!(
+                set_expected(&src, "v", &Expected::Text(old.into()), value).unwrap(),
+                quoted,
+                "{old}"
+            );
+        }
+    }
+
+    /// Tags and anchors before a collection, and explicit `?` keys inside
+    /// one, never hide the keys it holds.
+    #[test]
+    fn decorated_collections_and_explicit_flow_keys_hide_no_keys() {
+        for src in [
+            "---\nmeta: !!map {status: inner}\nother: x\n---\n",
+            "---\nmeta: &a {status: inner}\nother: x\n---\n",
+            "---\nmeta: &a !!map {x: 1, status: inner}\nother: x\n---\n",
+            "---\nmeta: !<tag:yaml.org,2002:map> {status: inner}\nother: x\n---\n",
+            "---\nmeta:\n  sub: &x {status: inner}\nother: x\n---\n",
+            "---\nitems:\n- !!map {status: inner}\nother: x\n---\n",
+            "---\nmeta: [a, &x {status: inner}]\nother: x\n---\n",
+        ] {
+            let scan = inspect(src);
+            assert_eq!(scan.issue, None, "{src:?}");
+            assert_eq!(scan.writable("status"), Err(NESTED), "{src:?}");
+            assert!(set_expected(src, "status", &Expected::Absent, "done").is_err());
+            assert!(set_or_insert_scalar(src, "status", "done").is_err());
+            assert!(replace_scalar(src, "other", "y").is_ok(), "{src:?}");
+        }
+        for (src, issue) in [
+            (
+                "---\nmeta: &a {a: 1,\n  x: y, status: inner}\nother: x\n---\n",
+                OPEN_FLOW,
+            ),
+            ("---\nmeta: { ? status : inner }\nother: x\n---\n", COMPLEX),
+            ("---\nmeta: [{a: 1}, {? status}]\nother: x\n---\n", COMPLEX),
+            (
+                "---\nmeta:\n  - {? status: inner}\nother: x\n---\n",
+                COMPLEX,
+            ),
+        ] {
+            assert_eq!(inspect(src).issue, Some(issue), "{src:?}");
+            assert!(set_expected(src, "status", &Expected::Absent, "done").is_err());
+            assert!(replace_scalar(src, "other", "y").is_err(), "{src:?}");
+        }
+    }
+
+    /// A quoted name is plain text even when it starts with an indicator;
+    /// only an unquoted tag, anchor or alias hides a key's identity.
+    #[test]
+    fn quoted_indicator_names_are_text_and_bare_ones_are_decorations() {
+        for src in [
+            "---\nmeta: {\"*\": important}\nother: x\n---\n",
+            "---\nmeta: {'&team': inner}\nother: x\n---\n",
+            "---\nmeta:\n  \"!x\": 1\nother: x\n---\n",
+            "---\nitems:\n- '&a': 1\nother: x\n---\n",
+        ] {
+            assert_eq!(inspect(src).issue, None, "{src:?}");
+            assert!(replace_scalar(src, "other", "y").is_ok(), "{src:?}");
+        }
+        for src in [
+            "---\nmeta: {*a : important}\nother: x\n---\n",
+            "---\nmeta: {&team inner: 1}\nother: x\n---\n",
+            "---\nmeta:\n  !x key: 1\nother: x\n---\n",
+            "---\nitems:\n- &a key: 1\nother: x\n---\n",
+        ] {
+            assert_eq!(inspect(src).issue, Some(DECORATED), "{src:?}");
+            assert!(replace_scalar(src, "other", "y").is_err(), "{src:?}");
+        }
     }
 
     /// Duplicate detection and lookups are linear: tens of thousands of keys,
