@@ -558,6 +558,40 @@ impl App {
         }
         false
     }
+    /// Completes a confirmed switch. The destination is resolved again here,
+    /// after any confirmation wait and before anything is released, so a
+    /// folder that vanished meanwhile leaves the current session intact.
+    fn finish_switch(&mut self, ctx: &Context) {
+        let Some(root) = self.pending_root.take() else {
+            return;
+        };
+        let profile = self
+            .platform
+            .pending_profile
+            .take()
+            .unwrap_or_else(|| self.platform.profile.clone());
+        let Some(target) = root.canonicalize().ok().filter(|p| p.is_dir()) else {
+            self.platform
+                .warning("The destination folder is no longer available. Stayed in this space.");
+            return;
+        };
+        if self.writer.is_none()
+            || profile != self.platform.profile
+            || self.root.canonicalize().ok().as_ref() != Some(&target)
+        {
+            if let Err(e) = self.checkpoint_forced() {
+                self.save_error = e
+            } else {
+                self.invalidate_media(ctx);
+                ctx.memory_mut(|m| m.data.clear());
+                self.author.release();
+                // Keep the update state across vault and profile switches.
+                let update = std::mem::take(&mut self.update);
+                let safe = self.platform.host.forced_safe;
+                *self = Self::open_with(root, ctx, profile, safe, update);
+            }
+        }
+    }
 }
 impl Drop for App {
     fn drop(&mut self) {
@@ -705,29 +739,7 @@ impl eframe::App for App {
         }
         drop(dialog_theme);
         if switch_ready {
-            if let Some(root) = self.pending_root.take() {
-                let profile = self
-                    .platform
-                    .pending_profile
-                    .take()
-                    .unwrap_or_else(|| self.platform.profile.clone());
-                if self.writer.is_none()
-                    || profile != self.platform.profile
-                    || self.root.canonicalize().ok() != root.canonicalize().ok()
-                {
-                    if let Err(e) = self.checkpoint_forced() {
-                        self.save_error = e
-                    } else {
-                        self.invalidate_media(ctx);
-                        ctx.memory_mut(|m| m.data.clear());
-                        self.author.release();
-                        // Keep the update state across vault and profile switches.
-                        let update = std::mem::take(&mut self.update);
-                        let safe = self.platform.host.forced_safe;
-                        *self = Self::open_with(root, ctx, profile, safe, update);
-                    }
-                }
-            }
+            self.finish_switch(ctx);
         }
         self.load(ctx);
         self.lua_frame(ctx);
@@ -1206,6 +1218,32 @@ mod interaction_tests {
         assert!(app.catalog_exit_decision(&ctx, CatalogExit::Switch, 1));
         assert!(!app.platform.catalog.dirty());
         assert_eq!(app.catalog_exit, None);
+    }
+
+    #[test]
+    fn switch_aborts_when_the_destination_vanishes_during_confirmation() {
+        let fixture = crate::fixture::Fixture::new();
+        let here = fixture.0.join("here");
+        let there = fixture.0.join("there");
+        std::fs::create_dir(&here).unwrap();
+        std::fs::create_dir(&there).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(here.clone(), &ctx);
+        app.platform.catalog =
+            catalog::Editor::open_at_for_test(fixture.0.join("catalog.json"), &here);
+        assert!(app.platform.catalog.dirty());
+        app.pending_root = Some(there.canonicalize().unwrap());
+        app.platform.pending_profile = Some("Study".parse().unwrap());
+        app.catalog_exit = Some(CatalogExit::Switch);
+        // The folder disappears while the catalog prompt waits.
+        std::fs::remove_dir(&there).unwrap();
+        assert!(app.catalog_exit_decision(&ctx, CatalogExit::Switch, 1));
+        let (root, profile) = (app.root.clone(), app.platform.profile.clone());
+        app.finish_switch(&ctx);
+        assert_eq!(app.root, root, "current session kept");
+        assert_eq!(app.platform.profile, profile);
+        assert!(app.pending_root.is_none());
+        assert!(app.platform.pending_profile.is_none());
     }
 
     #[test]

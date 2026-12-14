@@ -228,6 +228,13 @@ pub(super) struct Picker {
     row: usize,
     focus: bool,
     error: Option<&'static str>,
+    /// Catalog rows and folder availability, probed when the picker opens,
+    /// on Refresh or when the catalog changes, never on every redraw.
+    snapshot: Option<Snapshot>,
+    /// The selected folder, so a refresh keeps the selection by identity.
+    selected: Option<PathBuf>,
+    #[cfg(test)]
+    manage: Option<Id>,
 }
 impl Picker {
     pub(super) fn reset(&mut self) {
@@ -243,8 +250,74 @@ pub(super) enum PickerExit {
     Close,
     Settings,
 }
+/// The single outcome of one picker frame, so a focused control's Enter can
+/// never also submit the search.
+enum Pick {
+    Choose(usize, bool),
+    Settings,
+    Refresh,
+}
+/// One picker row with its folder availability cached for the picker's life.
+#[derive(Clone)]
+struct Row {
+    entry: Entry,
+    available: bool,
+    current: bool,
+}
+struct Snapshot {
+    source: Catalog,
+    rows: Vec<Row>,
+}
+/// Probes the current root and every catalog folder once. A current root that
+/// cannot be resolved keeps a stable, unavailable row of its own, so a
+/// profile-only query never falls through to an unrelated space.
+fn snapshot(c: &Catalog, root: &Path) -> Snapshot {
+    let here = root.canonicalize().ok();
+    let current = here.clone().unwrap_or_else(|| root.to_path_buf());
+    let mut rows: Vec<Row> = c
+        .entries
+        .iter()
+        .map(|e| Row {
+            available: e.path.is_dir(),
+            current: e.path == current,
+            entry: e.clone(),
+        })
+        .collect();
+    if !root.as_os_str().is_empty() && !rows.iter().any(|r| r.current) {
+        rows.insert(
+            0,
+            Row {
+                entry: Entry::fresh(current, c.default_profile.clone()),
+                available: here.is_some_and(|p| p.is_dir()),
+                current: true,
+            },
+        );
+    }
+    Snapshot {
+        source: c.clone(),
+        rows,
+    }
+}
+/// The Enter press among this frame's events with the modifiers held at that
+/// press, not the end-of-frame state. `Some(true)` asks for a new window.
+fn enter_intent(events: &[Event]) -> Option<bool> {
+    events.iter().find_map(|e| match e {
+        Event::Key {
+            key: Key::Enter,
+            pressed: true,
+            modifiers,
+            ..
+        } => Some(modifiers.command || modifiers.ctrl),
+        _ => None,
+    })
+}
 const MISSING_FOLDER: &str = "This folder is missing. Locate it in Settings → Space.";
 const BAD_PROFILE: &str = "Profile names use 1–40 letters, digits, dashes or underscores.";
+/// The stored submit error to show beside the live query validation, which
+/// already reports a rejected profile name once.
+fn stored_error(error: Option<&'static str>, bad_profile: bool) -> Option<&'static str> {
+    error.filter(|e| !(bad_profile && *e == BAD_PROFILE))
+}
 /// Splits `notes @research` into a lowercase filter and an alternate profile.
 fn picker_query(q: &str) -> (String, Option<&str>) {
     let mut profile = None;
@@ -260,46 +333,51 @@ fn picker_query(q: &str) -> (String, Option<&str>) {
 /// Favorites first, then the catalog's recency order. The current space is
 /// listed even before the catalog remembers it, and leads while an alternate
 /// profile is typed so Enter reopens it under that profile.
-fn picker_rows(c: &Catalog, root: &Path, filter: &str, alternate: bool) -> Vec<Entry> {
-    let here = root.canonicalize().ok();
-    let mut rows = c.entries.clone();
-    if let Some(path) = here.clone().filter(|p| !rows.iter().any(|e| &e.path == p)) {
-        rows.insert(0, Entry::fresh(path, c.default_profile.clone()));
-    }
+fn picker_rows(rows: &[Row], filter: &str, alternate: bool) -> Vec<Row> {
+    let mut rows = rows.to_vec();
     if !filter.is_empty() {
-        rows.retain(|e| {
+        rows.retain(|r| {
+            let e = &r.entry;
             e.name.to_lowercase().contains(filter)
                 || e.path.to_string_lossy().to_lowercase().contains(filter)
                 || e.profile.to_lowercase().contains(filter)
         });
     }
-    rows.sort_by_key(|e| (!(alternate && here.as_ref() == Some(&e.path)), !e.favorite));
+    rows.sort_by_key(|r| (!(alternate && r.current), !r.entry.favorite));
     rows
 }
-/// The folder and profile to open, never a missing folder or invalid name.
+/// The canonical folder and profile to open, never a missing folder or an
+/// invalid name. The folder is rechecked here because cached availability
+/// can be stale by the time a row is chosen.
 fn launch_target(
     e: &Entry,
     alternate: Option<&str>,
 ) -> Result<(PathBuf, cache::Profile), &'static str> {
-    if !e.path.is_dir() {
-        return Err(MISSING_FOLDER);
-    }
     let profile = alternate
         .unwrap_or(&e.profile)
         .parse::<cache::Profile>()
         .map_err(|_| BAD_PROFILE)?;
-    Ok((e.path.clone(), profile))
+    let root = e
+        .path
+        .canonicalize()
+        .ok()
+        .filter(|p| p.is_dir())
+        .ok_or(MISSING_FOLDER)?;
+    Ok((root, profile))
 }
-/// Command-line arguments that open `space` in a separate Viro window.
+/// Command-line arguments that open `space` in a separate Viro window. The
+/// profile is always explicit, so `@default` overrides a saved association.
 pub(super) fn window_args(
     space: &Path,
     profile: &cache::Profile,
     safe: bool,
 ) -> Vec<std::ffi::OsString> {
-    let mut args = vec!["--space".into(), space.as_os_str().to_owned()];
-    if *profile != cache::Profile::default() {
-        args.extend(["--profile".into(), profile.name().into()]);
-    }
+    let mut args = vec![
+        "--space".into(),
+        space.as_os_str().to_owned(),
+        "--profile".into(),
+        profile.name().into(),
+    ];
     if safe {
         args.push("--safe-mode".into());
     }
@@ -329,6 +407,13 @@ impl App {
                 self.space_window(&root, &profile)?;
                 self.platform
                     .notify(&format!("Opened {} in a new window", e.name), false);
+            } else if self.writer.is_some()
+                && profile == self.platform.profile
+                && self.root.canonicalize().ok().as_ref() == Some(&root)
+            {
+                // Already open and writable under this profile: nothing to
+                // switch, so no catalog-edit prompt. A read-only session
+                // still retries through the guarded path below.
             } else {
                 self.switch_space(root, profile);
             }
@@ -337,9 +422,23 @@ impl App {
         self.commands.spaces.error = result.err();
         result.is_ok()
     }
+    /// Probes catalog folders once, keeping the selected folder by identity.
+    fn refresh_spaces(&mut self) {
+        let fresh = snapshot(&self.platform.catalog.draft, &self.root);
+        self.commands.spaces.snapshot = Some(fresh);
+    }
     pub(super) fn space_picker(&mut self, ui: &mut Ui, ctx: &Context, max: f32) -> PickerExit {
         let id = Id::new(("palette", 4u8));
         let opening = self.commands.spaces.focus;
+        let stale = self
+            .commands
+            .spaces
+            .snapshot
+            .as_ref()
+            .is_none_or(|s| s.source != self.platform.catalog.draft);
+        if stale {
+            self.refresh_spaces();
+        }
         let populated = !self.commands.spaces.q.is_empty();
         let mut clear = false;
         let prompt = if ui.available_width() >= 330. {
@@ -368,34 +467,51 @@ impl App {
         }
         let q = self.commands.spaces.q.clone();
         let (filter, alternate) = picker_query(&q);
-        let here = self.root.canonicalize().ok();
-        let rows = picker_rows(
-            &self.platform.catalog.draft,
-            &self.root,
-            &filter,
-            alternate.is_some(),
-        );
         let p = &mut self.commands.spaces;
+        let rows = p.snapshot.as_ref().map_or_else(Vec::new, |s| {
+            picker_rows(&s.rows, &filter, alternate.is_some())
+        });
         if opening || r.changed() {
             p.error = None;
             // With nothing typed, Enter goes back to the previous space.
             p.row = if filter.is_empty() && alternate.is_none() {
-                rows.iter()
-                    .position(|e| Some(&e.path) != here.as_ref())
-                    .unwrap_or(0)
+                rows.iter().position(|r| !r.current).unwrap_or(0)
             } else {
                 0
             };
+        } else if stale {
+            if let Some(j) = p
+                .selected
+                .as_ref()
+                .and_then(|s| rows.iter().position(|r| &r.entry.path == s))
+            {
+                p.row = j;
+            }
         }
         let step = ctx.input(|i| {
             i.key_pressed(Key::ArrowDown) as isize - i.key_pressed(Key::ArrowUp) as isize
         });
+        if step != 0 && r.has_focus() {
+            // Up/Down move the selection, never keyboard focus out of the
+            // search field, which owns Enter.
+            ctx.memory_mut(|m| m.move_focus(eframe::egui::FocusDirection::None));
+        }
         let last = rows.len().saturating_sub(1);
-        p.row = p.row.saturating_add_signed(step).min(last);
+        let moved = p.row.saturating_add_signed(step).min(last);
+        if moved != p.row {
+            // A row-specific error no longer describes the new selection.
+            p.error = None;
+        }
+        p.row = moved;
+        p.selected = rows.get(moved).map(|r| r.entry.path.clone());
         let current = p.row;
-        let mut chosen = None;
-        if !clear && ctx.input(|i| i.key_pressed(Key::Enter)) {
-            chosen = Some((current, ctx.input(|i| i.modifiers.command)));
+        let mut pick = None;
+        // The search field owns Enter only while it has (or just lost) focus,
+        // so a focused button or row receives its own activation instead.
+        if !clear && (r.has_focus() || r.lost_focus()) {
+            if let Some(window) = ctx.input(|i| enter_intent(&i.events)) {
+                pick = Some(Pick::Choose(current, window));
+            }
         }
         let t = tokens();
         ui.horizontal(|ui| {
@@ -411,8 +527,9 @@ impl App {
         if let Some(error) = self.platform.catalog.error {
             ui.colored_label(t.warning, error);
         }
+        let bad_profile = alternate.is_some_and(|n| n.parse::<cache::Profile>().is_err());
         match alternate {
-            Some(name) if name.parse::<cache::Profile>().is_err() => {
+            Some(_) if bad_profile => {
                 ui.colored_label(t.warning, BAD_PROFILE);
             }
             Some(name) => {
@@ -424,7 +541,7 @@ impl App {
             }
             None => {}
         }
-        if let Some(error) = self.commands.spaces.error {
+        if let Some(error) = stored_error(self.commands.spaces.error, bad_profile) {
             ui.colored_label(t.warning, error);
         }
         if rows.is_empty() {
@@ -453,10 +570,10 @@ impl App {
             }
             scroll.show_rows(ui, height, rows.len(), |ui, range| {
                 for j in range {
-                    let e = &rows[j];
+                    let e = &rows[j].entry;
                     let active = current == j;
-                    let here = here.as_ref() == Some(&e.path);
-                    let missing = !e.path.is_dir();
+                    let here = rows[j].current;
+                    let missing = !rows[j].available;
                     let profile = alternate.unwrap_or(&e.profile);
                     let custom = profile
                         .parse::<cache::Profile>()
@@ -541,7 +658,7 @@ impl App {
                         Align::Min,
                     );
                     if res.clicked() {
-                        chosen = Some((j, ui.input(|i| i.modifiers.command)));
+                        pick = Some(Pick::Choose(j, ui.input(|i| i.modifiers.command)));
                     }
                     res.on_hover_cursor(CursorIcon::PointingHand)
                         .on_hover_text(&detail);
@@ -549,7 +666,7 @@ impl App {
             });
         }
         ui_menu_separator(ui);
-        let mut exit = PickerExit::Stay;
+        let mut manage = false;
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = SPACE_XS;
             let any = !rows.is_empty();
@@ -557,21 +674,34 @@ impl App {
                 .on_hover_text("Enter")
                 .clicked()
             {
-                chosen = Some((current, false));
+                pick = Some(Pick::Choose(current, false));
             }
             if ui_button_enabled(ui, any, "New window", ButtonVariant::Secondary)
                 .on_hover_text("Ctrl+Enter")
                 .clicked()
             {
-                chosen = Some((current, true));
+                pick = Some(Pick::Choose(current, true));
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui_keycap(ui, "Esc");
-                if ui_button(ui, "Manage spaces in Settings…", ButtonVariant::Ghost).clicked() {
-                    exit = PickerExit::Settings;
+                let button = ui_button(ui, "Manage spaces in Settings…", ButtonVariant::Ghost);
+                #[cfg(test)]
+                {
+                    self.commands.spaces.manage = Some(button.id);
+                }
+                manage = button.clicked();
+                if ui_button(ui, "Refresh", ButtonVariant::Ghost)
+                    .on_hover_text("Check folders again")
+                    .clicked()
+                {
+                    pick = Some(Pick::Refresh);
                 }
             });
         });
+        if manage {
+            // Settings wins over anything else this frame.
+            pick = Some(Pick::Settings);
+        }
         if ui.available_width() >= 330. {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing.x = SPACE_XS;
@@ -583,19 +713,34 @@ impl App {
                 ui.small("Other profile");
             });
         }
-        if let Some((j, window)) = chosen {
-            match rows.get(j) {
-                Some(e) => {
-                    if self.space_choose(e, alternate, window) {
-                        exit = PickerExit::Close;
-                    } else {
-                        r.request_focus();
+        match pick {
+            None => PickerExit::Stay,
+            Some(Pick::Settings) => PickerExit::Settings,
+            Some(Pick::Refresh) => {
+                self.commands.spaces.snapshot = None;
+                r.request_focus();
+                ctx.request_repaint();
+                PickerExit::Stay
+            }
+            Some(Pick::Choose(j, window)) => {
+                if let Some(row) = rows.get(j) {
+                    if self.space_choose(&row.entry, alternate, window) {
+                        return PickerExit::Close;
+                    }
+                    if self.commands.spaces.error == Some(MISSING_FOLDER) {
+                        // The submit-time recheck found the folder gone.
+                        let path = &row.entry.path;
+                        if let Some(s) = self.commands.spaces.snapshot.as_mut() {
+                            for cached in s.rows.iter_mut().filter(|c| &c.entry.path == path) {
+                                cached.available = false;
+                            }
+                        }
                     }
                 }
-                None => r.request_focus(),
+                r.request_focus();
+                PickerExit::Stay
             }
         }
-        exit
     }
 }
 impl App {
@@ -779,30 +924,208 @@ mod tests {
         let (mut c, paths) = spaces(&dir.0, &["Alpha", "Beta", "Gamma"]);
         c.entries[2].favorite = true; // Alpha
         c.entries[1].profile = "Research".into(); // Beta
-        let names = |rows: Vec<Entry>| rows.into_iter().map(|e| e.name).collect::<Vec<_>>();
-        let here = &paths[1];
+        let names = |rows: Vec<Row>| rows.into_iter().map(|r| r.entry.name).collect::<Vec<_>>();
+        let here = snapshot(&c, &paths[1]).rows;
         assert_eq!(
-            names(picker_rows(&c, here, "", false)),
+            names(picker_rows(&here, "", false)),
             ["Alpha", "Gamma", "Beta"]
         );
-        assert_eq!(names(picker_rows(&c, here, "gam", false)), ["Gamma"]);
+        assert_eq!(names(picker_rows(&here, "gam", false)), ["Gamma"]);
         let (filter, profile) = picker_query("  BETA  @Study ");
         assert_eq!((filter.as_str(), profile), ("beta", Some("Study")));
-        assert_eq!(names(picker_rows(&c, here, &filter, true)), ["Beta"]);
-        assert_eq!(names(picker_rows(&c, here, "research", false)), ["Beta"]);
+        assert_eq!(names(picker_rows(&here, &filter, true)), ["Beta"]);
+        assert_eq!(names(picker_rows(&here, "research", false)), ["Beta"]);
         let folder = dir.0.file_name().unwrap().to_string_lossy().to_lowercase();
-        assert_eq!(picker_rows(&c, here, &folder, false).len(), 3, "path match");
+        assert_eq!(picker_rows(&here, &folder, false).len(), 3, "path match");
         // An alternate profile puts the current space first.
         assert_eq!(
-            names(picker_rows(&c, here, "", true)),
+            names(picker_rows(&here, "", true)),
             ["Beta", "Alpha", "Gamma"]
         );
         // The current space is listed even when the catalog forgot it.
         let other = dir.0.join("Delta");
         std::fs::create_dir(&other).unwrap();
-        let rows = picker_rows(&c, &other, "", false);
+        let rows = picker_rows(&snapshot(&c, &other).rows, "", false);
         assert_eq!(names(rows.clone()), ["Alpha", "Delta", "Gamma", "Beta"]);
-        assert_eq!(rows[1].profile, "default");
+        assert_eq!(rows[1].entry.profile, "default");
+        assert!(rows[1].current && rows[1].available);
+    }
+    #[test]
+    fn missing_current_root_keeps_a_profile_only_query_on_itself() {
+        let dir = crate::fixture::Fixture::new();
+        let (mut c, paths) = spaces(&dir.0, &["Archive"]);
+        c.entries[0].favorite = true;
+        let gone = dir.0.join("Unplugged");
+        let rows = picker_rows(&snapshot(&c, &gone).rows, "", true);
+        assert_eq!(rows.len(), 2);
+        assert!(rows[0].current && !rows[0].available);
+        assert_eq!(rows[0].entry.path, gone);
+
+        // Typing only `@research` and Enter must not open the healthy favorite.
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        app.writer = None;
+        app.root = gone;
+        app.platform.catalog = Editor::open_at_for_test(dir.0.join("c.json"), &paths[0]);
+        app.platform.catalog.draft.entries[0].favorite = true;
+        app.platform.catalog.previous = app.platform.catalog.draft.clone();
+        app.execute(Action::Profiles, &ctx);
+        frame(&ctx, &mut app, Vec::new());
+        frame(
+            &ctx,
+            &mut app,
+            vec![
+                Event::Text("@research".into()),
+                key(Key::Enter, Modifiers::NONE),
+            ],
+        );
+        assert_eq!(app.commands.spaces.q, "@research");
+        assert!(app.commands.is_open());
+        assert_eq!(app.commands.spaces.error, Some(MISSING_FOLDER));
+        assert!(app.pending_root.is_none());
+        assert!(app.platform.pending_profile.is_none());
+    }
+    fn frame(ctx: &Context, app: &mut App, events: Vec<Event>) {
+        let _ = ctx.run(
+            RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| app.palette(ctx),
+        );
+    }
+    fn key(key: Key, modifiers: Modifiers) -> Event {
+        Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+    fn two_spaces(ctx: &Context, dir: &Path, names: &[&str]) -> (App, Vec<PathBuf>) {
+        let mut app = App::new(Default::default(), ctx);
+        let (_, paths) = spaces(dir, names);
+        app.platform.catalog = Editor::open_at_for_test(dir.join("c.json"), &paths[0]);
+        app.platform.catalog.draft.remember(&paths[1]);
+        app.platform.catalog.previous = app.platform.catalog.draft.clone();
+        (app, paths)
+    }
+    #[test]
+    fn keyboard_manage_opens_settings_without_switching() {
+        let dir = crate::fixture::Fixture::new();
+        let ctx = Context::default();
+        let (mut app, _) = two_spaces(&ctx, &dir.0, &["One", "Two"]);
+        app.platform.filter = "stale".into();
+        app.execute(Action::Profiles, &ctx);
+        frame(&ctx, &mut app, Vec::new());
+        let manage = app.commands.spaces.manage.expect("manage button drawn");
+        let mut reached = false;
+        for _ in 0..32 {
+            frame(&ctx, &mut app, vec![key(Key::Tab, Modifiers::NONE)]);
+            if ctx.memory(|m| m.focused()) == Some(manage) {
+                reached = true;
+                break;
+            }
+        }
+        assert!(reached, "Tab reaches Manage spaces");
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.commands.is_open());
+        assert_eq!(app.category, settings::VAULT);
+        assert!(app.platform.filter.is_empty());
+        assert!(app.pending_root.is_none());
+        assert!(app.platform.pending_profile.is_none());
+    }
+    #[test]
+    fn enter_intent_reads_the_modifiers_of_the_press_itself() {
+        let enter = |m| key(Key::Enter, m);
+        assert_eq!(enter_intent(&[enter(Modifiers::COMMAND)]), Some(true));
+        assert_eq!(enter_intent(&[enter(Modifiers::NONE)]), Some(false));
+        assert_eq!(enter_intent(&[key(Key::A, Modifiers::COMMAND)]), None);
+        let ctx = Context::default();
+        let intent = |event_mods, held| {
+            let mut out = None;
+            let _ = ctx.run(
+                RawInput {
+                    events: vec![enter(event_mods)],
+                    modifiers: held,
+                    ..Default::default()
+                },
+                |ctx| out = ctx.input(|i| enter_intent(&i.events)),
+            );
+            out
+        };
+        // Ctrl released before the frame: still a new-window request.
+        assert_eq!(intent(Modifiers::COMMAND, Modifiers::NONE), Some(true));
+        // Ctrl pressed after a plain Enter: still a switch.
+        assert_eq!(intent(Modifiers::NONE, Modifiers::COMMAND), Some(false));
+    }
+    #[test]
+    fn picker_probes_folders_once_and_rechecks_on_submit() {
+        let dir = crate::fixture::Fixture::new();
+        let ctx = Context::default();
+        let (mut app, paths) = two_spaces(&ctx, &dir.0, &["Keep", "Vanish"]);
+        let cached = |app: &App| {
+            app.commands.spaces.snapshot.as_ref().map(|s| {
+                s.rows
+                    .iter()
+                    .find(|r| r.entry.path == paths[1])
+                    .map(|r| r.available)
+            })
+        };
+        app.execute(Action::Profiles, &ctx);
+        frame(&ctx, &mut app, Vec::new());
+        std::fs::remove_dir(&paths[1]).unwrap();
+        frame(&ctx, &mut app, Vec::new());
+        assert_eq!(cached(&app), Some(Some(true)), "redraws reuse the probe");
+        // The default selection is the vanished folder; submit rechecks it.
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(app.commands.is_open());
+        assert_eq!(app.commands.spaces.error, Some(MISSING_FOLDER));
+        assert!(app.pending_root.is_none());
+        assert_eq!(cached(&app), Some(Some(false)));
+        // Moving the selection clears the row-specific error.
+        frame(&ctx, &mut app, vec![key(Key::ArrowDown, Modifiers::NONE)]);
+        assert_eq!(app.commands.spaces.error, None);
+        frame(&ctx, &mut app, vec![key(Key::Enter, Modifiers::NONE)]);
+        assert!(!app.commands.is_open());
+        assert_eq!(app.pending_root.as_ref(), Some(&paths[0]));
+    }
+    #[test]
+    fn profile_validation_is_reported_once() {
+        assert_eq!(stored_error(Some(BAD_PROFILE), true), None);
+        assert_eq!(stored_error(Some(BAD_PROFILE), false), Some(BAD_PROFILE));
+        assert_eq!(
+            stored_error(Some(MISSING_FOLDER), true),
+            Some(MISSING_FOLDER)
+        );
+        assert_eq!(stored_error(None, true), None);
+    }
+    #[test]
+    fn selecting_the_open_writable_session_is_a_no_op() {
+        let dir = crate::fixture::Fixture::new();
+        let root = dir.0.join("space");
+        std::fs::create_dir(&root).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        if app.writer.is_none() {
+            app.writer = Some(cache::lease(&app.root, &app.platform.profile).unwrap().0);
+        }
+        app.platform.catalog = Editor::open_at_for_test(dir.0.join("c.json"), &root);
+        assert!(app.platform.catalog.dirty());
+        let here = Entry::fresh(root.canonicalize().unwrap(), "default".into());
+        assert!(app.space_choose(&here, None, false));
+        assert!(app.pending_root.is_none(), "no catalog prompt for a no-op");
+        assert!(app.platform.pending_profile.is_none());
+        // A different profile still switches.
+        assert!(app.space_choose(&here, Some("Study"), false));
+        assert!(app.pending_root.is_some());
+        app.pending_root = None;
+        app.platform.pending_profile = None;
+        // A read-only session still retries.
+        app.writer = None;
+        assert!(app.space_choose(&here, None, false));
+        assert!(app.pending_root.is_some());
     }
     #[test]
     fn picker_rejects_missing_folders_and_invalid_profiles() {
@@ -887,7 +1210,7 @@ mod tests {
         let space = Path::new(r"C:\Spaces\Notes");
         assert_eq!(
             window_args(space, &cache::Profile::default(), false),
-            ["--space", r"C:\Spaces\Notes"]
+            ["--space", r"C:\Spaces\Notes", "--profile", "default"]
         );
         let study = "Study".parse().unwrap();
         assert_eq!(
@@ -900,6 +1223,54 @@ mod tests {
                 "--safe-mode"
             ]
         );
+    }
+    /// The child window's profile as `main.rs` resolves it: an explicit
+    /// `--profile` wins over the catalog association of an explicit space.
+    fn child_session(args: &[std::ffi::OsString], c: &Catalog) -> (PathBuf, cache::Profile, bool) {
+        let mut args = args.iter();
+        let (mut root, mut profile, mut safe) = (None, None, false);
+        while let Some(a) = args.next() {
+            if a == "--space" {
+                root = args.next().map(PathBuf::from);
+            } else if a == "--profile" {
+                profile = args.next().and_then(|p| p.to_str()?.parse().ok());
+            } else if a == "--safe-mode" {
+                safe = true;
+            } else {
+                panic!("unexpected argument {a:?}");
+            }
+        }
+        let mut root = root.expect("--space");
+        let preferred = selected_profile(c.clone(), &mut root, true);
+        (root, profile.unwrap_or(preferred), safe)
+    }
+    #[test]
+    fn new_window_profile_overrides_a_conflicting_saved_association() {
+        let dir = crate::fixture::Fixture::new();
+        let (mut c, paths) = spaces(&dir.0, &["Notas de campo ñ"]);
+        c.entries[0].profile = "Research".into();
+        let space = &paths[0];
+        if cfg!(windows) {
+            assert!(
+                space.to_string_lossy().starts_with(r"\\?\"),
+                "verbatim path"
+            );
+        }
+        // Without an explicit profile the saved association would win.
+        assert_eq!(
+            selected_profile(c.clone(), &mut space.clone(), true).name(),
+            "research"
+        );
+        for safe in [false, true] {
+            let args = window_args(space, &cache::Profile::default(), safe);
+            let (root, profile, child_safe) = child_session(&args, &c);
+            assert_eq!(root.as_os_str(), space.as_os_str(), "path kept verbatim");
+            assert_eq!(profile, cache::Profile::default(), "@default wins");
+            assert_eq!(child_safe, safe);
+            let study = "Study".parse().unwrap();
+            let (_, profile, _) = child_session(&window_args(space, &study, safe), &c);
+            assert_eq!(profile.name(), "study");
+        }
     }
     #[test]
     fn picker_and_startup_use_the_canonical_association() {

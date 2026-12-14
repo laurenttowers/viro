@@ -3,6 +3,10 @@ use super::*;
 pub(super) struct Palette {
     mode: u8,
     previous_focus: Option<Id>,
+    /// Set when this frame dismissed the palette.
+    dismissed: bool,
+    /// Focus restored on dismissal, applied again on the following frame.
+    refocus: Option<Id>,
     replace: bool,
     q: String,
     row: usize,
@@ -1201,6 +1205,7 @@ impl App {
     }
     fn dismiss_palette(&mut self, ctx: &Context) {
         self.commands.mode = 0;
+        self.commands.dismissed = true;
         if let Some(id) = self.commands.previous_focus.take() {
             ctx.memory_mut(|m| m.request_focus(id))
         }
@@ -1307,6 +1312,20 @@ impl App {
         });
     }
     pub(super) fn palette(&mut self, ctx: &Context) {
+        // egui keeps the palette's modal layer for one more pass, so a widget
+        // behind it surrenders the focus restored on dismissal. Restore it
+        // once more, unless something else took focus meanwhile.
+        if let Some(id) = self.commands.refocus.take() {
+            if self.commands.mode == 0 && ctx.memory(|m| m.focused()).is_none() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        self.palette_frame(ctx);
+        if std::mem::take(&mut self.commands.dismissed) && self.commands.mode == 0 {
+            self.commands.refocus = ctx.memory(|m| m.focused());
+        }
+    }
+    fn palette_frame(&mut self, ctx: &Context) {
         let mode = self.commands.mode;
         if mode == 0 {
             return;
@@ -1749,7 +1768,14 @@ impl App {
             self.commands.mode = 0;
             if mode == 1 {
                 if let Some(item) = ITEMS.get(i) {
-                    self.execute(item.2, ctx)
+                    // A command that opens another palette mode would save the
+                    // transient palette input as its focus; keep the focus
+                    // saved before the command palette so Esc restores it.
+                    let outer = self.commands.previous_focus;
+                    self.execute(item.2, ctx);
+                    if self.commands.mode != 0 {
+                        self.commands.previous_focus = outer;
+                    }
                 } else if let Some(row) = extra.get(i - ITEMS.len()) {
                     self.invoke_extension(&row.id, ctx);
                 }
@@ -1953,6 +1979,50 @@ mod registry_tests {
             |ctx| app.shortcuts(ctx),
         );
         assert_eq!(app.commands.mode, 0);
+    }
+    #[test]
+    fn esc_from_spaces_opened_via_command_palette_restores_editor_focus() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        let editor = Id::new("test editor");
+        let mut text = String::new();
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add(eframe::egui::TextEdit::multiline(&mut text).id(editor));
+                    });
+                    app.palette(ctx);
+                },
+            );
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.memory_mut(|m| m.request_focus(editor));
+        frame(&mut app, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        app.execute(Action::Palette, &ctx);
+        frame(&mut app, Vec::new());
+        assert_ne!(ctx.memory(|m| m.focused()), Some(editor));
+        frame(
+            &mut app,
+            vec![Event::Text("Spaces and profiles".into()), key(Key::Enter)],
+        );
+        assert_eq!(app.commands.mode, 4, "mode 1 opened the space picker");
+        frame(&mut app, Vec::new());
+        frame(&mut app, vec![key(Key::Escape)]);
+        assert_eq!(app.commands.mode, 0);
+        frame(&mut app, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
     }
     #[test]
     fn switching_tabs_does_not_focus_the_caption_or_swallow_quick_open() {
