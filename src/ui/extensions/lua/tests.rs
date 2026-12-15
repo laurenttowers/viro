@@ -1,3 +1,4 @@
+use super::runtime::TEST_CALL_BUDGET;
 use super::*;
 use serde_json::json;
 const RAW: &str = include_str!("../../../../examples/plugins/vault-pulse/manifest.json");
@@ -40,7 +41,15 @@ impl Temp {
             active: Some(0),
         }
     }
+    // Behaviour tests get a generous wall-clock budget so a slow CI runner can't fail them.
     fn run(&self, script: &str, permissions: &[&str]) -> mlua::Result<Vm> {
+        let previous = TEST_CALL_BUDGET.with(|b| b.replace(Duration::from_secs(2)));
+        let vm = self.run_strict(script, permissions);
+        TEST_CALL_BUDGET.with(|b| b.set(previous));
+        vm
+    }
+    // Budget tests run with the production 15 ms budget.
+    fn run_strict(&self, script: &str, permissions: &[&str]) -> mlua::Result<Vm> {
         let dir = self.example("vault-pulse");
         let mut p = Package::load(&dir, "vault-pulse").unwrap();
         p.manifest.permissions = permissions.iter().map(|s| s.to_string()).collect();
@@ -77,7 +86,7 @@ fn sandbox_denies_ambient_and_undeclared_access() {
 #[test]
 fn runaway_code_and_memory_are_limited() {
     let t = Temp::new();
-    let e = t.run("while true do end", &[]).err().unwrap();
+    let e = t.run_strict("while true do end", &[]).err().unwrap();
     assert!(e.to_string().contains("budget"), "{e}");
     let e = t
         .run("local huge=string.rep('x', 20*1024*1024)", &[])
@@ -428,7 +437,7 @@ fn pattern_backtracking_is_interrupted() {
     let t = Temp::new();
     let start = Instant::now();
     let e = t
-        .run(
+        .run_strict(
             r#"string.find(string.rep("a",20000),string.rep("a*",30).."b")"#,
             &[],
         )
