@@ -66,6 +66,7 @@ See [Design direction](docs/Direction.md) and [Verification and limitations](doc
 | Ctrl+H / Ctrl+Shift+X | Home / extensions |
 | Ctrl+K / Ctrl+Shift+F | Space search |
 | Ctrl+F | Find in the current note |
+| Ctrl+Shift+H | Preview and replace literal text across notes |
 | Ctrl+T / Ctrl+W / Ctrl+Shift+T | New, close or reopen tab |
 | Ctrl+Tab / Ctrl+Shift+Tab | Next or previous tab |
 | Alt+Left / Alt+Right | Back or forward |
@@ -75,6 +76,12 @@ See [Design direction](docs/Direction.md) and [Verification and limitations](doc
 | Ctrl+Plus / Ctrl+Minus / Ctrl+0 | Reader size |
 | F11 / Esc | Fullscreen / dismiss overlay |
 | F / L / Space (network) | Fit, map view, freeze or resume |
+
+### Replace in vault
+
+Open **Replace in vault** with Ctrl+Shift+H. Choose the whole vault, the current note’s folder, or its folder and subfolders. **Preview** searches indexed Markdown files on disk. It matches case by default and skips frontmatter, code, and notes with pending edits. Leave Replace empty to delete matches. Review link warnings and uncheck individual matches or files before applying.
+
+Confirm selections above 25 files or 250 matches. Narrow the search if the preview exceeds 500 files, 10,000 matches, or 64 MiB of matching text and replacements. If a selected file changes, preview again. Reopen the dialog in the same session to **Undo last replace** while all affected files still contain the exact bytes Viro wrote.
 
 ## Storage
 

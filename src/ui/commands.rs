@@ -132,6 +132,7 @@ pub(super) enum Action {
     Connections,
     Open,
     Search,
+    ReplaceVault,
     NewTab,
     CloseTab,
     Reopen,
@@ -196,7 +197,7 @@ impl Action {
             SaveNote => Icon::Check,
             Connections => Icon::Link,
             Open => Icon::FolderOpen,
-            Search | Find | Palette => Icon::Search,
+            Search | Find | ReplaceVault | Palette => Icon::Search,
             CloseTab | ClearScope => Icon::Close,
             Reopen | Recent => Icon::History,
             Next | Forward | NextPane | Arrows => Icon::Forward,
@@ -234,6 +235,7 @@ impl Action {
             Self::Connections => "Explore incoming and outgoing links by name",
             Self::Open => "Browse indexed titles, paths and aliases",
             Self::Search => "Search the visible space with structured queries",
+            Self::ReplaceVault => "Preview literal text changes across Markdown notes",
             Self::NewTab => "Add a Library tab in this group",
             Self::CloseTab => "Close the current unpinned tab",
             Self::Reopen => "Restore the most recently closed tab",
@@ -325,6 +327,7 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Freeze / resume network", "Space", Action::Freeze),
     ("Distraction-free reading", "", Action::Zen),
     ("Find in note", "Ctrl+F", Action::Find),
+    ("Replace in vault", "Ctrl+Shift+H", Action::ReplaceVault),
     ("Save or restore layout", "", Action::Layouts),
     ("Recent notes", "", Action::Recent),
     ("Fullscreen", "F11", Action::Fullscreen),
@@ -419,7 +422,7 @@ fn category(k: Action) -> &'static str {
         Action::Smaller => "Reader",
         Action::DefaultSize => "Reader",
         Action::Arrows => "Network",
-        Action::BookmarkScope => "Search",
+        Action::BookmarkScope | Action::ReplaceVault => "Search",
         Action::ClearScope => "Search",
         Action::Shortcuts => "Settings",
         Action::Profiles => "Settings",
@@ -982,6 +985,7 @@ impl App {
                 self.send(Cmd::Freeze(self.frozen))
             }
             Action::Zen => self.zen ^= true,
+            Action::ReplaceVault => self.open_replace(ctx),
             Action::Find => {
                 if let Some(i) = self.selected.filter(|&i| i < self.g.notes) {
                     if self.ws.view() != View::Note {

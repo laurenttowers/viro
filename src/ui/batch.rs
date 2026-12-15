@@ -414,6 +414,100 @@ mod tests {
     }
 
     #[test]
+    fn replace_large_batch_requires_confirmation_after_selection_changes() {
+        let ctx = Context::default();
+        let (_f, mut app) = setup(&ctx);
+        let path = app.root.join("A.md");
+        let original = "x\n".repeat(252);
+        fs::write(&path, &original).unwrap();
+        let mut files = crate::parse::Files::new();
+        crate::parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        app.execute(Action::ReplaceVault, &ctx);
+        click(&ctx, &mut app, "Literal text");
+        frame(&ctx, &mut app, vec![Event::Text("x".into())]);
+        click(&ctx, &mut app, "Preview");
+        app.finish_batch(&ctx);
+        let confirm = "I reviewed this large batch and want to apply it";
+        click(&ctx, &mut app, confirm);
+        click(&ctx, &mut app, "Line 1");
+        click(&ctx, &mut app, "Apply selected");
+        assert!(app.batch.is_none());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        click(&ctx, &mut app, confirm);
+        click(&ctx, &mut app, "Apply selected");
+        app.finish_batch(&ctx);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            format!("x{}", "\n".repeat(252))
+        );
+    }
+
+    #[test]
+    fn replace_vault_shortcut_preview_deselect_apply_and_undo() {
+        let ctx = Context::default();
+        let (_f, mut app) = setup(&ctx);
+        let original = "\u{feff}one\r\none\nend\r\n";
+        let path = app.root.join("A.md");
+        fs::write(&path, original).unwrap();
+        let mut files = crate::parse::Files::new();
+        crate::parse::refresh_index(&app.root, &mut files, &[], true).unwrap();
+        app.g = Arc::new(Graph::build(&files));
+        app.visit(
+            Place {
+                view: View::Note,
+                path: "A.md".into(),
+                ..Default::default()
+            },
+            0,
+        );
+        app.edit_current(true);
+        let modifiers = Modifiers::COMMAND | Modifiers::SHIFT;
+        let _ = ctx.run(
+            RawInput {
+                modifiers,
+                events: vec![Event::Key {
+                    key: Key::H,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert!(shows(&ctx, &mut app, "Replace in vault"));
+        for (hint, value) in [("Literal text", "one"), ("Leave empty to delete", "two")] {
+            click(&ctx, &mut app, hint);
+            frame(&ctx, &mut app, vec![Event::Text(value.into())]);
+        }
+        click(&ctx, &mut app, "Preview");
+        assert!(app.batch.is_some());
+        app.finish_batch(&ctx);
+        assert!(shows(&ctx, &mut app, "one → two"));
+        click(&ctx, &mut app, "2/2");
+        assert!(shows(&ctx, &mut app, "0 of 2 matches"));
+        click(&ctx, &mut app, "0/2");
+        click(&ctx, &mut app, "Line 2");
+        assert!(shows(&ctx, &mut app, "1 of 2 matches"));
+        click(&ctx, &mut app, "Apply selected");
+        app.finish_batch(&ctx);
+        assert!(app.platform.rebuilding);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "\u{feff}two\r\none\nend\r\n"
+        );
+        assert_eq!(app.author.open_text("A.md"), Some("two\none\nend\n"));
+        app.execute(Action::ReplaceVault, &ctx);
+        app.finish_batch(&ctx);
+        click(&ctx, &mut app, "Undo last replace");
+        app.finish_batch(&ctx);
+        assert_eq!(fs::read_to_string(path).unwrap(), original);
+        assert_eq!(app.author.open_text("A.md"), Some("one\none\nend\n"));
+    }
+
+    #[test]
     #[cfg(windows)]
     fn locked_committed_journal_never_offers_rollback_on_restart() {
         use std::os::windows::fs::OpenOptionsExt;
