@@ -1,0 +1,71 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 512" width="1280" height="512" role="img" aria-labelledby="t">
+<title id="t">Features: Read, Write, Split: One buffer drives source and preview. Type [[ to pick a link, click a task to tick it.. GPU graph: Barnes–Hut layout with instanced rendering, filters, path finding and lenses.. Operator search: tag:, heading:, task-todo:, regex and [property:value]. Alt+Enter edits a result in place.. Library and Database: List, table, gallery, Kanban, calendar and timeline views, plus a Canvas.. Luau plugins: Sandboxed with declared permissions, SHA-256 approval and hot reload, plus JSON extensions.. Local MCP: viro-mcp shares the vault index over stdio. No network ports, never writes to your notes.</title>
+<style>.s{font-family:Inter,"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif}</style>
+<defs><radialGradient id="g" cx="0.1" cy="0" r="0.9"><stop offset="0" stop-color="#6346b4" stop-opacity="0.35"/><stop offset="1" stop-color="#6346b4" stop-opacity="0"/></radialGradient></defs>
+<g transform="translate(28 8)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><rect x="-15" y="-12" width="13" height="24" rx="3" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="2" y="-12" width="13" height="24" rx="3" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="-11" y1="-5" x2="-6" y2="-5" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="-11" y1="1" x2="-6" y2="1" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="6" y1="-5" x2="11" y2="-5" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">Read, Write, Split</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">One buffer drives source and</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">preview. Type [[ to pick a link,</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">click a task to tick it.</text>
+</g>
+<g transform="translate(444 8)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><line x1="-10" y1="-8" x2="3" y2="0" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="3" y1="0" x2="12" y2="-10" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="3" y1="0" x2="-4" y2="12" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="-10" cy="-8" r="4" fill="#09090b" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="12" cy="-10" r="3.5" fill="#09090b" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="-4" cy="12" r="3.5" fill="#09090b" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/><circle cx="3" cy="0" r="5" fill="#c2a8ff"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">GPU graph</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">Barnes–Hut layout with instanced</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">rendering, filters, path finding</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">and lenses.</text>
+</g>
+<g transform="translate(860 8)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><circle cx="-3" cy="-3" r="9" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="4" y1="4" x2="12" y2="12" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">Operator search</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">tag:, heading:, task-todo:, regex</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">and [property:value]. Alt+Enter</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">edits a result in place.</text>
+</g>
+<g transform="translate(28 268)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><rect x="-14" y="-12" width="8" height="24" rx="2.5" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="-4" y="-12" width="8" height="16" rx="2.5" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><rect x="6" y="-12" width="8" height="20" rx="2.5" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">Library and Database</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">List, table, gallery, Kanban,</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">calendar and timeline views,</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">plus a Canvas.</text>
+</g>
+<g transform="translate(444 268)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><path d="M-12 -4 V-12 H-3 A4 4 0 1 1 5 -12 H12 V-4 A4 4 0 1 0 12 4 V12 H-12 Z" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">Luau plugins</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">Sandboxed with declared permissions,</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">SHA-256 approval and hot reload,</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">plus JSON extensions.</text>
+</g>
+<g transform="translate(860 268)">
+<rect width="392" height="236" rx="22" fill="#0e0e11"/>
+<rect width="392" height="236" rx="22" fill="url(#g)"/>
+<rect x="1" y="1" width="390" height="234" rx="21" fill="none" stroke="#29292e" stroke-width="2"/>
+<rect x="28" y="28" width="56" height="56" rx="16" fill="#6346b4" fill-opacity="0.28" stroke="#c2a8ff" stroke-opacity="0.45"/>
+<g transform="translate(56 56) scale(1.2)"><rect x="-13" y="-8" width="26" height="20" rx="7" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><line x1="0" y1="-8" x2="0" y2="-14" stroke="#c2a8ff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/><circle cx="0" cy="-15" r="2.5" fill="#c2a8ff"/><circle cx="-5" cy="2" r="2.6" fill="#c2a8ff"/><circle cx="5" cy="2" r="2.6" fill="#c2a8ff"/></g>
+<text class="s" x="28" y="124" font-size="26" font-weight="700" fill="#f4f4f5">Local MCP</text>
+<text class="s" x="28" y="160" font-size="18" fill="#a5a5b2">viro-mcp shares the vault index</text>
+<text class="s" x="28" y="186" font-size="18" fill="#a5a5b2">over stdio. No network ports,</text>
+<text class="s" x="28" y="212" font-size="18" fill="#a5a5b2">never writes to your notes.</text>
+</g>
+</svg>
