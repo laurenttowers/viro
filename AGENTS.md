@@ -126,3 +126,10 @@ Starting a fresh T3 Code thread with `.agent/ORCHESTRATOR_PROMPT.md` executes th
 
 - By default, T3 Code `delegate_task` omits `runtimeMode` so workers inherit the active session mode (`full-access`).
 - If the user requests strict approval gates before workers modify files or run commands, explicitly pass `runtimeMode: "approval-required"` (or `"auto-accept-edits"` for read/edit autonomy with command approval) on every `delegate_task` call and record the preference in `.agent/DECISIONS.md` and `.agent/STATE.md`.
+
+---
+
+## 7. Commit Authorship
+
+- Commits are authored by the human owner only. Never add `Co-authored-by` trailers, "Generated with" lines, or an AI author or committer identity (Claude, Anthropic, Codex, OpenAI) to any commit or pull request.
+- CI (`.github/workflows/no-ai-credit.yml`) rejects such commits. Enable the matching local hook once per clone with `git config core.hooksPath .githooks`.
