@@ -5,6 +5,9 @@ on:
     branches: [main]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
 
@@ -13,11 +16,83 @@ jobs:
     # build.rs compiles the icon and version resource with the Windows SDK.
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          components: clippy, rustfmt
-      - uses: Swatinem/rust-cache@v2
+          persist-credentials: false
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --locked -- -D warnings
       - run: cargo test --locked
+
+  # Gates Cargo.lock against RustSec advisories and tracks vendored C++ Luau
+  # revisions separately (RustSec does not cover every upstream Luau C++ fix).
+  # Offline local developer builds are unaffected.
+  audit:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Verify reviewed vendored Luau revision in Cargo.lock
+        run: |
+          python3 - <<'PY'
+          import sys, tomllib
+
+          # Updating luau0-src or mlua requires reviewing upstream Luau security
+          # advisories and sandbox changes, then updating these pinned values.
+          REVIEWED = {
+              "luau0-src": (
+                  "0.18.3+luau709",
+                  "e73f7d752fe2ef0a41f132b83d0be154c6ae0ed84967b4df80a16901866be075",
+              ),
+              "mlua": (
+                  "0.11.6",
+                  "ccd36acfa49ce6ee56d1307a061dd302c564eee757e6e4cd67eb4f7204846fab",
+              ),
+          }
+
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          pkgs = {p["name"]: p for p in lock.get("package", []) if p["name"] in REVIEWED}
+          for name, (exp_ver, exp_sum) in REVIEWED.items():
+              pkg = pkgs.get(name)
+              if not pkg:
+                  sys.exit(f"Missing expected package {name} in Cargo.lock")
+              if pkg.get("version") != exp_ver or pkg.get("checksum") != exp_sum:
+                  sys.exit(
+                      f"Unreviewed {name} change in Cargo.lock: got version={pkg.get('version')!r} "
+                      f"checksum={pkg.get('checksum')!r}; expected version={exp_ver!r} checksum={exp_sum!r}. "
+                      "Review upstream Luau/mlua security notes before bumping."
+                  )
+          print("Vendored Luau/mlua pins verified.")
+          PY
+      - name: Audit Cargo.lock advisories (pinned cargo-audit with expiring waivers)
+        run: |
+          set -euo pipefail
+          cargo install --locked cargo-audit --version 0.21.2
+          # Expiring-waiver policy: every temporary waiver must list an explicit
+          # RUSTSEC ID, ISO-8601 expiry date (YYYY-MM-DD), and justification.
+          # Expired waivers fail CI immediately so exceptions never go permanent.
+          WAIVERS_JSON='[]'
+          python3 - "$WAIVERS_JSON" <<'PY'
+          import datetime, json, subprocess, sys
+
+          waivers = json.loads(sys.argv[1])
+          today = datetime.date.today()
+          ignore_flags = []
+          for w in waivers:
+              adv_id = w["id"]
+              expires = datetime.date.fromisoformat(w["expires"])
+              if not w.get("reason", "").strip():
+                  sys.exit(f"Advisory waiver {adv_id} is missing a justification")
+              if today > expires:
+                  sys.exit(f"Advisory waiver {adv_id} expired on {expires.isoformat()}")
+              ignore_flags.extend(["--ignore", adv_id])
+
+          cmd = ["cargo", "audit", "--deny", "warnings", *ignore_flags]
+          sys.exit(subprocess.call(cmd))
+          PY

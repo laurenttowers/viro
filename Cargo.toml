@@ -8,8 +8,9 @@ readme = "README.md"
 default-run = "viro"
 
 [dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "wgpu"] }
+eframe = { version = "0.33.3", default-features = false, features = ["accesskit", "default_fonts", "wgpu"] }
 wgpu = { version = "27", default-features = false, features = ["dx12", "wgsl"] }
+wgpu-types = { version = "27", default-features = false }
 rfd = { version = "0.15", default-features = false }
 notify = "8"
 rayon = "1"
@@ -28,6 +29,8 @@ semver = { version = "1", features = ["serde"] }
 url = "2"
 unicode-segmentation = "1"
 sha2 = "0.10"
+# Already in the tree through rustls; verifies release signatures.
+ring = "0.17"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem"] }
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }

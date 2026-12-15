@@ -5,13 +5,45 @@ use std::sync::Weak;
 #[derive(Default)]
 pub(super) struct Links {
     graph: Weak<Graph>,
-    index: Option<Index>,
+    index: Option<(Index, Vec<String>)>,
     query: String,
     from: usize,
     end: usize,
     pub selected: usize,
     options: Vec<(String, String, bool)>,
     dismissed: Option<usize>,
+}
+
+fn shortest_valid_target(
+    idx: &Index,
+    paths: &[String],
+    source_path: &str,
+    node: &crate::graph::Node,
+) -> Option<String> {
+    let resolves = |candidate: &str| {
+        idx.resolve_from(source_path, true, candidate)
+            .and_then(|j| paths.get(j))
+            .is_some_and(|p| p == &node.path)
+    };
+    if resolves(&node.title) {
+        return Some(node.title.clone());
+    }
+    if node.kind == Kind::Note && node.path.len() > 3 {
+        let no_ext = &node.path[..node.path.len() - 3];
+        if resolves(no_ext) {
+            return Some(no_ext.to_owned());
+        }
+    }
+    if resolves(&node.path) {
+        return Some(node.path.clone());
+    }
+    let depth = source_path.matches('/').count();
+    let relative = if depth == 0 {
+        format!("./{}", node.path)
+    } else {
+        format!("{}{}", "../".repeat(depth), node.path)
+    };
+    resolves(&relative).then_some(relative)
 }
 
 fn query(text: &str, sel: Selection) -> Option<(usize, usize, &str)> {
@@ -61,27 +93,34 @@ impl Links {
         self.options.clear();
         if !self.graph.ptr_eq(&weak) {
             self.graph = weak;
-            let mut paths: Vec<_> = graph
-                .nodes
-                .iter()
-                .map(|n| {
-                    if n.kind == Kind::Ghost {
-                        String::new()
-                    } else {
-                        n.path.clone()
-                    }
-                })
-                .collect();
-            paths.push(path.to_owned());
-            self.index = Some(Index::new(&paths));
+            let paths: Vec<_> = if !graph.files.is_empty() {
+                graph.files.to_vec()
+            } else {
+                graph
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        if n.kind == Kind::Ghost {
+                            String::new()
+                        } else {
+                            n.path.clone()
+                        }
+                    })
+                    .collect()
+            };
+            self.index = Some((Index::new(&paths), paths));
         }
-        let Some(idx) = self.index.as_ref() else {
+        let Some((idx, paths)) = self.index.as_ref() else {
             return;
         };
-        let src = graph.nodes.len();
+        let resolve_path = |target: &str| {
+            idx.resolve_from(path, true, target)
+                .and_then(|j| paths.get(j))
+                .map(String::as_str)
+        };
         let q = q.trim();
         let needle = q.to_lowercase();
-        let resolved = idx.resolve(src, true, q);
+        let resolved = resolve_path(q);
         let mut hits = Vec::new();
         for (i, n) in graph.nodes.iter().enumerate() {
             if n.kind == Kind::Ghost || n.path == path || n.path.contains(['[', ']', '|', '#', '^'])
@@ -90,7 +129,7 @@ impl Links {
             }
             if let Some(pos) = n.search.find(&needle) {
                 let score = (
-                    Some(i) != resolved,
+                    resolved != Some(n.path.as_str()),
                     !n.search
                         .rsplit('/')
                         .next()
@@ -108,22 +147,7 @@ impl Links {
         }
         for (_, _, _, _, i) in hits {
             let n = &graph.nodes[i];
-            let mut target = n.title.clone();
-            if idx.resolve(src, true, &target) != Some(i) {
-                target = n.path.clone();
-                if n.kind == Kind::Note {
-                    target.truncate(target.len() - 3);
-                }
-            }
-            if idx.resolve(src, true, &target) != Some(i) {
-                let depth = path.matches('/').count();
-                target = if depth == 0 {
-                    format!("./{}", n.path)
-                } else {
-                    format!("{}{}", "../".repeat(depth), n.path)
-                };
-            }
-            if idx.resolve(src, true, &target) == Some(i) {
+            if let Some(target) = shortest_valid_target(idx, paths, path, n) {
                 self.options.push((n.path.clone(), target, false));
             }
         }

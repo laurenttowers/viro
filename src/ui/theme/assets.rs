@@ -189,6 +189,7 @@ fn decode(file: &Path, blur: u8) -> Option<ColorImage> {
 }
 impl App {
     pub(in crate::ui) fn font_settings(&mut self, ui: &mut Ui) {
+        use crate::ui::components::*;
         let mut failed = false;
         let list = self
             .platform
@@ -200,20 +201,40 @@ impl App {
         for (i, label) in ["Interface", "Markdown body", "Code"].iter().enumerate() {
             let name = &mut assets.faces[i];
             ui.horizontal_wrapped(|ui| {
-                ComboBox::from_id_salt(("face", i))
-                    .selected_text(if name.is_empty() {
-                        "Default"
-                    } else {
-                        name.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(name, String::new(), "Default");
+                ui.allocate_ui_with_layout(
+                    vec2(112., CONTROL_MD),
+                    eframe::egui::Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_width(112.);
+                        ui.label(*label);
+                    },
+                );
+                let current = if name.is_empty() {
+                    "Default"
+                } else if name.starts_with("import-") {
+                    "Custom font"
+                } else {
+                    name.as_str()
+                };
+                let mut selected = None;
+                ui_select_menu(ui, ("face", i), current, 200., |ui| {
+                    ScrollArea::vertical().max_height(300.).show(ui, |ui| {
+                        if ui_menu_item(ui, None, "Default", "", name.is_empty(), true).clicked() {
+                            selected = Some(String::new());
+                            ui.close();
+                        }
                         for face in list.iter() {
-                            ui.selectable_value(name, face.clone(), face);
+                            if ui_menu_item(ui, None, face, "", face == name, true).clicked() {
+                                selected = Some(face.clone());
+                                ui.close();
+                            }
                         }
                     });
-                ui.label(*label);
-                if ui.small_button("Load font…").clicked() {
+                });
+                if let Some(choice) = selected {
+                    *name = choice;
+                }
+                if ui_button(ui, "Load font…", ButtonVariant::Secondary).clicked() {
                     if let Some(path) = rfd::FileDialog::new()
                         .add_filter("Local font", &["ttf", "otf"])
                         .pick_file()
@@ -236,36 +257,91 @@ impl App {
         ui.small("Choose System below for the custom Markdown face. Select a bold or light font file to change weight.");
     }
     pub(super) fn backdrop_settings(&mut self, ui: &mut Ui) {
-        let a = &mut self.ws.layout.appearance.assets;
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Home background…").clicked() {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
-                    .pick_file()
-                {
-                    if let Some(key) = import(&self.root, &file, "background") {
-                        a.wallpaper = Some(key);
-                        a.strength = 30;
-                    } else {
-                        self.platform
-                            .notify("Cannot import image. Limit is 16 MiB.", true)
+        use crate::ui::components::*;
+        ui_section_card(
+            ui,
+            "Automatic Theme & Home Wallpaper",
+            None,
+            |_| {},
+            |ui| {
+                let appearance = &mut self.ws.layout.appearance;
+                let a = &mut appearance.assets;
+                ui_setting_row(
+                    ui,
+                    "Use Paper when Windows uses light mode",
+                    "",
+                    false,
+                    &mut false,
+                    |ui| {
+                        if ui_toggle(ui, &mut appearance.follow, "").changed() {
+                            a.schedule = false;
+                        }
+                    },
+                );
+                ui_setting_row(
+                    ui,
+                    "Schedule Paper by UTC hour",
+                    "",
+                    false,
+                    &mut false,
+                    |ui| {
+                        if ui_toggle(ui, &mut a.schedule, "").changed() {
+                            appearance.follow = false;
+                            if a.sunrise == a.sunset {
+                                a.sunrise = 7;
+                                a.sunset = 19;
+                            }
+                        }
+                    },
+                );
+                if a.schedule {
+                    for (label, hour) in [("Start", &mut a.sunrise), ("End", &mut a.sunset)] {
+                        ui_setting_row(ui, label, "UTC hour", false, &mut false, |ui| {
+                            ui_slider_u8(ui, hour, 0..=23, " h");
+                        });
+                    }
+                    if a.sunrise == a.sunset {
+                        a.sunset = (a.sunrise + 1) % 24;
                     }
                 }
-            }
-            if a.wallpaper.is_some() {
-                if ui.small_button("Clear").clicked() {
-                    a.wallpaper = None
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    if ui_button(ui, "Choose wallpaper…", ButtonVariant::Secondary).clicked() {
+                        if let Some(file) = rfd::FileDialog::new()
+                            .add_filter("Image", &["png", "jpg", "jpeg", "webp"])
+                            .pick_file()
+                        {
+                            if let Some(key) = import(&self.root, &file, "background") {
+                                a.wallpaper = Some(key);
+                                a.strength = 30;
+                            } else {
+                                self.platform
+                                    .notify("Cannot import image. Limit is 16 MiB.", true)
+                            }
+                        }
+                    }
+                    if a.wallpaper.is_some()
+                        && ui_button(ui, "Clear", ButtonVariant::Ghost).clicked()
+                    {
+                        a.wallpaper = None
+                    }
+                });
+                if a.wallpaper.is_some() {
+                    ui_setting_row(ui, "Opacity", "", false, &mut false, |ui| {
+                        ui_slider_u8(ui, &mut a.strength, 0..=70, "%");
+                    });
+                    ui_setting_row(ui, "Blur", "", false, &mut false, |ui| {
+                        ui_slider_u8(ui, &mut a.blur, 0..=16, " px");
+                    });
                 }
-                ui.add(Slider::new(&mut a.strength, 0..=70).text("Opacity %"));
-                ui.add(Slider::new(&mut a.blur, 0..=16).text("Blur"));
-            }
-        });
-        if self.platform.theme.loaded.error {
-            ui.colored_label(
-                tokens().warning,
-                "Image unavailable or over decoding budget.",
-            );
-        }
+                if self.platform.theme.loaded.error {
+                    ui.colored_label(
+                        tokens().warning,
+                        "Image unavailable or over decoding budget.",
+                    );
+                }
+            },
+        );
     }
     pub(in crate::ui) fn backdrop(&mut self, ui: &Ui) {
         let assets = &self.ws.layout.appearance.assets;

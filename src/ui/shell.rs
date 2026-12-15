@@ -1,5 +1,22 @@
 use super::*;
 impl Tab {
+    fn tab_icon(&self) -> Icon {
+        if self.pin {
+            Icon::Pin
+        } else {
+            match self.page.view {
+                View::Note => Icon::File,
+                View::Graph => Icon::Graph,
+                View::Database => Icon::Database,
+                View::Library => Icon::Library,
+                View::Settings => Icon::Settings,
+                View::Home => Icon::Layers,
+                View::Extensions | View::Plugin => Icon::Code,
+                View::Canvas => Icon::Canvas,
+            }
+        }
+    }
+
     fn display_title(&self) -> String {
         let title = self.page.title();
         if self.preview {
@@ -11,11 +28,47 @@ impl Tab {
 }
 fn tab_width(ui: &Ui, title: String) -> f32 {
     (ui.painter()
-        .layout_no_wrap(title, FontId::proportional(LABEL), tokens().text)
+        .layout_no_wrap(title, semibold(13.), tokens().text)
         .size()
         .x
-        + 60.)
-        .clamp(94., 208.)
+        + 66.)
+        .clamp(94., 214.)
+}
+
+#[test]
+fn saved_view_from_secondary_pane_keeps_primary_note_visible() {
+    let ctx = Context::default();
+    let mut app = App::new(PathBuf::from("tests/fixtures/collection-ui"), &ctx);
+    app.ws.tabs[0].page = Place {
+        view: View::Note,
+        path: "Draft.md".into(),
+        ..Default::default()
+    };
+    app.visit(
+        Place {
+            view: View::Library,
+            ..Default::default()
+        },
+        2,
+    );
+    let secondary = app.ws.current().group;
+    app.focus_tab(0);
+    app.drawing_other = true;
+    let saved = serde_json::from_str(r#"{"saved_in_collections":true}"#).unwrap();
+    app.restore_saved_view(saved, false);
+    app.drawing_other = false;
+    assert_eq!(app.library.pending_view, Some(View::Database));
+    assert_eq!(app.ws.active, 0);
+
+    let _ = ctx.run(RawInput::default(), |ctx| {
+        CentralPanel::default().show(ctx, |ui| app.pane(ui, ui.max_rect(), secondary));
+    });
+    assert_eq!(app.library.pending_view, None);
+    assert_eq!(app.ws.current().group, secondary);
+    assert_eq!(app.ws.view(), View::Database);
+    assert_eq!(app.ws.visible_tab(app.ws.tabs[0].group), Some(0));
+    assert_eq!(app.ws.tabs[0].page.view, View::Note);
+    assert_eq!(app.ws.tabs[0].page.path, "Draft.md");
 }
 impl App {
     pub(super) fn desktop(&mut self, ui: &mut Ui) {
@@ -32,17 +85,18 @@ impl App {
                         brand(ui, 40.);
                         ui.add_space(8.);
                         if self.error.is_empty() {
-                            ui.label("Indexing your vault…");
+                            ui.label("Indexing your space…");
                             ui.spinner();
                         } else {
-                            ui.heading("Couldn’t open this vault");
+                            ui.heading("Couldn’t open this space");
                             ui.label(self.root.display().to_string());
                             ui.weak(&self.error);
                             ui.add_space(6.);
-                            if ui.button("Open local folder…").clicked() {
+                            if ui_button(ui, "Open local folder…", ButtonVariant::Primary).clicked()
+                            {
                                 self.pick_vault(ui.ctx());
                             }
-                            if ui.button("Retry indexing").clicked() {
+                            if ui_button(ui, "Retry indexing", ButtonVariant::Secondary).clicked() {
                                 self.execute(Action::Rebuild, ui.ctx());
                             }
                             if self.platform.catalog.available() {
@@ -91,9 +145,13 @@ impl App {
             {
                 ui.horizontal_wrapped(|ui| {
                     for k in self.ws.navigation.toolbar.clone() {
-                        if ui
-                            .add_enabled(self.available(k), Button::new(self.ws.keys.hint(k)))
-                            .clicked()
+                        if ui_button_enabled(
+                            ui,
+                            self.available(k),
+                            &self.ws.keys.hint(k),
+                            ButtonVariant::Secondary,
+                        )
+                        .clicked()
                         {
                             self.execute(k, ui.ctx());
                         }
@@ -190,7 +248,13 @@ impl App {
                             {
                                 self.execute(Action::Zen, &ctx)
                             }
-                            icon_menu(ui, Icon::Split, "Split view", |ui| self.split_menu(ui));
+                            let split = icon_button(ui, Icon::Split, "Split view");
+                            ui_popup_menu(
+                                &split,
+                                Some(280.),
+                                PopupCloseBehavior::CloseOnClick,
+                                |ui| self.split_menu(ui),
+                            );
                         }
                         if self.selected.is_some() {
                             if icon_button(ui, Icon::Inspector, "Toggle inspector").clicked() {
@@ -199,47 +263,92 @@ impl App {
                         } else if icon_button(ui, Icon::Search, "Open note").clicked() {
                             self.execute(Action::Open, &ctx)
                         }
-                        icon_menu(ui, Icon::More, "Workspace and note actions", |ui| {
-                            ui.set_min_width(206.);
-
-                            if narrow {
-                                self.split_menu(ui);
-                                ui.separator();
-                            }
-                            for (k, name) in [
-                                (Action::NewNote, "New note"),
-                                (Action::Open, "Open note"),
-                                (Action::Palette, "Command palette"),
-                                (Action::Layouts, "Save or restore workspace"),
-                                (Action::Reopen, "Reopen closed tab"),
-                                (Action::Zen, "Distraction-free view"),
-                                (Action::Bookmark, "Bookmark location"),
-                            ] {
-                                if ui
-                                    .add_enabled(self.available(k), Button::new(name))
-                                    .on_hover_text(self.ws.keys.hint(k))
-                                    .clicked()
-                                {
-                                    self.execute(k, &ctx);
-                                    ui.close()
-                                }
-                            }
-                            if let Some(i) = id {
-                                ui.separator();
-                                if page.view == View::Note {
-                                    if ui.button("Find in note").clicked() {
-                                        self.execute(Action::Find, &ctx);
-                                        ui.close()
-                                    }
-                                    let mut source = self.reader.showing_source();
-                                    if ui.checkbox(&mut source, "Markdown source").changed() {
-                                        self.reader.toggle_source();
-                                    }
-                                    ui.menu_button("Typography", |ui| self.prefs.ui(ui));
-                                }
-                                self.note_actions(ui, i)
-                            }
-                        });
+                        let more = icon_button(ui, Icon::More, "Layout and note actions");
+                        ui_popup_menu(
+                            &more,
+                            Some(280.),
+                            PopupCloseBehavior::CloseOnClickOutside,
+                            |ui| {
+                                ScrollArea::vertical()
+                                    .max_height((ctx.content_rect().height() - 120.).max(144.))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        if narrow {
+                                            ui_menu_section(ui, "LAYOUT");
+                                            self.split_menu(ui);
+                                            ui_menu_separator(ui);
+                                        }
+                                        ui_menu_section(ui, "WORKSPACE");
+                                        for (k, icon, name) in [
+                                            (Action::NewNote, Icon::Plus, "New note"),
+                                            (Action::Open, Icon::Book, "Open note"),
+                                            (Action::Palette, Icon::Search, "Command palette"),
+                                            (
+                                                Action::Layouts,
+                                                Icon::Layers,
+                                                "Save or restore layout",
+                                            ),
+                                            (Action::Reopen, Icon::History, "Reopen closed tab"),
+                                            (Action::Zen, Icon::Eye, "Distraction-free view"),
+                                            (Action::Bookmark, Icon::Bookmark, "Bookmark location"),
+                                        ] {
+                                            if ui_menu_item(
+                                                ui,
+                                                Some(icon),
+                                                name,
+                                                self.ws.keys.binding(k),
+                                                false,
+                                                self.available(k),
+                                            )
+                                            .on_hover_text(self.ws.keys.hint(k))
+                                            .clicked()
+                                            {
+                                                self.execute(k, &ctx);
+                                                ui.close()
+                                            }
+                                        }
+                                        if let Some(i) = id {
+                                            ui_menu_separator(ui);
+                                            ui_menu_section(ui, "NOTE");
+                                            if page.view == View::Note {
+                                                if ui_menu_item(
+                                                    ui,
+                                                    Some(Icon::Search),
+                                                    "Find in note",
+                                                    self.ws.keys.binding(Action::Find),
+                                                    false,
+                                                    self.available(Action::Find),
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.execute(Action::Find, &ctx);
+                                                    ui.close()
+                                                }
+                                                let mut source = self.reader.showing_source();
+                                                if ui_menu_toggle_icon(
+                                                    ui,
+                                                    Some(Icon::Code),
+                                                    "Markdown source",
+                                                    &mut source,
+                                                )
+                                                .changed()
+                                                {
+                                                    self.reader.toggle_source();
+                                                }
+                                                ui_menu_separator(ui);
+                                                ui_collapsible(
+                                                    ui,
+                                                    "more-typography",
+                                                    "Typography",
+                                                    false,
+                                                    |ui| self.prefs.ui(ui),
+                                                );
+                                            }
+                                            self.note_actions(ui, i)
+                                        }
+                                    });
+                            },
+                        );
                     });
                 });
             let y = ui.next_widget_position().y - 2.;
@@ -289,7 +398,8 @@ impl App {
                             ui.add_space(32.);
                             brand(ui, 36.);
                             ui.label("This note is missing from the index.");
-                            if ui.button("Open another note").clicked() {
+                            if ui_button(ui, "Open another note", ButtonVariant::Primary).clicked()
+                            {
                                 self.execute(Action::Open, ui.ctx())
                             }
                         });
@@ -325,6 +435,12 @@ impl App {
                     t.page.source = self.aux.source;
                     self.platform.readers[group] = Some((t.id, std::mem::take(&mut self.aux)));
                 }
+                if let Some(view) = self.library.pending_view.take() {
+                    self.focus_tab(j);
+                    if page.view != view {
+                        self.show_view(view);
+                    }
+                }
                 if let Some((i, m, k)) = self.deferred.take() {
                     self.focus_tab(j);
                     self.open_note(i, m, k)
@@ -333,7 +449,6 @@ impl App {
         });
     }
     fn split_menu(&mut self, ui: &mut Ui) {
-        ui.set_width(190.);
         for (k, icon, title) in [
             (Action::SplitVertical, Icon::Split, "Split vertically"),
             (
@@ -343,7 +458,16 @@ impl App {
             ),
             (Action::Merge, Icon::Layers, "Merge panes"),
         ] {
-            if nav_row(ui, icon, title, "", false, 27.).clicked() {
+            if ui_menu_item(
+                ui,
+                Some(icon),
+                title,
+                self.ws.keys.binding(k),
+                false,
+                self.available(k),
+            )
+            .clicked()
+            {
                 self.execute(k, ui.ctx());
                 ui.close()
             }
@@ -367,11 +491,20 @@ impl App {
         let reserve = chrome::reserve(ui);
         // Empty strip space is the window's title bar: tabs added later take the pointer first.
         let (rect, strip_response) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::click_and_drag());
+            ui.allocate_exact_size(vec2(ui.available_width(), 40.), chrome::drag_sense());
         chrome::drag_window(ui.ctx(), &strip_response);
-        let tint = tokens().bg.lerp_to_gamma(tokens().accent, 0.045);
-        ui.painter()
-            .rect_filled(rect.shrink(1.), tokens().radius, tint);
+        let tint = if ui.visuals().dark_mode {
+            tokens().sidebar
+        } else {
+            tokens().window
+        };
+        let [nw, ne, ..] = chrome::pane_radii(ui.ctx(), rect, (radius_lg() - 1.).max(0.));
+        squircle::paint_squircle_corners(ui.painter(), rect, [nw, ne, 0., 0.], tint, Stroke::NONE);
+        ui.painter().hline(
+            rect.x_range(),
+            rect.bottom() - 0.5,
+            Stroke::new(1_f32, tokens().subtle),
+        );
         let inner = rect.shrink2(vec2(8., 5.));
         let mut strip = ui.new_child(
             UiBuilder::new()
@@ -401,13 +534,16 @@ impl App {
                         .enumerate()
                         .filter(|(_, t)| t.group == group)
                     {
-                        if ui
-                            .add(
-                                Button::selectable(j == self.ws.active, t.display_title())
-                                    .truncate(),
-                            )
-                            .on_hover_text(&t.page.path)
-                            .clicked()
+                        if ui_menu_item(
+                            ui,
+                            Some(t.tab_icon()),
+                            &t.display_title(),
+                            "",
+                            j == self.ws.active,
+                            true,
+                        )
+                        .on_hover_text(&t.page.path)
+                        .clicked()
                         {
                             action = Some((j, Focus));
                             ui.close()
@@ -434,28 +570,13 @@ impl App {
                             .filter(|(_, t)| t.group == group)
                         {
                             let active = self.ws.visible_tab(group) == Some(j);
-                            let mut title = t.display_title();
-                            if self.author.dirty(&t.page.path) {
-                                title.push_str("  •");
-                            }
+                            let title = t.display_title();
+                            let dirty = self.author.dirty(&t.page.path);
                             let color = self
                                 .g
                                 .path_id(&t.page.path)
                                 .map(|id| self.g.nodes[id].color());
-                            let icon = if t.pin {
-                                Icon::Pin
-                            } else {
-                                match t.page.view {
-                                    View::Note => Icon::File,
-                                    View::Graph => Icon::Graph,
-                                    View::Database => Icon::Database,
-                                    View::Library => Icon::Library,
-                                    View::Settings => Icon::Settings,
-                                    View::Home => Icon::Layers,
-                                    View::Extensions | View::Plugin => Icon::Code,
-                                    View::Canvas => Icon::Canvas,
-                                }
-                            };
+                            let icon = t.tab_icon();
                             let w = if overflow {
                                 overflow_width
                             } else {
@@ -471,14 +592,23 @@ impl App {
                                     &title,
                                 )
                             });
-                            row_fill(ui, &r, active);
-                            if active && !r.has_focus() {
-                                ui.painter().rect_stroke(
-                                    rect,
-                                    tokens().radius.min(8),
-                                    Stroke::new(1_f32, tokens().strong),
-                                    StrokeKind::Inside,
-                                );
+                            let palette = tokens();
+                            if active {
+                                let dark = ui.visuals().dark_mode;
+                                let fill = if dark {
+                                    palette.elevated.lerp_to_gamma(palette.selected, 0.45)
+                                } else {
+                                    Color32::WHITE
+                                };
+                                let stroke = if r.has_focus() {
+                                    Stroke::new(1_f32, palette.accent)
+                                } else {
+                                    theme::active_rim(palette, dark)
+                                };
+                                paint_squircle(ui.painter(), rect, radius_sm(), fill, stroke);
+                                sheen(ui.painter(), rect, radius_sm());
+                            } else {
+                                row_fill(ui, &r, false);
                             }
                             let c = rect.left_center() + vec2(16., 0.);
                             draw_icon(
@@ -494,25 +624,26 @@ impl App {
                             if let Some(color) = color {
                                 ui.painter().circle_filled(c + vec2(5., 5.), 3., color);
                             }
-                            let ink = if active {
-                                tokens().text
-                            } else {
-                                tokens().secondary
-                            };
-                            search::draw(
+                            ellipsis(
                                 ui,
-                                rect.with_min_x(rect.left() + 24.)
+                                rect.with_min_x(rect.left() + 30.)
                                     .with_max_x(rect.right() - CONTROL),
-                                5.,
                                 &title,
-                                ink,
-                                13.,
-                                1,
+                                if active { semibold(13.) } else { medium(13.) },
+                                if active {
+                                    palette.text
+                                } else {
+                                    palette.secondary
+                                },
+                                Align::Min,
                             );
                             let close = rect.right_center() - vec2(13., 0.);
+                            if dirty && t.pin {
+                                ui.painter().circle_filled(close, 3., tokens().accent);
+                            }
                             let close_r = (!t.pin).then(|| {
                                 let hit = ui.interact(
-                                    Rect::from_center_size(close, Vec2::splat(CONTROL)),
+                                    Rect::from_center_size(close, Vec2::splat(20.)),
                                     r.id.with("close"),
                                     Sense::click(),
                                 );
@@ -523,7 +654,10 @@ impl App {
                                         format!("Close {title}"),
                                     )
                                 });
-                                if hit.hovered() || hit.has_focus() || active || r.hovered() {
+                                if dirty && !hit.hovered() && !hit.has_focus() && !r.hovered() {
+                                    ui.painter().circle_filled(close, 3., tokens().accent);
+                                } else if hit.hovered() || hit.has_focus() || active || r.hovered()
+                                {
                                     row_fill(ui, &hit, false);
                                     draw_icon(
                                         ui,
@@ -571,15 +705,16 @@ impl App {
                                     action = Some((src, Reorder(j)));
                                 }
                             }
-                            r.context_menu(|ui| {
-                                for (k, text) in [
-                                    (Pin, if t.pin { "Unpin" } else { "Pin" }),
-                                    (CloseOthers, "Close others"),
-                                    (CloseRight, "Close to right"),
-                                    (Move, "Move to other pane"),
-                                    (Duplicate, "Duplicate"),
+                            studio_context_menu(&r, 224., |ui| {
+                                for (k, icon, text) in [
+                                    (Pin, Icon::Pin, if t.pin { "Unpin" } else { "Pin" }),
+                                    (CloseOthers, Icon::Close, "Close others"),
+                                    (CloseRight, Icon::Forward, "Close to right"),
+                                    (Move, Icon::Split, "Move to other pane"),
+                                    (Duplicate, Icon::Copy, "Duplicate"),
                                 ] {
-                                    if ui.button(text).clicked() {
+                                    if ui_menu_item(ui, Some(icon), text, "", false, true).clicked()
+                                    {
                                         action = Some((j, k));
                                         ui.close()
                                     }

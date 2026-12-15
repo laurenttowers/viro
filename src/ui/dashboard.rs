@@ -17,6 +17,22 @@ enum Widget {
     Folders,
 }
 use self::Widget::*;
+const ROW: f32 = 34.;
+impl Widget {
+    fn label(&self) -> &'static str {
+        match self {
+            Recent => "Recent",
+            Favorites => "Favorites",
+            Modified => "Recently Modified",
+            Searches => "Saved Searches",
+            Orphans => "Orphan Notes",
+            Connected => "Most Connected",
+            Unresolved => "Unresolved Links",
+            Actions => "Quick Actions",
+            Folders => "Pinned Folders",
+        }
+    }
+}
 const ALL: [Widget; 9] = [
     Recent, Favorites, Modified, Searches, Orphans, Connected, Unresolved, Actions, Folders,
 ];
@@ -64,59 +80,86 @@ impl Dashboard {
         let Some(i) = self.order.iter().position(|w| *w == kind) else {
             return;
         };
-        ui.set_min_width(154.);
+        ui.set_width(212.);
         if kind != Actions {
-            let mut size = self
-                .sizes
-                .iter()
-                .find(|(k, _)| *k == kind)
-                .map_or(self.rows, |v| v.1);
-            if ui
-                .add(Slider::new(&mut size, 1..=12).text("Rows"))
-                .changed()
-            {
+            let mut size = self.limit(kind);
+            ui_menu_section(ui, "Rows");
+            if ui_slider_usize(ui, &mut size, 1..=12, "").changed() {
                 self.sizes.retain(|(k, _)| *k != kind);
                 self.sizes.push((kind, size));
             }
-            ui.separator();
+            ui_menu_separator(ui);
         }
-        if ui.add_enabled(i > 0, Button::new("Move earlier")).clicked() {
+        if ui_menu_item(ui, Some(Icon::ChevronUp), "Move earlier", "", false, i > 0).clicked() {
             self.order.swap(i, i - 1);
             ui.close();
         }
-        if ui
-            .add_enabled(i + 1 < self.order.len(), Button::new("Move later"))
-            .clicked()
+        if ui_menu_item(
+            ui,
+            Some(Icon::ChevronDown),
+            "Move later",
+            "",
+            false,
+            i + 1 < self.order.len(),
+        )
+        .clicked()
         {
             self.order.swap(i, i + 1);
             ui.close();
         }
-        ui.separator();
-        if ui.button("Remove widget").clicked() {
+        ui_menu_separator(ui);
+        if ui_menu_item(ui, Some(Icon::Close), "Remove widget", "", false, true).clicked() {
             self.order.remove(i);
             ui.close();
         }
     }
-    fn edit(&mut self, ui: &mut Ui) {
-        ui.add(
-            TextEdit::singleline(&mut self.title)
-                .hint_text("Title")
-                .char_limit(80),
+    fn limit(&self, k: Widget) -> usize {
+        if k == Actions {
+            7
+        } else {
+            self.sizes
+                .iter()
+                .find(|(widget, _)| *widget == k)
+                .map_or(self.rows, |v| v.1)
+        }
+    }
+    fn edit(&mut self, ui: &mut Ui, start_home: &mut bool) {
+        ui.set_width(256.);
+        ui_menu_section(ui, "Home");
+        ui.label(
+            RichText::new("Title")
+                .font(medium(11.5))
+                .color(tokens().secondary),
         );
-        ui.add(
-            TextEdit::singleline(&mut self.greeting)
-                .hint_text("Greeting")
-                .char_limit(160),
+        ui_text_input(ui, &mut self.title, "Title", None);
+        ui.label(
+            RichText::new("Greeting")
+                .font(medium(11.5))
+                .color(tokens().secondary),
         );
-        ui.checkbox(&mut self.manual, "Refresh summaries manually");
-        ui.add(Slider::new(&mut self.columns, 1..=3).text("Columns"));
-        ui.add(Slider::new(&mut self.rows, 2..=12).text("Rows per list"));
+        ui_text_input(ui, &mut self.greeting, "Greeting", None);
+        panels::limit_chars(&mut self.title, 80);
+        panels::limit_chars(&mut self.greeting, 160);
+        ui_toggle(ui, &mut self.manual, "Refresh summaries manually");
+        ui_toggle(ui, start_home, "Open Home on startup");
+        ui_menu_separator(ui);
+        ui.horizontal(|ui| {
+            ui.label("Columns");
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui_segmented(
+                    ui,
+                    "columns",
+                    &mut self.columns,
+                    &[(1, "1"), (2, "2"), (3, "3")],
+                )
+            });
+        });
+        ui.label("Rows per list");
+        ui_slider_usize(ui, &mut self.rows, 2..=12, "");
+        ui_menu_section(ui, "Widgets");
         ui.horizontal_wrapped(|ui| {
             for k in ALL {
-                if ui
-                    .selectable_label(self.order.contains(&k), format!("{k:?}"))
-                    .clicked()
-                {
+                if ui_chip_button(ui, k.label(), self.order.contains(&k)).clicked() {
                     if self.order.contains(&k) {
                         self.order.retain(|v| *v != k)
                     } else {
@@ -125,7 +168,8 @@ impl Dashboard {
                 }
             }
         });
-        if ui.button("Reset Home").clicked() {
+        ui_menu_separator(ui);
+        if ui_button(ui, "Reset Home", ButtonVariant::Ghost).clicked() {
             *self = Self::default();
         }
     }
@@ -259,164 +303,335 @@ impl App {
         self.platform
             .insights
             .update(&self.g, ui.ctx(), self.ws.dashboard.manual);
-        let pad = if ui.available_width() > 650. { 24 } else { 12 };
+        let pad = if ui.available_width() > 650. { 24 } else { 14 };
         egui_frame(tokens().bg, pad).show(ui, |ui| {
             self.backdrop(ui);
             ScrollArea::vertical().id_salt("home").show(ui, |ui| {
-                if self.extension_home(ui) {
-                    return;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    page_mark(ui, Icon::Layers);
-                    ui.label(
-                        RichText::new(&self.ws.dashboard.title)
-                            .font(semibold(25.))
-                            .color(tokens().text),
-                    );
-                    if self.ws.dashboard.manual && ui.button("Refresh").clicked() {
-                        self.platform.insights = Default::default();
-                        ui.ctx().request_repaint();
-                    }
-                    ui.menu_button("Customize", |ui| {
-                        ui.set_max_width(280.);
-                        self.ws.dashboard.edit(ui);
-                        ui.checkbox(&mut self.ws.start_home, "Open Home on startup");
-                    });
-                });
-                if !self.ws.dashboard.greeting.is_empty() {
-                    ui.label(&self.ws.dashboard.greeting);
-                } else if self.enabled(Contribution::Welcome) {
-                    ui.label(self.welcome());
-                }
-                if self.enabled(Contribution::Statistics) {
-                    ui.add_space(5.);
-                    ui.colored_label(
-                        tokens().secondary,
-                        format!(
-                            "{} notes    /    {} links    /    {} unresolved",
-                            self.g.notes, self.g.links, self.g.missing
-                        ),
-                    );
-                }
-                let slots = [
-                    extensions::Slot::Dashboard,
-                    extensions::Slot::Analytics,
-                    extensions::Slot::Panel,
-                    extensions::Slot::Workspace,
-                    extensions::Slot::Export,
-                ];
-                if self.has_contributions(&slots) {
-                    ui.add_space(6.);
-                    ui.horizontal_wrapped(|ui| {
-                        for slot in slots {
-                            self.contributions_ui(ui, slot);
-                        }
-                    });
-                }
-                if self.g.notes == 0 {
-                    self.empty_vault(ui);
-                }
-                ui.add_space(14.);
-                if self.ws.dashboard.order.is_empty() {
-                    ui.weak("Choose Customize to add widgets.");
-                }
-                let order = self.ws.dashboard.order.clone();
-                let cols = self
-                    .ws
-                    .dashboard
-                    .columns
-                    .min((ui.available_width() / 258.).max(1.) as usize);
-                for chunk in order.chunks(cols) {
-                    ui.columns(cols, |columns| {
-                        for (&kind, ui) in chunk.iter().zip(columns) {
-                            ui.push_id(kind as u8, |ui| {
-                                let tile = surface(tokens().panel, 14).show(ui, |ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.horizontal(|ui| {
-                                        glyph(
-                                            ui,
-                                            match kind {
-                                                Recent => Icon::History,
-                                                Favorites => Icon::Bookmark,
-                                                Modified => Icon::Clock,
-                                                Actions => Icon::Play,
-                                                Connected => Icon::Graph,
-                                                Searches => Icon::Search,
-                                                Folders => Icon::Folder,
-                                                Orphans | Unresolved => Icon::Layers,
-                                            },
-                                            tokens().lavender,
-                                        );
-                                        let handle = ui.add(
-                                            Label::new(
-                                                RichText::new(format!("{kind:?}"))
-                                                    .font(semibold(15.))
-                                                    .color(tokens().text),
-                                            )
-                                            .sense(Sense::drag()),
-                                        );
-                                        handle.dnd_set_drag_payload(Tile(kind));
-                                        handle
-                                            .context_menu(|ui| self.ws.dashboard.options(ui, kind));
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                icon_menu(ui, Icon::More, "Widget options", |ui| {
-                                                    self.ws.dashboard.options(ui, kind)
-                                                });
-                                            },
-                                        );
-                                    });
-                                    ui.separator();
-                                    self.widget(ui, kind);
-                                });
-                                if let Some(from) = tile.response.dnd_release_payload::<Tile>() {
-                                    let widgets = &mut self.ws.dashboard.order;
-                                    if let (Some(src), Some(dst)) = (
-                                        widgets.iter().position(|&k| k == from.0),
-                                        widgets.iter().position(|&k| k == kind),
-                                    ) {
-                                        widgets.swap(src, dst)
-                                    }
+                eframe::egui::Frame::NONE
+                    .inner_margin(Margin {
+                        right: SPACE_MD as i8,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        panels::workspace_column(ui, 1120., Id::new("home-view"), |ui| {
+                            if self.extension_home(ui) {
+                                return;
+                            }
+                            let title = self.ws.dashboard.title.clone();
+                            let greeting = if !self.ws.dashboard.greeting.is_empty() {
+                                Some(self.ws.dashboard.greeting.clone())
+                            } else {
+                                self.enabled(Contribution::Welcome)
+                                    .then(|| self.welcome().to_owned())
+                            };
+                            ui_page_header(ui, Icon::Layers, &title, greeting.as_deref(), |ui| {
+                                ui_menu_button_open_close(
+                                    ui,
+                                    Some(Icon::Settings),
+                                    "Customize",
+                                    ButtonVariant::Secondary,
+                                    PopupCloseBehavior::CloseOnClickOutside,
+                                    |ui| {
+                                        self.ws.layout.dashboard.edit(ui, &mut self.ws.start_home);
+                                    },
+                                );
+                                if self.ws.dashboard.manual
+                                    && ui_button(ui, "Refresh", ButtonVariant::Secondary).clicked()
+                                {
+                                    self.platform.insights = Default::default();
+                                    ui.ctx().request_repaint();
                                 }
                             });
-                        }
+                            if self.enabled(Contribution::Statistics) {
+                                let t = tokens();
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::splat(SPACE_LG);
+
+                                    let stats = [
+                                        (
+                                            Icon::Book,
+                                            format!("{} notes", self.g.notes),
+                                            "Library",
+                                            t.lavender,
+                                            View::Library,
+                                        ),
+                                        (
+                                            Icon::Link,
+                                            format!("{} links", self.g.links),
+                                            "Network",
+                                            t.info,
+                                            View::Graph,
+                                        ),
+                                        (
+                                            Icon::Warning,
+                                            format!("{} unresolved", self.g.missing),
+                                            "References",
+                                            if self.g.missing > 0 {
+                                                t.warning
+                                            } else {
+                                                t.muted
+                                            },
+                                            View::Database,
+                                        ),
+                                    ];
+                                    let fits = stats.iter().all(|(_, value, _, _, _)| {
+                                        let w = ui
+                                            .painter()
+                                            .layout_no_wrap(value.clone(), semibold(22.), t.text)
+                                            .size()
+                                            .x;
+                                        (w + 84.) * 3. + 2. * SPACE_LG <= ui.available_width()
+                                    });
+                                    let cols = if fits { 3 } else { 1 };
+                                    for row in stats.chunks(cols) {
+                                        ui.columns(cols, |columns| {
+                                            for (ui, (icon, value, label, color, view)) in
+                                                columns.iter_mut().zip(row)
+                                            {
+                                                if ui_stat_card(
+                                                    ui, *icon, value, label, *color, true,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.show_view(*view);
+                                                    if *view == View::Database {
+                                                        self.reset_filters();
+                                                        self.ws.db.category = 7;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                            let slots = [
+                                extensions::Slot::Dashboard,
+                                extensions::Slot::Analytics,
+                                extensions::Slot::Panel,
+                                extensions::Slot::Workspace,
+                                extensions::Slot::Export,
+                            ];
+                            if self.has_contributions(&slots) {
+                                ui.add_space(6.);
+                                ui.horizontal_wrapped(|ui| {
+                                    for slot in slots {
+                                        self.contributions_ui(ui, slot);
+                                    }
+                                });
+                            }
+                            if self.g.notes == 0 {
+                                self.empty_vault(ui);
+                            }
+                            ui.spacing_mut().item_spacing = Vec2::splat(SPACE_LG);
+                            ui.add_space(SPACE_SM);
+                            if self.ws.dashboard.order.is_empty() {
+                                ui.weak("Choose Customize to add widgets.");
+                            }
+                            let order = self.ws.dashboard.order.clone();
+                            let cols = self
+                                .ws
+                                .dashboard
+                                .columns
+                                .min((ui.available_width() / 258.).max(1.) as usize);
+                            for chunk in order.chunks(cols) {
+                                let widgets: Vec<_> = chunk
+                                    .iter()
+                                    .map(|&kind| (kind, self.widget_notes(kind)))
+                                    .collect();
+                                let rows = widgets
+                                    .iter()
+                                    .map(|(kind, ids)| match kind {
+                                        Folders => self
+                                            .ws
+                                            .bookmarks
+                                            .iter()
+                                            .filter(|b| !b.folder.is_empty())
+                                            .take(self.ws.dashboard.limit(*kind))
+                                            .count(),
+                                        Searches => self
+                                            .ws
+                                            .saved_queries
+                                            .len()
+                                            .min(self.ws.dashboard.limit(*kind)),
+                                        Actions => 6 + usize::from(self.available(Action::Random)),
+                                        _ => ids.len(),
+                                    })
+                                    .max()
+                                    .unwrap_or_default();
+                                ui.columns(cols, |columns| {
+                                    for ((kind, ids), ui) in widgets.into_iter().zip(columns) {
+                                        ui.push_id(kind as u8, |ui| {
+                                            let tile = ui_card(ui, 14., |ui| {
+                                                ui.spacing_mut().item_spacing =
+                                                    vec2(SPACE_SM, SPACE_XS);
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let (chip, _) = ui.allocate_exact_size(
+                                                        Vec2::splat(24.),
+                                                        Sense::hover(),
+                                                    );
+                                                    paint_squircle_filled(
+                                                        ui.painter(),
+                                                        chip,
+                                                        radius_sm(),
+                                                        tokens().purple_bg,
+                                                    );
+                                                    draw_icon(
+                                                        ui,
+                                                        chip.center(),
+                                                        match kind {
+                                                            Recent => Icon::History,
+                                                            Favorites => Icon::Bookmark,
+                                                            Modified => Icon::Clock,
+                                                            Actions => Icon::Play,
+                                                            Connected => Icon::Graph,
+                                                            Searches => Icon::Search,
+                                                            Folders => Icon::Folder,
+                                                            Orphans | Unresolved => Icon::Layers,
+                                                        },
+                                                        tokens().lavender,
+                                                    );
+                                                    let handle = ui.add(
+                                                        Label::new(
+                                                            RichText::new(kind.label())
+                                                                .font(semibold(15.))
+                                                                .color(tokens().text),
+                                                        )
+                                                        .sense(Sense::drag()),
+                                                    );
+                                                    let handle =
+                                                        handle.on_hover_cursor(CursorIcon::Grab);
+                                                    handle.dnd_set_drag_payload(Tile(kind));
+                                                    studio_context_menu(&handle, 212., |ui| {
+                                                        self.ws.dashboard.options(ui, kind)
+                                                    });
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            icon_menu(
+                                                                ui,
+                                                                Icon::More,
+                                                                "Widget options",
+                                                                |ui| {
+                                                                    self.ws
+                                                                        .dashboard
+                                                                        .options(ui, kind)
+                                                                },
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui_menu_separator(ui);
+                                                let height = (rows as f32 * (ROW + SPACE_XS)
+                                                    - SPACE_XS)
+                                                    .max(148. - 2. * SPACE_LG - 41.);
+                                                ui.allocate_ui(
+                                                    vec2(ui.available_width(), height),
+                                                    |ui| {
+                                                        ui.set_min_height(height);
+                                                        self.widget(ui, kind, ids);
+                                                    },
+                                                );
+                                            });
+                                            let hover = ink(
+                                                ui,
+                                                tile.response.id.with("border"),
+                                                tile.response.contains_pointer(),
+                                                if tokens().motion_hover_glow {
+                                                    HOVER_TIME
+                                                } else {
+                                                    0.
+                                                },
+                                            );
+                                            if hover > 0. {
+                                                paint_squircle_stroke(
+                                                    ui.painter(),
+                                                    tile.response.rect,
+                                                    radius_lg(),
+                                                    Stroke::new(
+                                                        1_f32,
+                                                        tokens().strong.gamma_multiply(hover),
+                                                    ),
+                                                );
+                                            }
+                                            if let Some(from) =
+                                                tile.response.dnd_release_payload::<Tile>()
+                                            {
+                                                let widgets = &mut self.ws.dashboard.order;
+                                                if let (Some(src), Some(dst)) = (
+                                                    widgets.iter().position(|&k| k == from.0),
+                                                    widgets.iter().position(|&k| k == kind),
+                                                ) {
+                                                    widgets.swap(src, dst)
+                                                }
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+                        });
                     });
-                    ui.add_space(6.);
-                }
             });
         });
     }
-    fn widget(&mut self, ui: &mut Ui, k: Widget) {
-        let count = self
-            .ws
-            .dashboard
-            .sizes
-            .iter()
-            .find(|(widget, _)| *widget == k)
-            .map_or(self.ws.dashboard.rows, |v| v.1);
+    fn widget_notes(&self, k: Widget) -> Vec<usize> {
         let data = &self.platform.insights.summary;
-        let ids: Vec<usize> = match k {
+        let limit = self.ws.dashboard.limit(k);
+        let notes = match k {
+            Recent if self.enabled(Contribution::Recent) => {
+                return self
+                    .ws
+                    .recent
+                    .iter()
+                    .filter_map(|p| self.g.path_id(p))
+                    .take(limit)
+                    .collect()
+            }
+            Favorites => {
+                return self
+                    .ws
+                    .bookmarks
+                    .iter()
+                    .filter(|b| b.page.view == View::Note)
+                    .filter_map(|b| self.g.path_id(&b.page.path))
+                    .take(limit)
+                    .collect()
+            }
+            Modified => &data.modified,
+            Orphans => &data.orphans,
+            Connected => &data.connected,
+            Unresolved => &data.unresolved,
+            _ => return Vec::new(),
+        };
+        notes.iter().copied().take(limit).collect()
+    }
+
+    fn widget(&mut self, ui: &mut Ui, k: Widget, ids: Vec<usize>) {
+        let count = self.ws.dashboard.limit(k);
+        let empty = |ui: &mut Ui, hint: &str| {
+            let rect = ui.available_rect_before_wrap();
+            let text = ui.painter().layout(
+                hint.into(),
+                medium(12.5),
+                tokens().muted,
+                rect.width().max(1.),
+            );
+            let center = rect.center() + vec2(0., 10.);
+            draw_scaled(
+                ui,
+                center - vec2(0., text.size().y * 0.5 + 12.),
+                Icon::Info,
+                tokens().muted,
+                0.85,
+            );
+            ui.painter()
+                .galley(center - text.size() * 0.5, text, tokens().muted);
+        };
+        match k {
             Recent if !self.enabled(Contribution::Recent) => {
-                ui.label("Enable Recent Activity in Extensions.");
+                empty(ui, "Enable Recent Activity in Extensions.");
                 return;
             }
-            Recent => self
-                .ws
-                .recent
-                .iter()
-                .filter_map(|p| self.g.path_id(p))
-                .take(count)
-                .collect(),
-            Favorites => self
-                .ws
-                .bookmarks
-                .iter()
-                .filter(|b| b.page.view == View::Note)
-                .filter_map(|b| self.g.path_id(&b.page.path))
-                .take(count)
-                .collect(),
-            Modified => data.modified.clone(),
             Folders => {
                 let mut choice = None;
                 for b in self
@@ -426,7 +641,7 @@ impl App {
                     .filter(|b| !b.folder.is_empty())
                     .take(count)
                 {
-                    if ui.button(&b.folder).clicked() {
+                    if nav_row(ui, Icon::Folder, &b.folder, "", false, ROW).clicked() {
                         choice = Some(b.folder.clone());
                     }
                 }
@@ -436,23 +651,20 @@ impl App {
                     self.ws.section = 0;
                 }
                 if !self.ws.bookmarks.iter().any(|b| !b.folder.is_empty()) {
-                    ui.weak("Bookmark a folder in Library.");
+                    empty(ui, "Bookmark a folder in Library.");
                 }
                 return;
             }
-            Orphans => data.orphans.clone(),
-            Connected => data.connected.clone(),
-            Unresolved => data.unresolved.clone(),
             Searches => {
                 if self.ws.saved_queries.is_empty() {
-                    ui.label("Save a query in Search to see it here.");
+                    empty(ui, "Save a query in Search to see it here.");
                 }
                 let selected = self
                     .ws
                     .saved_queries
                     .iter()
                     .take(count)
-                    .find(|q| ui.button(q.as_str()).clicked())
+                    .find(|q| nav_row(ui, Icon::Search, q, "", false, ROW).clicked())
                     .cloned();
                 if let Some(q) = selected {
                     self.restore_query(q, true);
@@ -463,62 +675,141 @@ impl App {
             Actions => {
                 let random = self.available(Action::Random);
                 for (name, action, icon) in [
+                    ("Today's note", Action::Today, Icon::Clock),
+                    ("New note", Action::NewNote, Icon::Plus),
                     ("Open note", Action::Open, Icon::File),
-                    ("Find in vault", Action::Search, Icon::Search),
+                    ("Find in space", Action::Search, Icon::Search),
                     ("Recent notes", Action::Recent, Icon::History),
-                    ("Explore graph", Action::Global, Icon::Graph),
+                    ("Explore network", Action::Global, Icon::Graph),
                     ("Random note", Action::Random, Icon::Fit),
                 ] {
-                    if (action != Action::Random || random)
-                        && nav_row(ui, icon, name, "", false, 28.).clicked()
+                    if action == Action::Random && !random {
+                        continue;
+                    }
+                    let (rect, row) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
+                    row_fill(ui, &row, false);
+                    draw_icon(
+                        ui,
+                        rect.left_center() + vec2(16., 0.),
+                        icon,
+                        tokens().secondary,
+                    );
+                    let mut label = rect.with_min_x(rect.left() + 34.);
+                    let key = self.ws.keys.binding(action);
+                    if !key.is_empty()
+                        && ui
+                            .painter()
+                            .layout_no_wrap(key.into(), medium(11.5), tokens().secondary)
+                            .size()
+                            .x
+                            + 130.
+                            < rect.width()
+                    {
+                        let mut hint = ui.new_child(
+                            UiBuilder::new()
+                                .max_rect(row.rect.shrink2(vec2(6., 0.)))
+                                .layout(Layout::right_to_left(Align::Center)),
+                        );
+                        ui_keycap(&mut hint, key);
+                        label.max.x = hint.min_rect().left() - SPACE_SM;
+                    }
+                    ellipsis(ui, label, name, medium(13.), tokens().secondary, Align::Min);
+                    row.widget_info(|| {
+                        WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), name)
+                    });
+                    if row
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(name)
+                        .clicked()
                     {
                         self.execute(action, ui.ctx())
                     }
                 }
                 return;
             }
-        };
-        if ids.is_empty() {
-            ui.weak(if self.platform.insights.job.is_some() {
-                "Updating…"
-            } else {
-                match k {
-                    Recent => "Open a note to see it here.",
-                    Favorites => "Bookmark a note to keep it here.",
-                    _ => "Nothing here yet.",
-                }
-            });
+            _ => {}
         }
-        for i in ids.into_iter().take(count) {
+        if ids.is_empty() {
+            empty(
+                ui,
+                if self.platform.insights.job.is_some() {
+                    "Updating…"
+                } else {
+                    match k {
+                        Recent => "Open a note to see it here.",
+                        Favorites => "Bookmark a note to keep it here.",
+                        _ => "Nothing here yet.",
+                    }
+                },
+            );
+        }
+        for i in ids {
             let node = &self.g.nodes[i];
-            if k == Unresolved {
-                ui.label(&node.title);
-                continue;
-            }
-            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::click());
+            let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::click());
             row_fill(ui, &r, false);
-            let center = rect.left_center() + vec2(13., 0.);
-            ui.painter()
-                .circle_filled(center, 10., node.color().gamma_multiply(0.15));
-            draw_scaled(ui, center, Icon::File, node.color(), 0.72);
-            let mut text = rect.with_min_x(rect.left() + 26.);
+            let center = rect.left_center() + vec2(16., 0.);
+            let color = if k == Unresolved {
+                tokens().warning
+            } else {
+                node.color()
+            };
+            paint_squircle_filled(
+                ui.painter(),
+                Rect::from_center_size(center, Vec2::splat(22.)),
+                radius_xs(),
+                color.gamma_multiply(0.15),
+            );
+            draw_scaled(
+                ui,
+                center,
+                if k == Unresolved {
+                    Icon::Link
+                } else {
+                    Icon::File
+                },
+                color,
+                0.76,
+            );
+            let mut text = rect.with_min_x(rect.left() + 34.);
             if k == Connected {
-                ui.painter().text(
-                    rect.right_center() - vec2(6., 0.),
-                    Align2::RIGHT_CENTER,
-                    format!("{} links", node.degree()),
-                    FontId::proportional(12.),
-                    tokens().muted,
+                let mut pill = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(rect.shrink2(vec2(6., 0.)))
+                        .layout(Layout::right_to_left(Align::Center)),
                 );
-                text.max.x -= 88.;
+                badge(
+                    &mut pill,
+                    &format!("{} links", node.degree()),
+                    tokens().lavender,
+                );
+                text.max.x = pill.min_rect().left() - SPACE_XS;
+            } else if let Some((folder, _)) =
+                node.path.rsplit_once('/').filter(|_| rect.width() > 250.)
+            {
+                let path = rect.with_min_x(rect.right() - (rect.width() * 0.32).min(152.));
+                text.max.x = path.left();
+                ellipsis(
+                    ui,
+                    path.shrink2(vec2(4., 0.)),
+                    folder,
+                    medium(12.),
+                    tokens().muted,
+                    Align::Max,
+                );
             }
-            search::draw(ui, text, 5., &node.title, tokens().text, 13., 1);
+            search::draw(ui, text, 8., &node.title, tokens().text, 13.5, 1);
             r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), &node.title));
             if r.on_hover_cursor(CursorIcon::PointingHand)
                 .on_hover_text(&node.path)
                 .clicked()
             {
-                self.open_note(i, None, commands::open_mode(ui.ctx()));
+                if k == Unresolved {
+                    self.show_graph(false);
+                    self.jump(i, None);
+                } else {
+                    self.open_note(i, None, commands::open_mode(ui.ctx()));
+                }
                 break;
             }
         }

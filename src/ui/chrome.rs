@@ -32,13 +32,131 @@ pub(super) fn caption_rect(ctx: &Context) -> Option<Rect> {
         return None;
     }
     let r = ctx.content_rect();
-    let gap = f32::from(GAP);
     let size = vec2(BUTTON.x * 3., BUTTON.y);
-    // Matches the tab strip's inner rect: the pane margin plus its 8 × 5 inset.
+    // Panes meet the window's top and right edges; this matches the tab strip's 8 × 5 inset.
     Some(Rect::from_min_size(
-        pos2(r.right() - gap - 8. - size.x, r.top() + gap + 5.),
+        pos2(r.right() - 8. - size.x, r.top() + 5.),
         size,
     ))
+}
+
+/// Which sides of `rect` lie on the window edge, as `[left, top, right, bottom]`.
+fn flush_sides(ctx: &Context, rect: Rect) -> [bool; 4] {
+    let w = ctx.content_rect();
+    [
+        rect.left() <= w.left() + 0.5,
+        rect.top() <= w.top() + 0.5,
+        rect.right() >= w.right() - 0.5,
+        rect.bottom() >= w.bottom() - 0.5,
+    ]
+}
+
+/// The gap around a pane filling `area`: none on sides that meet the window edge, so
+/// no strip of window background outlines the app, and [`GAP`] between panes.
+pub(super) fn pane_margin(ctx: &Context, area: Rect) -> Margin {
+    let [left, top, right, bottom] = flush_sides(ctx, area).map(|f| if f { 0 } else { GAP });
+    Margin {
+        left,
+        right,
+        top,
+        bottom,
+    }
+}
+
+/// Corner radius of the window's squircle; none when it fills the screen.
+fn window_radius(ctx: &Context) -> f32 {
+    let (maximized, fullscreen) = window_state(ctx);
+    if ctx.viewport_id() != ViewportId::ROOT || maximized || fullscreen {
+        0.
+    } else {
+        radius_lg()
+    }
+}
+
+/// `[nw, ne, se, sw]` fill radii for a pane at `rect`: the window's squircle at window
+/// corners, square along the window's edges, and `radius` between panes.
+pub(super) fn pane_radii(ctx: &Context, rect: Rect, radius: f32) -> [f32; 4] {
+    let [l, t, r, b] = flush_sides(ctx, rect);
+    let window = window_radius(ctx);
+    [(l, t), (t, r), (r, b), (b, l)].map(|sides| match sides {
+        (true, true) => window,
+        (false, false) => radius,
+        _ => 0.,
+    })
+}
+
+/// A pane's fill, shaped to the window where it meets the window's edges.
+pub(super) fn pane_fill(ctx: &Context, rect: Rect, radius: f32, fill: Color32) -> Shape {
+    squircle::shape(rect, pane_radii(ctx, rect, radius), fill, Stroke::NONE)
+}
+
+/// A pane's hairline. It reaches past the window's edges so only the sides facing
+/// other panes show: the window's own outline runs along the edges.
+pub(super) fn pane_stroke(ctx: &Context, rect: Rect, radius: f32, stroke: Stroke) -> Shape {
+    let [l, t, r, b] = flush_sides(ctx, rect);
+    let out = |flush: bool| if flush { 1. } else { 0. };
+    let rect = Rect::from_min_max(
+        rect.min - vec2(out(l), out(t)),
+        rect.max + vec2(out(r), out(b)),
+    );
+    let radii = [(l, t), (t, r), (r, b), (b, l)].map(|(a, b)| if a || b { 0. } else { radius });
+    squircle::shape(rect, radii, Color32::TRANSPARENT, stroke)
+}
+
+/// Paints the window's ground as a squircle. Windows only rounds corners as circles,
+/// so the window is transparent and its corners are drawn here.
+pub(super) fn ground(ctx: &Context) {
+    ctx.layer_painter(LayerId::background())
+        .add(squircle::shape(
+            ctx.content_rect(),
+            [window_radius(ctx); 4],
+            tokens().window,
+            Stroke::NONE,
+        ));
+}
+
+/// Draws the window's outline over everything, along the ground's squircle.
+pub(super) fn outline(ctx: &Context) {
+    if ctx.viewport_id() != ViewportId::ROOT || window_state(ctx) != (false, false) {
+        return;
+    }
+    ctx.layer_painter(LayerId::new(Order::Foreground, Id::new("window-outline")))
+        .add(squircle::shape(
+            ctx.content_rect(),
+            [window_radius(ctx); 4],
+            Color32::TRANSPARENT,
+            Stroke::new(1_f32, tokens().strong),
+        ));
+}
+
+/// Shows the central pane, flush with the window edges it meets.
+pub(super) fn main_pane(ctx: &Context, add: impl FnOnce(&mut Ui)) {
+    let area = ctx.available_rect();
+    let margin = pane_margin(ctx, area);
+    let pane = area - margin;
+    let [left, top, right, bottom] = flush_sides(ctx, pane).map(|f| i8::from(!f));
+    CentralPanel::default()
+        .frame(
+            eframe::egui::Frame::NONE
+                .outer_margin(margin)
+                .inner_margin(Margin {
+                    left,
+                    right,
+                    top,
+                    bottom,
+                }),
+        )
+        .show(ctx, |ui| {
+            ui.painter()
+                .add(pane_fill(ctx, pane, radius_lg(), tokens().bg));
+            add(ui);
+            ui.painter().add(pane_stroke(
+                ctx,
+                pane,
+                radius_lg(),
+                Stroke::new(1_f32, tokens().border),
+            ));
+        });
 }
 
 fn overlaps_caption(ctx: &Context, row: Rect) -> Option<Rect> {
@@ -52,16 +170,19 @@ pub(super) fn reserve(ui: &Ui) -> f32 {
     overlaps_caption(ui.ctx(), row).map_or(0., |c| row.right() - c.left() + 6.)
 }
 
+/// Empty chrome is a pointer target, not a keyboard command.
+pub(super) fn drag_sense() -> Sense {
+    Sense::click_and_drag() - Sense::focusable_noninteractive()
+}
+
 /// Adds a window drag strip above content whose top-right corner sits under the caption buttons.
 pub(super) fn clear_caption(ui: &mut Ui) {
     let row = ui.available_rect_before_wrap();
     let Some(c) = overlaps_caption(ui.ctx(), row) else {
         return;
     };
-    let (_, r) = ui.allocate_exact_size(
-        vec2(row.width(), c.bottom() - row.top() + 4.),
-        Sense::click_and_drag(),
-    );
+    let (_, r) =
+        ui.allocate_exact_size(vec2(row.width(), c.bottom() - row.top() + 4.), drag_sense());
     drag_window(ui.ctx(), &r);
 }
 
@@ -80,11 +201,7 @@ pub(super) fn drag_window(ctx: &Context, r: &Response) {
 
 /// Makes `rect` a window drag zone. Widgets added after it still take the pointer first.
 pub(super) fn drag_zone(ui: &mut Ui, rect: Rect, salt: &str) {
-    let r = ui.interact(
-        rect,
-        ui.id().with(("window-drag", salt)),
-        Sense::click_and_drag(),
-    );
+    let r = ui.interact(rect, ui.id().with(("window-drag", salt)), drag_sense());
     drag_window(ui.ctx(), &r);
 }
 
@@ -97,6 +214,7 @@ pub(super) fn caption(ctx: &Context) {
     Area::new(Id::new("window-caption"))
         .order(Order::Middle)
         .fixed_pos(rect.min)
+        .sense(Sense::click() - Sense::focusable_noninteractive())
         .show(ctx, |ui| {
             ui.spacing_mut().item_spacing = Vec2::ZERO;
             ui.horizontal(|ui| {
@@ -123,24 +241,57 @@ fn button(ui: &mut Ui, kind: Caption, maximized: bool) -> Response {
         Caption::Close => "Close",
     };
     r.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), tip));
+    let t = tokens();
     let close = matches!(kind, Caption::Close);
-    let hot = r.hovered() || r.has_focus();
-    let fill = match (close, hot, r.is_pointer_button_down_on()) {
-        (true, true, _) => Some(CLOSE_RED),
-        (false, true, true) => Some(tokens().pressed),
-        (false, true, false) => Some(tokens().hover),
-        (_, false, _) => None,
+    let hot = r.enabled() && r.hovered();
+    let down = hot && r.is_pointer_button_down_on();
+    let idle = if ui.input(|i| i.focused) {
+        t.secondary
+    } else {
+        t.muted
     };
     let p = ui.painter();
-    if let Some(fill) = fill {
-        p.rect_filled(rect, tokens().radius.min(8), fill);
-    }
-    let ink = match (close, hot) {
-        (true, true) => Color32::WHITE,
-        (false, true) => tokens().text,
-        (_, false) => tokens().secondary,
+    let glyph = if close && hot {
+        let fill = if down {
+            CLOSE_RED.lerp_to_gamma(Color32::BLACK, 0.14)
+        } else {
+            CLOSE_RED
+        };
+        paint_squircle_filled(p, rect, radius_sm(), fill);
+        Color32::WHITE
+    } else if close {
+        idle
+    } else {
+        let amount = ink(
+            ui,
+            r.id.with("caption-hover"),
+            hot,
+            if t.motion_hover_glow { HOVER_TIME } else { 0. },
+        );
+        if down {
+            paint_squircle_filled(p, rect, radius_sm(), t.pressed);
+            t.text
+        } else {
+            if amount > 0. {
+                paint_squircle_filled(p, rect, radius_sm(), t.hover.gamma_multiply(amount));
+            }
+            idle.lerp_to_gamma(t.text, amount)
+        }
     };
-    let s = Stroke::new(1.2_f32, ink);
+    if r.has_focus() {
+        let ring = if close && hot {
+            Color32::WHITE
+        } else {
+            t.accent
+        };
+        paint_squircle_stroke(
+            p,
+            rect.shrink(2.),
+            (radius_sm() - 2.).max(0.),
+            Stroke::new(2.0_f32, ring),
+        );
+    }
+    let s = Stroke::new(1.2_f32, glyph);
     let c = rect.center().round_to_pixel_center(p.pixels_per_point());
     match kind {
         Caption::Minimize => {
@@ -247,12 +398,14 @@ fn edge(r: Rect, p: Pos2) -> Option<ResizeDirection> {
     })
 }
 
-/// Asks Windows 11 to round the undecorated window's corners like a framed one.
+/// Stops Windows 11 from rounding the window's corners as circles and drawing its
+/// border: the transparent window draws its own squircle corners and outline.
 #[cfg(windows)]
-pub fn round_corners(cc: &eframe::CreationContext<'_>) {
+pub fn square_system_frame(cc: &eframe::CreationContext<'_>) {
     use wgpu::rwh::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_COLOR_NONE,
+        DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND,
     };
     let Ok(handle) = cc.window_handle() else {
         return;
@@ -260,19 +413,26 @@ pub fn round_corners(cc: &eframe::CreationContext<'_>) {
     let RawWindowHandle::Win32(handle) = handle.as_raw() else {
         return;
     };
-    let preference = DWMWCP_ROUND;
-    // SAFETY: `hwnd` names the live top-level window eframe just created, and the
-    // pointer and size describe one `DWM_WINDOW_CORNER_PREFERENCE` on this frame.
-    let status = unsafe {
-        DwmSetWindowAttribute(
-            handle.hwnd.get() as _,
+    let hwnd = handle.hwnd.get() as _;
+    let preference = DWMWCP_DONOTROUND;
+    let border = DWMWA_COLOR_NONE;
+    // SAFETY: `hwnd` names the live top-level window eframe just created, and each
+    // pointer and size describe one value of the attribute's type on this frame.
+    // Windows 10 has neither attribute and rejects both, which leaves it as it is.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
             DWMWA_WINDOW_CORNER_PREFERENCE as u32,
             (&raw const preference).cast(),
             size_of_val(&preference) as u32,
-        )
-    };
-    // Windows 10 has no rounded corners and rejects the attribute; square corners are fine.
-    let _ = status;
+        );
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_BORDER_COLOR as u32,
+            (&raw const border).cast(),
+            size_of_val(&border) as u32,
+        );
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +440,13 @@ mod tests {
     use super::*;
 
     const WINDOW: Rect = Rect::from_min_max(pos2(0., 0.), pos2(800., 600.));
+
+    #[test]
+    fn title_drag_surfaces_keep_pointer_gestures_without_a_tab_stop() {
+        let sense = drag_sense();
+        assert!(sense.senses_click() && sense.senses_drag());
+        assert!(!sense.is_focusable());
+    }
 
     #[test]
     fn edges_and_corners_map_to_resize_directions() {

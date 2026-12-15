@@ -3,22 +3,123 @@ use super::*;
 pub(super) struct Palette {
     mode: u8,
     previous_focus: Option<Id>,
+    /// Set when this frame dismissed the palette.
+    dismissed: bool,
+    /// Focus restored on dismissal, applied again on the following frame.
+    refocus: Option<Id>,
     replace: bool,
     q: String,
     row: usize,
     focus: bool,
     workspace: String,
     rows: Vec<(i32, usize)>,
+    jumps: Option<std::collections::BTreeMap<usize, usize>>,
     snapshot: std::sync::Weak<Graph>,
     ranked_query: String,
     ranked_mode: u8,
     recent: Vec<String>,
+    pub(super) spaces: catalog::Picker,
 }
 impl Palette {
     pub(super) fn is_open(&self) -> bool {
         self.mode != 0
     }
 }
+
+enum QuickMiss {
+    Search(String),
+    Create(String),
+}
+
+fn quick_literal(text: &str) -> String {
+    if !text.contains('\\') {
+        return format!("content:\"{}\"", text.replace('"', "\\\""));
+    }
+    let pattern = text
+        .split('/')
+        .map(regex::escape)
+        .collect::<Vec<_>>()
+        .join(r"\/");
+    format!("content:/{pattern}/")
+}
+
+fn quick_name(text: &str) -> Option<String> {
+    if text.trim().is_empty() || text.ends_with(['.', ' ']) || text.contains('#') {
+        return None;
+    }
+    let mut path = text.replace('\\', "/");
+    if !path.to_ascii_lowercase().ends_with(".md") {
+        path.push_str(".md");
+    }
+    storage::validate(&path).ok()?;
+    Some(path)
+}
+
+fn exact_note(path: &str, key: &str) -> bool {
+    let leaf = path.rsplit('/').next().unwrap_or(path);
+    [path, leaf]
+        .into_iter()
+        .any(|s| s == key || s.strip_suffix(".md") == Some(key))
+}
+
+// None uses ordinary fuzzy search. Some(empty) means a real note was addressed,
+// but that location does not exist; never fall back to opening a wrong note.
+fn quick_jumps(
+    graph: &Graph,
+    current: &Place,
+    raw: &str,
+) -> Option<std::collections::BTreeMap<usize, usize>> {
+    enum Address<'a> {
+        Section(&'a str),
+        Line(Option<usize>),
+    }
+    let (name, address) = if let Some((name, part)) = raw.split_once('#') {
+        (name, Address::Section(part.trim()))
+    } else {
+        let (name, number) = raw.rsplit_once(':')?;
+        if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        (
+            name,
+            Address::Line(number.parse::<usize>().ok().and_then(|n| n.checked_sub(1))),
+        )
+    };
+    let whole = raw.replace('\\', "/").to_lowercase();
+    let key = name.trim().replace('\\', "/").to_lowercase();
+    let here = if key.is_empty() && current.view == View::Note {
+        graph.path_id(&current.path)
+    } else {
+        None
+    };
+    let mut matched = key.is_empty() && here.is_some();
+    let mut jumps = std::collections::BTreeMap::new();
+    for (i, n) in graph.nodes[..graph.notes].iter().enumerate() {
+        if exact_note(&n.search, &whole) {
+            return None;
+        }
+        if key.is_empty() {
+            if here != Some(i) {
+                continue;
+            }
+        } else if !exact_note(&n.search, &key) {
+            continue;
+        }
+        matched = true;
+        let at = match address {
+            Address::Line(Some(line)) => n.info.lines.get(line).copied(),
+            Address::Section(part) if !part.is_empty() && part != "^" => {
+                reader::section(graph, i, part).map(|range| range.start)
+            }
+            _ => None,
+        };
+        if let Some(pos) = at.filter(|&p| n.info.source.is_char_boundary(p)) {
+            jumps.insert(i, pos);
+        }
+    }
+    matched.then_some(jumps)
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -31,6 +132,7 @@ pub(super) enum Action {
     Connections,
     Open,
     Search,
+    ReplaceVault,
     NewTab,
     CloseTab,
     Reopen,
@@ -83,17 +185,57 @@ pub(super) enum Action {
     Profiles,
     ResetCollection,
     Presentation,
+    Today,
 }
 impl Action {
+    fn icon(self) -> Icon {
+        use Action::*;
+        match self {
+            NewNote | NewTab | Larger => Icon::Plus,
+            EditNote | Source | Extensions => Icon::Code,
+            SplitNote | SplitVertical | MovePane => Icon::Split,
+            SaveNote => Icon::Check,
+            Connections => Icon::Link,
+            Open => Icon::FolderOpen,
+            Search | Find | ReplaceVault | Palette => Icon::Search,
+            CloseTab | ClearScope => Icon::Close,
+            Reopen | Recent => Icon::History,
+            Next | Forward | NextPane | Arrows => Icon::Forward,
+            Back | Previous => Icon::Back,
+            Bookmark | Bookmarks | BookmarkScope => Icon::Bookmark,
+            Global | Local | GraphSettings => Icon::Graph,
+            Settings | Shortcuts => Icon::Settings,
+            SplitHorizontal => Icon::Horizontal,
+            Merge => Icon::Collapse,
+            Sidebar | Inspector => Icon::Inspector,
+            Library => Icon::Library,
+            Database => Icon::Database,
+            Canvas => Icon::Canvas,
+            Random | Rebuild | DefaultSize | ResetCollection => Icon::Refresh,
+            Fit => Icon::Fit,
+            Freeze | DisablePlugins => Icon::Pause,
+            Zen | Themes => Icon::Eye,
+            Layouts | Home | Profiles => Icon::Layers,
+            Fullscreen => Icon::Expand,
+            Duplicate => Icon::Copy,
+            Tags => Icon::Tag,
+            Timer | Today => Icon::Clock,
+            PinTab => Icon::Pin,
+            Smaller => Icon::Minus,
+            Presentation => Icon::Play,
+        }
+    }
     fn description(self) -> &'static str {
         match self {
             Self::NewNote => "Create a local Markdown file",
+            Self::Today => "Open today's note or prepare a dated Markdown file",
             Self::EditNote => "Switch between reading and writing",
             Self::SplitNote => "Write beside the rendered note",
             Self::SaveNote => "Save this Markdown file to disk",
             Self::Connections => "Explore incoming and outgoing links by name",
             Self::Open => "Browse indexed titles, paths and aliases",
-            Self::Search => "Search the visible vault with structured queries",
+            Self::Search => "Search the visible space with structured queries",
+            Self::ReplaceVault => "Preview literal text changes across Markdown notes",
             Self::NewTab => "Add a Library tab in this group",
             Self::CloseTab => "Close the current unpinned tab",
             Self::Reopen => "Restore the most recently closed tab",
@@ -101,7 +243,7 @@ impl Action {
             Self::Previous => "Move backward through open tabs",
             Self::Bookmark => "Save the current location and view",
             Self::Global => "Explore the entire link network",
-            Self::Local => "Explore links around the selected note",
+            Self::Local => "Explore the local map around the selected note",
             Self::Settings => "Manage Viro preferences",
             Self::SplitVertical => "Open another pane to the right",
             Self::SplitHorizontal => "Open another pane below",
@@ -112,12 +254,12 @@ impl Action {
             Self::Database => "Explore records and their metadata",
             Self::Canvas => "Arrange notes on a private board",
             Self::Random => "Pick one indexed Markdown note",
-            Self::Rebuild => "Read the vault again from disk",
-            Self::Fit => "Frame the visible graph",
+            Self::Rebuild => "Read the space again from disk",
+            Self::Fit => "Frame the visible network",
             Self::Freeze => "Pause or resume the force simulation",
             Self::Zen => "Hide navigation and toolbars",
             Self::Find => "Locate text in the current note",
-            Self::Layouts => "Manage saved workspaces and templates",
+            Self::Layouts => "Manage saved layouts and templates",
             Self::Recent => "Choose a recently visited note",
             Self::Fullscreen => "Toggle the native fullscreen window",
             Self::Duplicate => "Open another copy of this view",
@@ -128,7 +270,7 @@ impl Action {
             Self::Tags => "Filter the library by tag",
             Self::Palette => "Find and run a Viro command",
             Self::Timer => "Start a private countdown or cancel it",
-            Self::Home => "Open the workspace dashboard",
+            Self::Home => "Open the space dashboard",
             Self::DisablePlugins => "Enter safe mode and stop local plugins",
             Self::Extensions => "Manage installed and built-in providers",
             Self::Themes => "Choose and customize appearance",
@@ -143,7 +285,7 @@ impl Action {
             Self::BookmarkScope => "Restrict results to bookmarked notes",
             Self::ClearScope => "Remove the bookmark filter",
             Self::Shortcuts => "Record and manage command shortcuts",
-            Self::Profiles => "Open a folder or switch profile",
+            Self::Profiles => "Switch space or profile from the keyboard",
             Self::ResetCollection => "Clear record filters without changing saved views",
             Self::Presentation => "Convert this temporary tab to an ordinary tab",
         }
@@ -168,8 +310,8 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Next tab", "Ctrl+Tab", Action::Next),
     ("Previous tab", "Ctrl+Shift+Tab", Action::Previous),
     ("Bookmark current location", "Ctrl+D", Action::Bookmark),
-    ("Global graph", "Ctrl+G", Action::Global),
-    ("Local graph", "Ctrl+Shift+G", Action::Local),
+    ("Network", "Ctrl+G", Action::Global),
+    ("Map", "Ctrl+Shift+G", Action::Local),
     ("Settings", "Ctrl+,", Action::Settings),
     ("Split vertically", "", Action::SplitVertical),
     ("Split horizontally", "", Action::SplitHorizontal),
@@ -177,21 +319,22 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Toggle sidebar", "", Action::Sidebar),
     ("Toggle inspector", "", Action::Inspector),
     ("Library", "", Action::Library),
-    ("Database", "", Action::Database),
-    ("Canvas", "", Action::Canvas),
+    ("Collections", "", Action::Database),
+    ("Board", "", Action::Canvas),
     ("Open random note", "", Action::Random),
     ("Rebuild index", "", Action::Rebuild),
-    ("Fit graph", "F", Action::Fit),
-    ("Freeze / resume graph", "Space", Action::Freeze),
+    ("Fit network", "F", Action::Fit),
+    ("Freeze / resume network", "Space", Action::Freeze),
     ("Distraction-free reading", "", Action::Zen),
     ("Find in note", "Ctrl+F", Action::Find),
-    ("Save or restore workspace", "", Action::Layouts),
+    ("Replace in vault", "Ctrl+Shift+H", Action::ReplaceVault),
+    ("Save or restore layout", "", Action::Layouts),
     ("Recent notes", "", Action::Recent),
     ("Fullscreen", "F11", Action::Fullscreen),
     ("Duplicate tab", "Ctrl+Enter", Action::Duplicate),
     ("Back", "Alt+Left", Action::Back),
     ("Forward", "Alt+Right", Action::Forward),
-    ("Graph settings", "", Action::GraphSettings),
+    ("Network settings", "", Action::GraphSettings),
     ("Bookmarks", "", Action::Bookmarks),
     ("Tags", "", Action::Tags),
     ("Command palette", "Ctrl+P", Action::Palette),
@@ -202,13 +345,14 @@ pub(super) const ITEMS: &[(&str, &str, Action)] = &[
     ("Increase reading size", "Ctrl+Plus", Action::Larger),
     ("Decrease reading size", "Ctrl+Minus", Action::Smaller),
     ("Reset reading size", "Ctrl+0", Action::DefaultSize),
-    ("Toggle graph arrows", "", Action::Arrows),
+    ("Toggle network arrows", "", Action::Arrows),
     ("Search bookmarks", "", Action::BookmarkScope),
     ("Search all visible notes", "", Action::ClearScope),
     ("Edit keyboard shortcuts", "", Action::Shortcuts),
-    ("Vaults and profiles", "", Action::Profiles),
+    ("Spaces and profiles", "", Action::Profiles),
     ("Reset collection filters", "", Action::ResetCollection),
     ("Keep preview tab", "", Action::Presentation),
+    ("Today's note", "", Action::Today),
 ];
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -250,10 +394,13 @@ pub(super) fn special(pair: (Modifiers, Key)) -> bool {
     pair == (Modifiers::COMMAND | Modifiers::SHIFT, Key::F)
         || (pair.0.command && matches!(pair.1, Key::Plus | Key::Equals | Key::Minus | Key::Num0))
 }
+pub(super) fn editor_takes_precedence(binding: &str) -> bool {
+    chord(binding).is_some_and(|(m, key)| editor::owns_shortcut(key, m))
+}
 fn category(k: Action) -> &'static str {
     match k {
         Action::Fit | Action::Freeze | Action::Global | Action::Local | Action::GraphSettings => {
-            "Graph"
+            "Network"
         }
         Action::Timer | Action::Random => "Extensions",
         Action::Duplicate
@@ -265,22 +412,22 @@ fn category(k: Action) -> &'static str {
         | Action::SplitVertical
         | Action::SplitHorizontal
         | Action::Merge
-        | Action::Layouts => "Workspace",
+        | Action::Layouts => "Layout",
         Action::Find | Action::Zen => "Reader",
-        Action::PinTab => "Workspace",
-        Action::MovePane => "Workspace",
-        Action::NextPane => "Workspace",
+        Action::PinTab => "Layout",
+        Action::MovePane => "Layout",
+        Action::NextPane => "Layout",
         Action::Source => "Reader",
         Action::Larger => "Reader",
         Action::Smaller => "Reader",
         Action::DefaultSize => "Reader",
-        Action::Arrows => "Graph",
-        Action::BookmarkScope => "Search",
+        Action::Arrows => "Network",
+        Action::BookmarkScope | Action::ReplaceVault => "Search",
         Action::ClearScope => "Search",
         Action::Shortcuts => "Settings",
         Action::Profiles => "Settings",
         Action::ResetCollection => "Collections",
-        Action::Presentation => "Workspace",
+        Action::Presentation => "Layout",
         _ => "Navigation",
     }
 }
@@ -350,6 +497,50 @@ impl Keys {
         }
         self.recent.len() <= 10
     }
+    /// Drops the overrides that make the bindings invalid, such as one that a
+    /// newer build's default shortcut now collides with. Returns whether
+    /// anything changed.
+    pub(super) fn repair(&mut self) -> bool {
+        if self.valid() {
+            return false;
+        }
+        self.recent.truncate(10);
+        while !self.valid() {
+            let Some(bad) = self.conflicting_override() else {
+                self.overrides.clear();
+                break;
+            };
+            self.overrides.remove(&bad);
+        }
+        self.reserved.take();
+        true
+    }
+    /// The first override that is unparsable or collides with another binding.
+    fn conflicting_override(&self) -> Option<Action> {
+        let mut taken: Vec<((Modifiers, Key), Option<Action>)> = vec![
+            ((Modifiers::COMMAND | Modifiers::SHIFT, Key::F), None),
+            ((Modifiers::NONE, Key::L), None),
+            ((Modifiers::COMMAND, Key::Equals), None),
+        ];
+        for &(_, _, action) in ITEMS {
+            let binding = self.binding(action);
+            if binding.is_empty() {
+                continue;
+            }
+            let overridden = self.overrides.contains_key(&action).then_some(action);
+            let Some(pair) = chord(binding) else {
+                return overridden;
+            };
+            if overridden.is_some() && !pair.0.command && !pair.0.alt {
+                return overridden;
+            }
+            if let Some((_, owner)) = taken.iter().find(|(p, _)| *p == pair) {
+                return overridden.or(*owner);
+            }
+            taken.push((pair, overridden));
+        }
+        None
+    }
     fn set(&mut self, action: Action, key: Option<String>) -> bool {
         let mut next = self.clone();
         next.reserved.take();
@@ -396,20 +587,26 @@ impl App {
             })
     }
     pub(super) fn bindings(&mut self, ui: &mut Ui) {
-        filter_field(
-            ui,
-            &mut self.platform.keys_filter,
-            "Find command or category…",
-        );
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reset all").clicked() {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width().min(280.), CONTROL_MD),
+                Layout::top_down(Align::Min),
+                |ui| {
+                    filter_field(
+                        ui,
+                        &mut self.platform.keys_filter,
+                        "Find command or category…",
+                    );
+                },
+            );
+            if ui_button(ui, "Reset all", ButtonVariant::Secondary).clicked() {
                 self.ws.keys = Default::default();
                 self.platform.key_error.clear();
             }
-            if ui.button("Export").clicked() {
+            if ui_button(ui, "Export", ButtonVariant::Secondary).clicked() {
                 self.platform.export(&self.root, "keys", &self.ws.keys)
             }
-            if ui.button("Import…").clicked() {
+            if ui_button(ui, "Import…", ButtonVariant::Secondary).clicked() {
                 if let Some(file) = rfd::FileDialog::new()
                     .add_filter("JSON", &["json"])
                     .pick_file()
@@ -437,13 +634,28 @@ impl App {
             if !row.id.contains(&q) && !row.title.to_lowercase().contains(&q) {
                 continue;
             }
-            if let Some(key) = row.conflict {
-                ui.colored_label(
-                    tokens().warning,
-                    format!("{} · {key} already assigned · palette only", row.id),
-                );
-            } else if !row.shortcut.is_empty() {
-                ui.label(format!("{} · {}", row.shortcut, row.id));
+            if row.conflict.is_some() || !row.shortcut.is_empty() {
+                command_divider(ui);
+                ui.horizontal_wrapped(|ui| {
+                    glyph(ui, Icon::Code, tokens().secondary);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&row.title).font(medium(13.5)));
+                        ui.weak(&row.id);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if let Some(key) = row.conflict {
+                            ui.colored_label(
+                                tokens().warning,
+                                format!("{key} already assigned · palette only"),
+                            );
+                        } else {
+                            if editor_takes_precedence(&row.shortcut) {
+                                ui.weak("Editor while writing");
+                            }
+                            ui_keycap(ui, &row.shortcut);
+                        }
+                    });
+                });
             }
         }
         for &(title, _, k) in ITEMS {
@@ -451,40 +663,50 @@ impl App {
                 continue;
             }
             ui.push_id(k, |ui| {
+                command_divider(ui);
                 ui.horizontal_wrapped(|ui| {
                     let keys = &mut self.ws.keys;
                     let pinned = keys.favorites.contains(&k);
-                    if ui
-                        .selectable_label(pinned, if pinned { "★" } else { "☆" })
-                        .on_hover_text("Pin command")
-                        .clicked()
-                    {
+                    let pin = icon_button(
+                        ui,
+                        Icon::Pin,
+                        if pinned {
+                            "Unpin command"
+                        } else {
+                            "Pin command"
+                        },
+                    );
+                    active_rule(ui, &pin, pinned);
+                    if pin.clicked() {
                         if pinned {
                             keys.favorites.remove(&k);
                         } else {
                             keys.favorites.insert(k);
                         }
                     }
-                    let binding = keys.binding(k);
-                    let name = if self.platform.recording == Some(k) {
-                        "Press keys…"
-                    } else if binding.is_empty() {
-                        "Record"
-                    } else {
-                        binding
-                    };
-                    if ui.button(name).clicked() {
-                        self.platform.recording = Some(k);
-                        self.platform.key_error.clear();
-                    }
-                    ui.label(title).on_hover_text(k.description());
+                    let width = (ui.available_width() - 320.)
+                        .max(140.)
+                        .min(ui.available_width());
+                    ui.allocate_ui_with_layout(
+                        vec2(width, CONTROL_MD),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.;
+                            ui.label(RichText::new(title).font(medium(13.5)));
+                            ui.label(
+                                RichText::new(k.description())
+                                    .size(12.5)
+                                    .color(tokens().muted),
+                            );
+                        },
+                    );
                     let tools = &mut self.ws.layout.navigation.toolbar;
                     let active = tools.contains(&k);
                     if ui
-                        .add_enabled(
-                            active || tools.len() < 8,
-                            Button::selectable(active, "Toolbar"),
-                        )
+                        .add_enabled_ui(active || tools.len() < 8, |ui| {
+                            ui_chip_button(ui, "Toolbar", active)
+                        })
+                        .inner
                         .clicked()
                     {
                         if active {
@@ -493,13 +715,39 @@ impl App {
                             tools.push(k)
                         }
                     }
+                    let binding = keys.binding(k);
+                    let editor_owned = editor_takes_precedence(binding);
+                    let name = if self.platform.recording == Some(k) {
+                        "Press keys…"
+                    } else if binding.is_empty() {
+                        "Record"
+                    } else {
+                        binding
+                    };
+                    let record = ui_chip_button(ui, name, self.platform.recording == Some(k));
+                    let record = if editor_owned {
+                        record.on_hover_text(
+                            "The focused Markdown editor handles this shortcut while writing.",
+                        )
+                    } else {
+                        record
+                    };
+                    if record.clicked() {
+                        self.platform.recording = Some(k);
+                        self.platform.key_error.clear();
+                    }
+                    if editor_owned {
+                        ui.weak("Editor while writing");
+                    }
                     if keys.overrides.contains_key(&k)
-                        && ui.small_button("Reset").clicked()
+                        && ui_button_sized(ui, "Reset", ButtonVariant::Ghost, CONTROL_SM).clicked()
                         && !keys.set(k, None)
                     {
                         self.platform.key_error = "Default shortcut is already assigned".into();
                     }
-                    if !keys.binding(k).is_empty() && ui.small_button("Clear").clicked() {
+                    if !keys.binding(k).is_empty()
+                        && ui_button_sized(ui, "Clear", ButtonVariant::Ghost, CONTROL_SM).clicked()
+                    {
                         keys.set(k, Some(String::new()));
                     }
                 });
@@ -559,9 +807,10 @@ impl App {
         self.show_view(View::Settings)
     }
     pub(super) fn execute(&mut self, k: Action, ctx: &Context) {
+        self.mark_session_dirty();
         if matches!(
             k,
-            Action::Open | Action::Recent | Action::Palette | Action::Layouts
+            Action::Open | Action::Recent | Action::Palette | Action::Layouts | Action::Profiles
         ) {
             self.commands.previous_focus = ctx.memory(|m| m.focused());
             self.commands.replace = false;
@@ -573,6 +822,10 @@ impl App {
         }
         match k {
             Action::NewNote => self.new_note(""),
+            Action::Today => {
+                self.author.today_requested = true;
+                ctx.request_repaint();
+            }
             Action::EditNote => self.edit_current(false),
             Action::SplitNote => self.start_split(),
             Action::SaveNote => {
@@ -617,7 +870,10 @@ impl App {
                 self.search()
             }
             Action::Shortcuts => self.open_settings(settings::SHORTCUTS),
-            Action::Profiles => self.open_settings(settings::VAULT),
+            Action::Profiles => {
+                self.commands.mode = 4;
+                self.commands.spaces.reset();
+            }
             Action::ResetCollection => {
                 self.reset_filters();
                 self.show_view(View::Library)
@@ -714,6 +970,7 @@ impl App {
                     0,
                 ),
             Action::Rebuild => {
+                self.invalidate_media(ctx);
                 if self.worker.is_none() && self.writer.is_none() {
                     self.pending_root = Some(self.root.clone());
                 } else {
@@ -728,6 +985,7 @@ impl App {
                 self.send(Cmd::Freeze(self.frozen))
             }
             Action::Zen => self.zen ^= true,
+            Action::ReplaceVault => self.open_replace(ctx),
             Action::Find => {
                 if let Some(i) = self.selected.filter(|&i| i < self.g.notes) {
                     if self.ws.view() != View::Note {
@@ -770,7 +1028,15 @@ impl App {
         }
         let pop = self.commands.mode != 0;
         let writing = self.author.focused(ctx);
+        if writing && self.author.composing() {
+            return;
+        }
         if writing && self.author.completing() && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            return;
+        }
+        // A property being edited is cancelled before Escape can dismiss
+        // anything else, so cancelling never turns into a commit on blur.
+        if self.cancel_property_edit(ctx) {
             return;
         }
         // Leave Escape to the focused editor when the shell has nothing to dismiss.
@@ -871,7 +1137,11 @@ impl App {
                 let Some((m, key)) = chord(self.ws.keys.binding(k)) else {
                     continue;
                 };
-                if writing && (!m.command && !m.alt || k == Action::Duplicate) {
+                if writing
+                    && (!m.command && !m.alt
+                        || k == Action::Duplicate
+                        || editor::owns_shortcut(key, m))
+                {
                     continue;
                 }
                 if self.available(k)
@@ -906,6 +1176,9 @@ impl App {
         }) {
             for row in self.extension_rows(extensions::Slot::Command) {
                 if let Some((mods, key)) = chord(&row.shortcut) {
+                    if writing && (!mods.command && !mods.alt || editor::owns_shortcut(key, mods)) {
+                        continue;
+                    }
                     if ctx
                         .input_mut(|i| i.modifiers.matches_exact(mods) && i.consume_key(mods, key))
                     {
@@ -941,13 +1214,14 @@ impl App {
     }
     fn dismiss_palette(&mut self, ctx: &Context) {
         self.commands.mode = 0;
+        self.commands.dismissed = true;
         if let Some(id) = self.commands.previous_focus.take() {
             ctx.memory_mut(|m| m.request_focus(id))
         }
     }
     fn workspace_dialog(&mut self, ui: &mut Ui, ctx: &Context, max: f32) {
         ui.horizontal(|ui| {
-            ui.heading("Workspace layouts");
+            ui.heading("Saved layouts");
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if icon_button(ui, Icon::Close, "Close layouts   Esc").clicked() {
                     self.dismiss_palette(ctx);
@@ -962,76 +1236,105 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            let name = ui.add(
-                TextEdit::singleline(&mut self.commands.workspace)
-                    .desired_width((ui.available_width() - 110.).max(70.))
-                    .hint_text("Workspace name"),
-            );
-            if name.changed() {
-                self.commands.replace = false;
-            }
-            let valid = !self.commands.workspace.trim().is_empty();
-            let submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-            if submit {
-                name.request_focus();
-            }
-            if ui
-                .add_enabled(
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let valid = !self.commands.workspace.trim().is_empty();
+                let clicked = ui_button_enabled(
+                    ui,
                     valid,
-                    Button::new(if self.commands.replace {
+                    if self.commands.replace {
                         "Overwrite?"
                     } else {
                         "Save layout"
-                    }),
+                    },
+                    ButtonVariant::Primary,
                 )
-                .clicked()
-                || (valid && submit)
-            {
-                if self.ws.layouts.contains_key(self.commands.workspace.trim())
-                    && !self.commands.replace
-                {
-                    self.commands.replace = true;
-                    return;
+                .clicked();
+                let name = ui_text_input(ui, &mut self.commands.workspace, "Layout name", None);
+                if name.changed() {
+                    self.commands.replace = false;
                 }
-                self.commands.replace = false;
-                self.capture();
-                self.ws.left = self.sidebar;
-                self.ws.layouts.insert(
-                    self.commands.workspace.trim().to_owned(),
-                    self.ws.layout.clone(),
-                );
-                self.commands.workspace.clear();
-            }
+                let submit = name.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                if submit {
+                    name.request_focus();
+                }
+                if !self.commands.workspace.trim().is_empty() && (clicked || submit) {
+                    if self.ws.layouts.contains_key(self.commands.workspace.trim())
+                        && !self.commands.replace
+                    {
+                        self.commands.replace = true;
+                        return;
+                    }
+                    self.commands.replace = false;
+                    self.capture();
+                    self.ws.left = self.sidebar;
+                    self.ws.layouts.insert(
+                        self.commands.workspace.trim().to_owned(),
+                        self.ws.layout.clone(),
+                    );
+                    self.commands.workspace.clear();
+                }
+            })
         });
         ScrollArea::vertical().max_height(max).show(ui, |ui| {
             for (name, layout) in self.ws.layouts.clone() {
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(format!("Restore  ·  {name}")).clicked() {
-                        self.restore_layout(layout.clone());
-                        self.commands.mode = 0
-                    }
-                    if ui.small_button("Duplicate").clicked() {
-                        let mut suffix = 1;
-                        while self
-                            .ws
-                            .layouts
-                            .contains_key(&format!("{name} copy {suffix}"))
-                        {
-                            suffix += 1;
+                command_divider(ui);
+                ui.push_id(&name, |ui| {
+                    ui.label(RichText::new(&name).font(semibold(14.5)));
+                    ui.horizontal_wrapped(|ui| {
+                        if ui_button(ui, "Restore", ButtonVariant::Secondary).clicked() {
+                            self.restore_layout(layout.clone());
+                            self.commands.mode = 0
                         }
-                        self.ws
-                            .layouts
-                            .insert(format!("{name} copy {suffix}"), layout);
-                    }
-                    let mut startup = self.ws.startup_layout.as_ref() == Some(&name);
-                    if ui.checkbox(&mut startup, "Use at startup").changed() {
-                        self.ws.startup_layout = startup.then_some(name);
-                    }
+                        if ui_button(ui, "Duplicate", ButtonVariant::Ghost).clicked() {
+                            let mut suffix = 1;
+                            while self
+                                .ws
+                                .layouts
+                                .contains_key(&format!("{name} copy {suffix}"))
+                            {
+                                suffix += 1;
+                            }
+                            self.ws
+                                .layouts
+                                .insert(format!("{name} copy {suffix}"), layout);
+                        }
+                        let mut startup = self.ws.startup_layout.as_ref() == Some(&name);
+                        if ui_toggle(ui, &mut startup, "Use at startup").changed() {
+                            self.ws.startup_layout = startup.then(|| name.clone());
+                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui_button_sized(ui, "Remove", ButtonVariant::Ghost, CONTROL_SM)
+                                .clicked()
+                            {
+                                self.ws.layouts.remove(&name);
+                                if self.ws.startup_layout.as_ref() == Some(&name) {
+                                    self.ws.startup_layout = None;
+                                }
+                                if self.commands.workspace.trim() == name {
+                                    self.commands.replace = false;
+                                }
+                            }
+                        });
+                    });
                 });
             }
         });
     }
     pub(super) fn palette(&mut self, ctx: &Context) {
+        // egui keeps the palette's modal layer for one more pass, so a widget
+        // behind it surrenders the focus restored on dismissal. Restore it
+        // once more, unless something else took focus meanwhile.
+        if let Some(id) = self.commands.refocus.take() {
+            if self.commands.mode == 0 && ctx.memory(|m| m.focused()).is_none() {
+                ctx.memory_mut(|m| m.request_focus(id));
+            }
+        }
+        self.palette_frame(ctx);
+        if std::mem::take(&mut self.commands.dismissed) && self.commands.mode == 0 {
+            self.commands.refocus = ctx.memory(|m| m.focused());
+        }
+    }
+    fn palette_frame(&mut self, ctx: &Context) {
         let mode = self.commands.mode;
         if mode == 0 {
             return;
@@ -1042,252 +1345,490 @@ impl App {
             Vec::new()
         };
         let mut chosen = None;
+        let mut miss = None;
+        let mut spaces = catalog::PickerExit::Stay;
         let id = Id::new(("palette", mode));
         let window = ctx.content_rect();
-        let max = (window.height() - 142.).clamp(68., 360.);
+        let target = if ctx.input(|i| i.modifiers.alt) {
+            3
+        } else {
+            open_mode(ctx)
+        };
+        let reserve = if mode == 3 { 142. } else { 172. };
+        let max = (window.height() - reserve).clamp(68., 360.);
         let response = Modal::new(id)
             .area(Modal::default_area(id).anchor(
                 Align2::CENTER_TOP,
                 [0., ((window.height() - max - 124.) * 0.3).max(4.)],
             ))
-            .frame(
-                surface(tokens().elevated, 12)
-                    .stroke(Stroke::new(1_f32, tokens().strong))
-                    .shadow(ctx.style().visuals.window_shadow),
-            )
+            .frame(eframe::egui::Frame::NONE)
             .show(ctx, |ui| {
-                ui.set_width((window.width() - 64.).clamp(220., 590.));
-                if mode == 3 {
-                    self.workspace_dialog(ui, ctx, max);
-                    return;
-                }
-                let r = field(
+                squircle_floating_panel(
                     ui,
-                    &mut self.commands.q,
-                    if mode == 1 {
-                        "Run a command…"
-                    } else {
-                        "Open by title, alias or path…"
-                    },
-                    id.with("input"),
-                );
-                ui.add_space(4.);
-                caption(
-                    ui,
-                    if mode == 1 {
-                        "COMMANDS"
-                    } else if self.commands.q.is_empty() {
-                        "RECENT & ALL NOTES"
-                    } else {
-                        "NOTES"
-                    },
-                );
-                if self.commands.focus {
-                    r.request_focus();
-                    self.commands.focus = false
-                }
-                if r.changed() {
-                    self.commands.row = 0
-                }
-                let q = self.commands.q.to_lowercase();
-                let snapshot = Arc::downgrade(&self.g);
-                if mode == 1
-                    || self.commands.ranked_query != q
-                    || self.commands.ranked_mode != mode
-                    || !self.commands.snapshot.ptr_eq(&snapshot)
-                    || (q.is_empty() && self.commands.recent != self.ws.recent)
-                {
-                    let mut rows: Vec<(i32, usize)> = if mode == 1 {
-                        ITEMS
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, &(s, _, k))| {
-                                if !self.available(k) {
-                                    return None;
+                    tokens().elevated,
+                    Stroke::new(1_f32, tokens().strong),
+                    radius_lg(),
+                    Margin::same(12),
+                    |ui| {
+                        ui.set_width((window.width() - 64.).clamp(220., 590.));
+                        if mode == 3 {
+                            self.workspace_dialog(ui, ctx, max);
+                            return;
+                        }
+                        if mode == 4 {
+                            spaces = self.space_picker(ui, ctx, max);
+                            return;
+                        }
+                        let opening = self.commands.focus;
+                        let populated = !self.commands.q.is_empty();
+                        let mut clear = false;
+                        let prompt = match (mode, ui.available_width() >= 330.) {
+                            (1, true) => "Find a command",
+                            (1, false) => "Commands",
+                            (_, true) => "Note, alias, #heading or :line",
+                            _ => "Find a note",
+                        };
+                        let mut r = ui_search_hero(
+                            ui,
+                            &mut self.commands.q,
+                            prompt,
+                            id.with("input"),
+                            |ui| {
+                                if populated {
+                                    clear = icon_button(ui, Icon::Close, "Clear search").clicked();
                                 }
-                                let rank = score(&s.to_lowercase(), &q).or_else(||score(&k.description().to_lowercase(),&q).map(|cost|cost.saturating_add(100)))?;
-                                let bonus = if self.ws.keys.favorites.contains(&k) {
-                                    100
-                                } else {
-                                    self.ws
-                                        .keys
-                                        .recent
-                                        .iter()
-                                        .position(|&a| a == k)
-                                        .map_or(0, |x| 10 - x as i32)
-                                };
-                                Some((rank.saturating_sub(bonus), i))
-                            })
-                            .collect()
-                    } else {
-                        self.g.nodes[..self.g.notes]
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, n)| {
-                                if q.is_empty() {
-                                    return Some((
-                                        self.ws
-                                            .recent
-                                            .iter()
-                                            .position(|p| p == &n.path)
-                                            .unwrap_or(1000)
-                                            as i32,
-                                        i,
-                                    ));
-                                }
-                                let title = n.title.to_lowercase();
-                                let cost = score(&title, &q)
-                                    .into_iter()
-                                    .chain(score(&n.search, &q))
-                                    .chain(
-                                        self.nav
-                                            .aliases
-                                            .get(i)
-                                            .into_iter()
-                                            .flatten()
-                                            .filter_map(|a| score(a, &q)),
-                                    )
-                                    .min()?;
-                                Some((cost, i))
-                            })
-                            .collect()
-                    };
-                    rows.extend(extra.iter().enumerate().filter_map(|(i,row)|score(&row.title.to_lowercase(),&q).map(|v|(v,ITEMS.len()+i))));
-                    rows.sort_unstable();
-                    self.commands.rows = rows;
-                    self.commands.snapshot = snapshot;
-                    self.commands.ranked_query = q;
-                    self.commands.ranked_mode = mode;
-                    self.commands.recent.clone_from(&self.ws.recent);
-                }
-                let p = &mut self.commands;
-                let rows = &p.rows;
-                let last = rows.len().saturating_sub(1);
-                let step = ctx.input(|i| {
-                    i.key_pressed(Key::ArrowDown) as isize - i.key_pressed(Key::ArrowUp) as isize
-                });
-                p.row = p.row.saturating_add_signed(step).min(last);
-                let current = p.row;
-                if ctx.input(|i| i.key_pressed(Key::Enter)) {
-                    chosen = rows.get(current).map(|r| r.1);
-                    if chosen.is_none() {
-                        r.request_focus();
-                    }
-                }
-                let height = if mode == 1 { 42. } else { 44. };
-                let mut scroll = ScrollArea::vertical().max_height(max);
-                if rows.is_empty() {
-                    ui.label("No matches. Try a shorter phrase.");
-                }
-                if step != 0 || r.changed() {
-                    scroll = scroll.vertical_scroll_offset(
-                        (current.saturating_sub(4)) as f32 * (height + ui.spacing().item_spacing.y),
-                    );
-                }
-                scroll.show_rows(ui, height, rows.len(), |ui, range| {
-                    for j in range {
-                        let i = rows[j].1;
-                        let (rect, res) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), height),
-                            Sense::click(),
+                            },
                         );
-                        row_fill(ui, &res, current == j);
-                        if mode == 1 {
-                            if let Some(row)=i.checked_sub(ITEMS.len()).and_then(|index|extra.get(index)){
-                                let rect = rect.with_min_x(rect.left() + 28.);
-                                search::draw(ui, rect, 4., &row.title, tokens().text, BODY, 1);
-                                search::draw(ui,rect,23.,&format!("{}   {}",row.id,row.shortcut),tokens().muted,12.,1);
-                                if res.clicked(){chosen=Some(i)}
-                                continue
-                            }
-                            let icon = match ITEMS[i].2 {
-                                Action::Timer => Icon::Clock,
-                                Action::Home => Icon::Layers,
-                                Action::Settings => Icon::Settings,
-                                Action::Extensions => Icon::Code,
-                                Action::Search => Icon::Search,
-                                Action::Global | Action::Local => Icon::Graph,
-                                _ => Icon::ChevronRight,
-                            };
-                            draw_icon(
-                                ui,
-                                rect.left_center() + vec2(13., 0.),
-                                icon,
-                                tokens().lavender,
-                            );
-                            let rect = rect.with_min_x(rect.left() + 28.);
-                            let (title, _, action) = ITEMS[i];
-                            let hint = self.ws.keys.binding(action);
-                            let key_font = FontId::proportional(META);
-                            let key_width = ui.painter()
-                                .layout_no_wrap(hint.to_owned(), key_font.clone(), tokens().muted)
-                                .size().x;
-                            let show_hint = !hint.is_empty() && rect.width() > key_width + 124.;
-                            let text = if show_hint {
-                                rect.with_max_x(rect.right() - key_width - 20.)
+                        if clear {
+                            self.commands.q.clear();
+                            r.mark_changed();
+                        }
+                        if opening || clear {
+                            r.request_focus();
+                            self.commands.focus = false;
+                        }
+                        if r.changed() {
+                            self.commands.row = 0;
+                        }
+                        let q = if mode == 2 {
+                            self.commands.q.replace('\\', "/").to_lowercase()
+                        } else {
+                            self.commands.q.to_lowercase()
+                        };
+                        let snapshot = Arc::downgrade(&self.g);
+                        if mode == 1
+                            || (opening && self.commands.jumps.is_some())
+                            || self.commands.ranked_query != self.commands.q
+                            || self.commands.ranked_mode != mode
+                            || !self.commands.snapshot.ptr_eq(&snapshot)
+                            || (q.is_empty() && self.commands.recent != self.ws.recent)
+                        {
+                            let jumps = if mode == 2 {
+                                quick_jumps(&self.g, &self.ws.current().page, &self.commands.q)
                             } else {
-                                rect
+                                None
                             };
-                            search::draw(ui, text, 4., title, tokens().text, BODY, 1);
-                            let detail = format!("{}  ·  {}", category(action), action.description());
-                            search::draw(ui, text, 23., &detail, tokens().muted, META, 1);
-                            if show_hint {
-                                ui.painter().text(
-                                    rect.right_center() - vec2(10., 0.),
-                                    Align2::RIGHT_CENTER, hint, key_font, tokens().muted,
-                                );
+                            let mut rows: Vec<(i32, usize)> = if mode == 1 {
+                                ITEMS
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, &(s, _, k))| {
+                                        if !self.available(k) {
+                                            return None;
+                                        }
+                                        let rank = score(&s.to_lowercase(), &q).or_else(|| {
+                                            score(&k.description().to_lowercase(), &q)
+                                                .map(|cost| cost.saturating_add(100))
+                                        })?;
+                                        let bonus = if self.ws.keys.favorites.contains(&k) {
+                                            100
+                                        } else {
+                                            self.ws
+                                                .keys
+                                                .recent
+                                                .iter()
+                                                .position(|&a| a == k)
+                                                .map_or(0, |x| 10 - x as i32)
+                                        };
+                                        Some((rank.saturating_sub(bonus), i))
+                                    })
+                                    .collect()
+                            } else if let Some(marks) = &jumps {
+                                marks.keys().map(|&i| (0, i)).collect()
+                            } else {
+                                self.g.nodes[..self.g.notes]
+                                    .iter()
+                                    .enumerate()
+                                    .filter_map(|(i, n)| {
+                                        if q.is_empty() {
+                                            return Some((
+                                                self.ws
+                                                    .recent
+                                                    .iter()
+                                                    .position(|p| p == &n.path)
+                                                    .unwrap_or(1000)
+                                                    as i32,
+                                                i,
+                                            ));
+                                        }
+                                        let title = n.title.to_lowercase();
+                                        if n.search == q
+                                            || n.search.strip_suffix(".md") == Some(q.as_str())
+                                        {
+                                            return Some((-2, i));
+                                        }
+                                        if title == q {
+                                            return Some((-1, i));
+                                        }
+                                        let cost = score(&title, &q)
+                                            .into_iter()
+                                            .chain(score(&n.search, &q))
+                                            .chain(
+                                                self.nav
+                                                    .aliases
+                                                    .get(i)
+                                                    .into_iter()
+                                                    .flatten()
+                                                    .filter_map(|a| score(a, &q)),
+                                            )
+                                            .min()?;
+                                        Some((cost, i))
+                                    })
+                                    .collect()
+                            };
+                            rows.extend(extra.iter().enumerate().filter_map(|(i, row)| {
+                                score(&row.title.to_lowercase(), &q).map(|v| (v, ITEMS.len() + i))
+                            }));
+                            rows.sort_unstable();
+                            self.commands.rows = rows;
+                            self.commands.snapshot = snapshot;
+                            self.commands.jumps = jumps;
+                            self.commands.ranked_query.clone_from(&self.commands.q);
+                            self.commands.ranked_mode = mode;
+                            self.commands.recent.clone_from(&self.ws.recent);
+                        }
+                        let p = &mut self.commands;
+                        let rows = &p.rows;
+                        let last = rows.len().saturating_sub(1);
+                        let step = ctx.input(|i| {
+                            i.key_pressed(Key::ArrowDown) as isize
+                                - i.key_pressed(Key::ArrowUp) as isize
+                        });
+                        p.row = p.row.saturating_add_signed(step).min(last);
+                        let current = p.row;
+                        if !clear && ctx.input(|i| i.key_pressed(Key::Enter)) {
+                            chosen = rows.get(current).map(|r| r.1);
+                            if chosen.is_none() && (mode == 1 || r.has_focus() || r.lost_focus()) {
+                                r.request_focus();
+                            }
+                        }
+                        let t = tokens();
+                        let scope = if mode == 1 {
+                            "Commands"
+                        } else if p.q.is_empty() && !p.recent.is_empty() {
+                            "Notes · recent first"
+                        } else {
+                            "Notes"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.add_space(SPACE_SM);
+                            caption(ui, scope);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.add_space(SPACE_SM);
+                                if !rows.is_empty() {
+                                    caption(ui, &format!("{} of {}", current + 1, rows.len()));
+                                }
+                            });
+                        });
+                        if rows.is_empty() {
+                            let (title, hint) = if mode == 1 {
+                                ("No matching commands", "Try a verb like Open or Toggle.")
+                            } else if p.jumps.is_some() {
+                                (
+                                    "Location not found",
+                                    "Check the note, heading, block ID or line number.",
+                                )
+                            } else if self.g.notes == 0 {
+                                (
+                                    "No indexed notes",
+                                    "There are no notes to open in this space.",
+                                )
+                            } else {
+                                (
+                                    "No matching notes",
+                                    "Try a shorter title, alias or folder name.",
+                                )
+                            };
+                            ui.vertical_centered(|ui| {
+                                ui.label(RichText::new(title).font(semibold(BODY)).color(t.text));
+                                ui.label(RichText::new(hint).font(medium(META)).color(t.secondary));
+                            });
+                            if mode == 2 && !p.q.trim().is_empty() && !self.route.waiting() {
+                                ui.horizontal_wrapped(|ui| {
+                                    if self.g.notes > 0
+                                        && ui_button(ui, "Search text", ButtonVariant::Secondary)
+                                            .clicked()
+                                    {
+                                        miss = Some(QuickMiss::Search(quick_literal(&p.q)));
+                                    }
+                                    if p.jumps.is_none() {
+                                        if let Some(path) = quick_name(&p.q)
+                                            .filter(|path| self.author.can_edit(path))
+                                        {
+                                            if ui_button(
+                                                ui,
+                                                "Create note…",
+                                                ButtonVariant::Secondary,
+                                            )
+                                            .clicked()
+                                            {
+                                                miss = Some(QuickMiss::Create(path));
+                                            }
+                                        }
+                                    }
+                                });
                             }
                         } else {
-                            let n = &self.g.nodes[i];
-                            draw_icon(
-                                ui,
-                                rect.left_center() + vec2(15., 0.),
-                                Icon::File,
-                                n.color(),
-                            );
-                            let text = rect.with_min_x(rect.left() + 28.);
-                            search::draw(ui, text, 2., &n.title, tokens().text, 14., 1);
-                            search::draw(ui, text, 22., &n.path, tokens().muted, 12., 1);
+                            let height = 48. + 2. * f32::from(t.font_delta.max(0));
+                            let mut scroll = ScrollArea::vertical()
+                                .id_salt(id.with("results"))
+                                .max_height(max);
+                            if opening || step != 0 || r.changed() {
+                                let stride = height + ui.spacing().item_spacing.y;
+                                let half = (max / stride).floor() as usize / 2;
+                                scroll = scroll.vertical_scroll_offset(
+                                    current.saturating_sub(half) as f32 * stride,
+                                );
+                            }
+                            scroll.show_rows(ui, height, rows.len(), |ui, range| {
+                                for j in range {
+                                    let i = rows[j].1;
+                                    let description;
+                                    let (title, detail, key, icon, color) = if mode == 2 {
+                                        let n = &self.g.nodes[i];
+                                        (
+                                            n.title.as_str(),
+                                            if let Some(&mark) =
+                                                p.jumps.as_ref().and_then(|m| m.get(&i))
+                                            {
+                                                let line = n
+                                                    .info
+                                                    .lines
+                                                    .partition_point(|&pos| pos <= mark);
+                                                description = format!("Line {line} · {}", n.path);
+                                                description.as_str()
+                                            } else {
+                                                n.path.as_str()
+                                            },
+                                            "",
+                                            Icon::File,
+                                            n.color(),
+                                        )
+                                    } else if let Some(&(name, _, action)) = ITEMS.get(i) {
+                                        description = format!(
+                                            "{} · {}",
+                                            category(action),
+                                            action.description()
+                                        );
+                                        (
+                                            name,
+                                            description.as_str(),
+                                            self.ws.keys.binding(action),
+                                            action.icon(),
+                                            t.lavender,
+                                        )
+                                    } else if let Some(ext) = extra.get(i - ITEMS.len()) {
+                                        (
+                                            ext.title.as_str(),
+                                            ext.id.as_str(),
+                                            ext.shortcut.as_str(),
+                                            Icon::Code,
+                                            t.lavender,
+                                        )
+                                    } else {
+                                        continue;
+                                    };
+                                    let (rect, res) = ui.allocate_exact_size(
+                                        vec2(ui.available_width(), height),
+                                        Sense::click(),
+                                    );
+                                    let active = current == j;
+                                    res.widget_info(|| {
+                                        WidgetInfo::selected(
+                                            WidgetType::SelectableLabel,
+                                            res.enabled(),
+                                            active,
+                                            format!("{title}, {detail}"),
+                                        )
+                                    });
+                                    row_fill(ui, &res, active);
+                                    if active {
+                                        ui.painter().vline(
+                                            rect.left() + 3.,
+                                            rect.y_range().shrink(11.),
+                                            Stroke::new(2_f32, t.accent),
+                                        );
+                                    }
+                                    draw_icon(ui, rect.left_center() + vec2(20., 0.), icon, color);
+                                    let text =
+                                        palette_hint(ui, rect.with_min_x(rect.left() + 38.), key);
+                                    let text = text.with_max_x(text.right() - SPACE_SM);
+                                    let split = rect.center().y + 1.;
+                                    ellipsis(
+                                        ui,
+                                        text.with_min_y(rect.top() + 3.).with_max_y(split),
+                                        title,
+                                        semibold(BODY),
+                                        t.text,
+                                        Align::Min,
+                                    );
+                                    ellipsis(
+                                        ui,
+                                        text.with_min_y(split).with_max_y(rect.bottom() - 3.),
+                                        detail,
+                                        medium(META),
+                                        t.secondary,
+                                        Align::Min,
+                                    );
+                                    if res.clicked() {
+                                        chosen = Some(i);
+                                    }
+                                    res.on_hover_cursor(CursorIcon::PointingHand)
+                                        .on_hover_text(detail);
+                                }
+                            });
                         }
-                        if res.clicked() {
-                            chosen = Some(i)
-                        }
-                        if mode == 2 {
-                            res.on_hover_text(&self.g.nodes[i].path);
-                        }
-                    }
-                });
-                ui.separator();
-                ui.small(if mode == 2 && ui.available_width() > 420. {
-                    "Enter   Open     Ctrl+Enter   New tab     Shift+Enter   Split     Alt+Enter   Preview"
-                } else {
-                    "Arrows   Navigate     Enter   Select     Esc   Close"
-                });
+                        ui_menu_separator(ui);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = SPACE_XS;
+                            if !rows.is_empty() {
+                                let (key, verb) = match (mode, target) {
+                                    (1, _) => ("Enter", "Run"),
+                                    (_, 3) => ("Alt+Enter", "Preview"),
+                                    (_, 2) => ("Shift+Enter", "Split"),
+                                    (_, 1) => ("Ctrl+Enter", "New tab"),
+                                    _ => ("Enter", "Open"),
+                                };
+                                ui_keycap(ui, key);
+                                ui.label(RichText::new(verb).font(semibold(META)).color(t.text));
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui_keycap(ui, "Esc");
+                                if ui.available_width() >= 60. {
+                                    ui.small("Close");
+                                }
+                                if !rows.is_empty() {
+                                    let tip = if mode == 2 && ui.available_width() >= 310. {
+                                        "Ctrl: New tab    Shift: Split    Alt: Preview"
+                                    } else {
+                                        "Up / Down to move"
+                                    };
+                                    let width = ui
+                                        .painter()
+                                        .layout_no_wrap(tip.into(), medium(META), t.secondary)
+                                        .size()
+                                        .x;
+                                    if ui.available_width() >= width + SPACE_SM {
+                                        ui.add_space(SPACE_SM);
+                                        ui.label(
+                                            RichText::new(tip)
+                                                .font(medium(META))
+                                                .color(t.secondary),
+                                        );
+                                    }
+                                }
+                            });
+                        });
+                    },
+                );
             });
         if response.should_close() {
             self.dismiss_palette(ctx);
+            return;
+        }
+        match spaces {
+            catalog::PickerExit::Stay => {}
+            catalog::PickerExit::Close => {
+                self.dismiss_palette(ctx);
+                ctx.request_repaint();
+                return;
+            }
+            catalog::PickerExit::Settings => {
+                self.dismiss_palette(ctx);
+                self.open_settings(settings::VAULT);
+                return;
+            }
+        }
+        if let Some(action) = miss {
+            self.dismiss_palette(ctx);
+            match action {
+                QuickMiss::Search(query) => {
+                    self.close_search();
+                    self.query = query;
+                    self.execute(Action::Search, ctx);
+                    self.search();
+                }
+                QuickMiss::Create(path) => self.new_note(&path),
+            }
+            ctx.request_repaint();
+            return;
         }
         if let Some(i) = chosen {
             self.commands.mode = 0;
             if mode == 1 {
                 if let Some(item) = ITEMS.get(i) {
-                    self.execute(item.2, ctx)
+                    // A command that opens another palette mode would save the
+                    // transient palette input as its focus; keep the focus
+                    // saved before the command palette so Esc restores it.
+                    let outer = self.commands.previous_focus;
+                    self.execute(item.2, ctx);
+                    if self.commands.mode != 0 {
+                        self.commands.previous_focus = outer;
+                    }
                 } else if let Some(row) = extra.get(i - ITEMS.len()) {
                     self.invoke_extension(&row.id, ctx);
                 }
             } else {
-                self.open_note(
-                    i,
-                    None,
-                    if ctx.input(|i| i.modifiers.alt) {
-                        3
-                    } else {
-                        open_mode(ctx)
-                    },
-                )
+                let mark = self
+                    .commands
+                    .jumps
+                    .as_ref()
+                    .and_then(|m| m.get(&i))
+                    .copied();
+                self.open_note(i, mark, target)
             }
         }
     }
+}
+fn command_divider(ui: &mut Ui) {
+    let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.), Sense::hover());
+    ui.painter().hline(
+        line.x_range(),
+        line.center().y,
+        Stroke::new(1_f32, tokens().subtle),
+    );
+}
+fn palette_hint(ui: &mut Ui, rect: Rect, hint: &str) -> Rect {
+    if hint.is_empty() {
+        return rect;
+    }
+    let width = ui
+        .painter()
+        .layout_no_wrap(hint.to_owned(), medium(11.5), tokens().secondary)
+        .size()
+        .x
+        + 14.;
+    if rect.width() < width + 124. {
+        return rect;
+    }
+    let bounds = rect.shrink2(vec2(8., 0.));
+    let mut keys = ui.new_child(
+        UiBuilder::new()
+            .max_rect(bounds.with_min_x(bounds.right() - width))
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    ui_keycap(&mut keys, hint);
+    rect.with_max_x(bounds.right() - width - SPACE_SM)
 }
 pub(super) fn open_mode(ctx: &Context) -> u8 {
     ctx.input(|i| {
@@ -1303,6 +1844,73 @@ pub(super) fn open_mode(ctx: &Context) -> u8 {
 #[cfg(test)]
 mod registry_tests {
     use super::*;
+
+    fn quick_fixture(entries: &[(&str, &str)]) -> Graph {
+        let files = entries
+            .iter()
+            .map(|&(path, text)| {
+                (
+                    path.to_owned(),
+                    crate::parse::File {
+                        stamp: (std::time::UNIX_EPOCH, 0),
+                        data: Some(crate::parse::scan(text)),
+                    },
+                )
+            })
+            .collect();
+        Graph::build(&files)
+    }
+
+    #[test]
+    fn quick_locations_preserve_literal_names_and_index_offsets() {
+        let md = "# Draft\r\n\r\nCafé\r\n\r\n## Data\r\n\r\nA ray ^R1";
+        let g = quick_fixture(&[
+            ("A/Atlas.md", md),
+            ("B/Atlas.md", md),
+            ("Atlas#Tag.md", "body"),
+        ]);
+        let here = Place {
+            view: View::Note,
+            path: "A/Atlas.md".into(),
+            ..Default::default()
+        };
+        let i = g.path_id(&here.path).unwrap();
+        let source = &g.nodes[i].info.source;
+        let marks = |s: &str| quick_jumps(&g, &here, s).unwrap();
+        assert_eq!(marks("Atlas#Draft#Data").len(), 2);
+        assert_eq!(
+            marks(r"A\Atlas.md#data")[&i],
+            source.find("## Data").unwrap()
+        );
+        assert_eq!(marks(":5")[&i], source.find("## Data").unwrap());
+        assert_eq!(marks("#^R1")[&i], source.find("A ray").unwrap());
+        for bad in ["Atlas:0", "Atlas:90", "Atlas#Missing", "#^r1", "Atlas#"] {
+            assert!(marks(bad).is_empty());
+        }
+        assert!(quick_jumps(&g, &here, "Atlas#Tag").is_none());
+        assert!(quick_jumps(&g, &here, "Atl").is_none());
+        let home = Place {
+            view: View::Home,
+            ..here
+        };
+        assert!(quick_jumps(&g, &home, "#Draft").is_none());
+        assert!(quick_jumps(&g, &home, ":5").is_none());
+    }
+
+    #[test]
+    fn quick_miss_never_treats_the_phrase_as_query_syntax() {
+        for needle in [r#"@p OR "red" -x"#, r"a\b/.*", "path:\\", "tag:#test"] {
+            let g = quick_fixture(&[("A.md", needle), ("B.md", "red other")]);
+            let q = quick_literal(needle);
+            assert!(q.starts_with("content:"));
+            assert_eq!(search::color_matches(&g, &q).unwrap(), [true, false]);
+        }
+        assert_eq!(quick_name(r"Field\Blue").as_deref(), Some("Field/Blue.md"));
+        for bad in ["", "../Blue", "C:/Blue", "NUL", "X#Y", "a:5", "trailing."] {
+            assert!(quick_name(bad).is_none());
+        }
+    }
+
     #[test]
     fn removed_commands_are_dropped_from_saved_keys() {
         let keys: Keys = serde_json::from_str(
@@ -1318,6 +1926,24 @@ mod registry_tests {
             [Action::Home]
         );
         assert_eq!(keys.recent, [Action::Fit]);
+    }
+    #[test]
+    fn repair_drops_only_the_conflicting_override() {
+        let mut keys = Keys::default();
+        assert!(keys.set(Action::Home, Some("Ctrl+J".into())));
+        // A newer build gives another command Ctrl+J by default: simulate it by
+        // binding a second override to the same chord behind the check's back.
+        let other = ITEMS
+            .iter()
+            .map(|i| i.2)
+            .find(|a| *a != Action::Home)
+            .unwrap();
+        keys.overrides.insert(other, "Ctrl+J".into());
+        assert!(!keys.valid());
+        assert!(keys.repair());
+        assert!(keys.valid());
+        assert_eq!(keys.overrides.len(), 1);
+        assert!(!keys.repair());
     }
     #[test]
     fn bindings_reject_conflicts_and_keep_last_good_value() {
@@ -1362,6 +1988,50 @@ mod registry_tests {
             |ctx| app.shortcuts(ctx),
         );
         assert_eq!(app.commands.mode, 0);
+    }
+    #[test]
+    fn esc_from_spaces_opened_via_command_palette_restores_editor_focus() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        let editor = Id::new("test editor");
+        let mut text = String::new();
+        let mut frame = |app: &mut App, events: Vec<Event>| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    eframe::egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.add(eframe::egui::TextEdit::multiline(&mut text).id(editor));
+                    });
+                    app.palette(ctx);
+                },
+            );
+        };
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        ctx.memory_mut(|m| m.request_focus(editor));
+        frame(&mut app, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
+        app.execute(Action::Palette, &ctx);
+        frame(&mut app, Vec::new());
+        assert_ne!(ctx.memory(|m| m.focused()), Some(editor));
+        frame(
+            &mut app,
+            vec![Event::Text("Spaces and profiles".into()), key(Key::Enter)],
+        );
+        assert_eq!(app.commands.mode, 4, "mode 1 opened the space picker");
+        frame(&mut app, Vec::new());
+        frame(&mut app, vec![key(Key::Escape)]);
+        assert_eq!(app.commands.mode, 0);
+        frame(&mut app, Vec::new());
+        assert_eq!(ctx.memory(|m| m.focused()), Some(editor));
     }
     #[test]
     fn switching_tabs_does_not_focus_the_caption_or_swallow_quick_open() {
@@ -1436,5 +2106,132 @@ mod registry_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn focused_editor_shortcuts_take_precedence_over_remaps_and_respect_ime() {
+        let fixture = crate::fixture::Fixture::new();
+        let root = fixture.0.join("space");
+        std::fs::create_dir(&root).unwrap();
+        let store = storage::Store::at(&root, &fixture.0).unwrap();
+        let base = store.create("Note.md", "hello").unwrap();
+
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        // Remap a global command to Ctrl+B, which the focused Markdown editor owns for Bold.
+        assert!(app.ws.keys.set(Action::Home, Some("Ctrl+B".into())));
+        assert!(editor_takes_precedence(app.ws.keys.binding(Action::Home)));
+        assert!(!editor_takes_precedence(
+            app.ws.keys.binding(Action::SaveNote)
+        ));
+
+        let files: crate::parse::Files = [(
+            "Note.md".into(),
+            crate::parse::File {
+                stamp: (std::time::SystemTime::UNIX_EPOCH, 0),
+                data: Some(crate::parse::scan(&base.text)),
+            },
+        )]
+        .into_iter()
+        .collect();
+        app.g = Arc::new(Graph::build(&files));
+        app.author.reopen_from(Ok(store));
+        app.open_note(0, None, 0);
+        app.edit_current(false);
+
+        // Render once so the Markdown editor mounts and gains focus.
+        for _ in 0..2 {
+            let _ = ctx.run(RawInput::default(), |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.note_desk(ui, "Note.md", Some(0), false);
+                });
+            });
+        }
+        assert!(app.author.focused(&ctx));
+        assert_eq!(app.ws.view(), View::Note);
+
+        // With the Markdown editor focused, Ctrl+B must NOT switch to Home; it formats in the editor.
+        let _ = ctx.run(
+            RawInput {
+                events: vec![
+                    Event::Key {
+                        key: Key::A,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                    Event::Key {
+                        key: Key::B,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: Modifiers::COMMAND,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+                CentralPanel::default().show(ctx, |ui| {
+                    app.note_desk(ui, "Note.md", Some(0), false);
+                });
+            },
+        );
+        assert_eq!(app.ws.view(), View::Note);
+
+        // During active IME composition, Escape / shortcuts must not be consumed by app shell.
+        app.zen = true;
+        let _ = ctx.run(
+            RawInput {
+                events: vec![
+                    Event::Ime(ImeEvent::Enabled),
+                    Event::Ime(ImeEvent::Preedit("に".into())),
+                ],
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    app.note_desk(ui, "Note.md", Some(0), false);
+                });
+            },
+        );
+        assert!(app.author.composing());
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::Escape,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ctx| {
+                app.shortcuts(ctx);
+            },
+        );
+        assert!(app.zen, "IME composition must prevent global Esc dismissal");
+
+        // Outside editor focus, Ctrl+B runs the remapped Home command.
+        ctx.memory_mut(|m| m.stop_text_input());
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+        let _ = ctx.run(
+            RawInput {
+                events: vec![Event::Key {
+                    key: Key::B,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ctx| app.shortcuts(ctx),
+        );
+        assert_eq!(app.ws.view(), View::Home);
     }
 }

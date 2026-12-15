@@ -10,14 +10,28 @@ const LINKS: [(usize, Icon, &str, usize); 9] = [
     (0, Icon::Library, "Library", 2),
     (2, Icon::Bookmark, "Bookmarks", 3),
     (3, Icon::Tag, "Tags", 5),
-    (4, Icon::Graph, "Graph", 6),
-    (5, Icon::Database, "Database", 7),
-    (6, Icon::Canvas, "Canvas", 8),
+    (4, Icon::Graph, "Network", 6),
+    (5, Icon::Database, "Collections", 7),
+    (6, Icon::Canvas, "Board", 8),
     (12, Icon::Code, "Extensions", 11),
 ];
 /// Every sidebar section a workspace can restore.
 pub(super) const SECTIONS: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 11, 12];
 const COUNT: usize = LINKS.len();
+/// The navigation column's place in a frame, as `App::side_layout` sizes it.
+struct SideLayout {
+    width: f32,
+    split: bool,
+    compact: bool,
+    expanded: bool,
+    /// How far the column has opened, 0 to 1.
+    t: f32,
+    nav_w: f32,
+}
+/// Width left for a docked inspector beside the navigation and the page.
+fn inspector_room(width: f32, nav_w: f32, split: bool) -> f32 {
+    width - nav_w - if split { 804. } else { 490. }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Navigation {
@@ -25,6 +39,11 @@ pub(super) struct Navigation {
     order: [usize; COUNT],
     #[serde(deserialize_with = "hidden")]
     hidden: [bool; COUNT],
+    #[serde(default, skip_serializing)]
+    #[allow(
+        dead_code,
+        reason = "Read legacy workspaces without persisting the removed status bar"
+    )]
     pub hide_status: bool,
     #[serde(deserialize_with = "workspace::known")]
     pub toolbar: Vec<Action>,
@@ -102,64 +121,86 @@ impl Navigation {
                 .all(|(i, k)| !self.toolbar[..i].contains(k))
     }
     pub(super) fn edit(&mut self, ui: &mut Ui) {
-        ComboBox::from_label("Inspector position")
-            .selected_text(format!("{:?}", self.placement))
-            .show_ui(ui, |ui| {
-                for position in [
-                    Placement::Right,
-                    Placement::Left,
-                    Placement::Bottom,
-                    Placement::Floating,
-                    Placement::Detached,
-                ] {
-                    ui.selectable_value(&mut self.placement, position, format!("{position:?}"));
-                }
-            });
-        ui.small("Add toolbar actions in Shortcuts.");
-        for (i, k) in self.toolbar.clone().into_iter().enumerate() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    commands::ITEMS
-                        .iter()
-                        .find(|v| v.2 == k)
-                        .map_or("", |v| v.0),
+        ui_section_card(
+            ui,
+            "Inspector",
+            None,
+            |_| {},
+            |ui| {
+                ui.label("Position");
+                ui_select(
+                    ui,
+                    "placement",
+                    &format!("{:?}", self.placement),
+                    ui.available_width().min(280.),
+                    &mut self.placement,
+                    &[
+                        (Placement::Right, "Right"),
+                        (Placement::Left, "Left"),
+                        (Placement::Bottom, "Bottom"),
+                        (Placement::Floating, "Floating"),
+                        (Placement::Detached, "Detached"),
+                    ],
                 );
-                if i > 0 && ui.small_button("Move earlier").clicked() {
-                    self.toolbar.swap(i, i - 1)
-                }
-                if ui.small_button("Remove").clicked() {
-                    self.toolbar.retain(|&x| x != k)
-                }
-            });
-        }
-        for (pos, id) in self.order.into_iter().enumerate() {
-            ui.push_id(id, |ui| {
-                ui.horizontal(|ui| {
-                    let mut on = !self.hidden[id];
-                    if ui.checkbox(&mut on, LINKS[id].2).changed() {
-                        self.hidden[id] = !on;
-                    }
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add_enabled(pos + 1 < LINKS.len(), Button::new("↓"))
-                            .on_hover_text("Move down")
-                            .clicked()
-                        {
-                            self.order.swap(pos, pos + 1)
-                        }
-                        if ui
-                            .add_enabled(pos > 0, Button::new("↑"))
-                            .on_hover_text("Move up")
-                            .clicked()
-                        {
-                            self.order.swap(pos, pos - 1)
-                        }
+            },
+        );
+        ui.add_space(SPACE_SM);
+        ui_section_card(
+            ui,
+            "Toolbar",
+            Some("Add toolbar actions in Shortcuts."),
+            |_| {},
+            |ui| {
+                for (i, k) in self.toolbar.clone().into_iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            commands::ITEMS
+                                .iter()
+                                .find(|v| v.2 == k)
+                                .map_or("", |v| v.0),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_button(ui, Icon::Close, "Remove").clicked() {
+                                self.toolbar.retain(|&x| x != k);
+                            } else if let Some(j) = move_target(ui, i, self.toolbar.len()) {
+                                self.toolbar.swap(i, j)
+                            }
+                        });
                     });
-                });
-            });
-        }
+                }
+            },
+        );
+        ui.add_space(SPACE_SM);
+        ui_section_card(
+            ui,
+            "Sidebar",
+            None,
+            |_| {},
+            |ui| {
+                for (pos, id) in self.order.into_iter().enumerate() {
+                    ui.push_id(id, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut on = !self.hidden[id];
+                            if ui_toggle(ui, &mut on, LINKS[id].2).changed() {
+                                self.hidden[id] = !on;
+                            }
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if let Some(j) = move_target(ui, pos, COUNT) {
+                                    self.order.swap(pos, j)
+                                }
+                            });
+                        })
+                    });
+                }
+            },
+        );
     }
 }
+fn saved_view_active(ws: &Workspace, name: &str) -> bool {
+    matches!(ws.view(), View::Library | View::Database)
+        && ws.views[name].is_active_saved(&ws.db, ws.view() == View::Database)
+}
+
 impl App {
     pub(super) fn open_external(&mut self, i: usize, reveal: bool) {
         let n = &self.g.nodes[i];
@@ -183,6 +224,85 @@ impl App {
                 .notify(&format!("Could not open the file · {e}"), true)
         }
     }
+    fn reload_prompt(&mut self, ui: &mut Ui) {
+        ui.label("This discards layout and session changes made in this read-only window.");
+        ui.allocate_ui_with_layout(
+            vec2(ui.available_width(), CONTROL_MD),
+            Layout::right_to_left(Align::Center).with_main_wrap(true),
+            |ui| {
+                if ui_button(ui, "Discard & reload", ButtonVariant::Danger).clicked() {
+                    self.platform.confirm_reload = false;
+                    self.pending_root = Some(self.root.clone());
+                }
+                if ui_button(ui, "Cancel", ButtonVariant::Ghost).clicked() {
+                    self.platform.confirm_reload = false;
+                }
+            },
+        );
+    }
+    /// The navigation column's layout this frame. `panels` and the checks
+    /// that must know where the inspector goes before it is drawn share it;
+    /// `probe` names the throwaway Ui that reads the shared width animation.
+    fn side_layout(&self, ctx: &Context, probe: &'static str) -> SideLayout {
+        let width = ctx.content_rect().width();
+        let split = self.ws.dock.has_columns();
+        let compact = width < if split { 1060. } else { 820. };
+        let expanded = self.sidebar && (!compact || self.ws.section != 1 && self.nav_popup);
+        let seconds = if self.ws.reduced_motion || compact || !tokens().motion_transitions {
+            0.
+        } else {
+            PANEL_TIME
+        };
+        // The side panel needs its animated width before it creates its own Ui.
+        let animation = Ui::new(
+            ctx.clone(),
+            Id::new(probe),
+            UiBuilder::new().max_rect(Rect::ZERO),
+        );
+        let t = ink_value(
+            &animation,
+            Id::new("sidebar-open"),
+            f32::from(expanded),
+            seconds,
+        );
+        let nav_w = lerp(RAIL..=self.ws.nav_width.min((width - 360.).max(226.)), t);
+        SideLayout {
+            width,
+            split,
+            compact,
+            expanded,
+            t,
+            nav_w,
+        }
+    }
+    /// Whether `panels` draws the inspector this frame, decided by its own
+    /// layout rules before it runs: zen, search, selection, placement and
+    /// whether the current width still docks it.
+    pub(super) fn inspector_visible(&self, ctx: &Context) -> bool {
+        let indexing = self.worker.is_none()
+            && (!self.error.is_empty()
+                || self.platform.rebuilding
+                || !self.storage_error.is_empty());
+        let searching = self.ws.section == 1 && (self.worker.is_some() || !self.g.nodes.is_empty());
+        if indexing
+            || self.zen
+            || searching
+            || self.selected.is_none()
+            || !self.ws.right
+            || self.details_at > ctx.input(|i| i.time)
+        {
+            return false;
+        }
+        match self.ws.navigation.placement {
+            Placement::Bottom | Placement::Detached | Placement::Floating => true,
+            _ => {
+                self.inspector_popup || {
+                    let l = self.side_layout(ctx, "sidebar-motion-probe");
+                    inspector_room(l.width, l.nav_w, l.split) >= 268.
+                }
+            }
+        }
+    }
     pub(super) fn panels(&mut self, ctx: &Context) -> bool {
         if self.worker.is_none()
             && (!self.error.is_empty()
@@ -192,20 +312,13 @@ impl App {
             return false;
         }
         if self.platform.confirm_reload {
-            let confirm = Modal::new(Id::new("reload-workspace")).show(ctx, |ui| {
-                ui.set_max_width((ctx.content_rect().width() - 48.).clamp(200., 380.));
-                ui.heading("Reload saved workspace?");
-                ui.label("This discards layout and session changes made in this read-only window.");
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button("Cancel").clicked() {
-                        self.platform.confirm_reload = false;
-                    }
-                    if ui.button("Discard changes and reload").clicked() {
-                        self.platform.confirm_reload = false;
-                        self.pending_root = Some(self.root.clone());
-                    }
-                });
-            });
+            let confirm = ui_modal(
+                ctx,
+                Id::new("reload-workspace"),
+                "Reload saved layout?",
+                380.,
+                |ui| self.reload_prompt(ui),
+            );
             if confirm.should_close() {
                 self.platform.confirm_reload = false;
             }
@@ -217,77 +330,85 @@ impl App {
             || (!self.error.is_empty() && self.worker.is_some())
         {
             TopBottomPanel::bottom("message")
-                .frame(egui_frame(tokens().panel, 6))
+                // The window ground shows through, shaped to the window's corners.
+                .frame(eframe::egui::Frame::NONE.inner_margin(6))
+                .show_separator_line(false)
                 .show(ctx, |ui| {
-                    if !self.storage_error.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            glyph(ui, Icon::Warning, tokens().warning);
-                            ui.label(format!("Read-only session · {}", self.storage_error));
-                            if ui.button("Reload saved workspace…").clicked() {
-                                self.platform.confirm_reload = true;
-                            }
-                        });
-                    }
-                    if !self.save_error.is_empty() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(format!("Save failed · {}", self.save_error));
-                            if ui.button("Retry save").clicked() {
-                                self.save_error = self.checkpoint().err().unwrap_or_default();
-                            }
-                        });
-                    }
-                    if self.restore_error {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(
+                    ui_card(ui, SPACE_MD, |ui| {
+                        ui.set_width(ui.available_width());
+                        if !self.storage_error.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                glyph(ui, Icon::Warning, tokens().warning);
+                                ui.label(format!("Read-only session · {}", self.storage_error));
+                                if ui_button(ui, "Reload saved layout…", ButtonVariant::Secondary)
+                                    .clicked()
+                                {
+                                    self.platform.confirm_reload = true;
+                                }
+                            });
+                        }
+                        if !self.save_error.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(format!("Save failed · {}", self.save_error));
+                                if ui_button(ui, "Retry save", ButtonVariant::Secondary).clicked() {
+                                    self.save_error = self.checkpoint().err().unwrap_or_default();
+                                }
+                            });
+                        }
+                        if self.restore_error {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
                                 "Could not read saved settings. Session changes won’t be saved.",
                             );
-                            if ui
-                                .add_enabled(
+                                if ui_button_enabled(
+                                    ui,
                                     self.writer.is_some(),
-                                    Button::new("Back up and reset"),
+                                    "Back up and reset",
+                                    ButtonVariant::Secondary,
                                 )
                                 .clicked()
-                            {
-                                self.recover_workspace();
-                            }
-                            if !self.platform.backup_error.is_empty() {
-                                ui.colored_label(tokens().warning, &self.platform.backup_error);
-                            }
-                        });
-                    }
-                    if self.platform.rebuilding {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label("Rebuilding index…");
-                        });
-                    } else if !self.error.is_empty() && self.worker.is_some() {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(&self.error);
-                            if ui.button("Retry indexing").clicked() {
-                                self.execute(Action::Rebuild, ctx);
-                            }
-                            if icon_button(ui, Icon::Close, "Dismiss").clicked() {
-                                self.error.clear();
-                            }
-                        });
-                    }
+                                {
+                                    self.repair_workspace();
+                                }
+                                if !self.platform.backup_error.is_empty() {
+                                    ui.colored_label(tokens().warning, &self.platform.backup_error);
+                                }
+                            });
+                        }
+                        if self.platform.rebuilding {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Rebuilding index…");
+                            });
+                        } else if !self.error.is_empty() && self.worker.is_some() {
+                            ui.horizontal_wrapped(|ui| {
+                                glyph(ui, Icon::Warning, tokens().warning);
+                                ui.label(&self.error);
+                                if ui_button(ui, "Retry indexing", ButtonVariant::Secondary)
+                                    .clicked()
+                                {
+                                    self.execute(Action::Rebuild, ctx);
+                                }
+                                if icon_button(ui, Icon::Close, "Dismiss").clicked() {
+                                    self.error.clear();
+                                }
+                            });
+                        }
+                    });
                 });
         }
 
         if self.zen {
             return false;
         }
-        let width = ctx.content_rect().width();
-        let split = self.ws.dock.has_columns();
-        let compact = width < if split { 1060. } else { 820. };
-        let expanded = self.sidebar && (!compact || self.ws.section != 1 && self.nav_popup);
-        let seconds = if self.ws.reduced_motion || compact {
-            0.
-        } else {
-            PANEL_TIME
-        };
-        let t = ctx.animate_bool_with_time(Id::new("sidebar-open"), expanded, seconds);
-        let nav_w = lerp(RAIL..=self.ws.nav_width.min((width - 360.).max(226.)), t);
+        let SideLayout {
+            width,
+            split,
+            compact,
+            expanded,
+            t,
+            nav_w,
+        } = self.side_layout(ctx, "sidebar-motion");
         let margin = Margin {
             left: GAP,
             right: 0,
@@ -308,27 +429,26 @@ impl App {
                 }
             });
         if self.ws.section == 1 && (self.worker.is_some() || !self.g.nodes.is_empty()) {
-            CentralPanel::default()
-                .frame(surface(tokens().bg, 16).outer_margin(GAP))
-                .show(ctx, |ui| {
-                    let reserve = chrome::reserve(ui);
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 36. - reserve).max(40.);
-                        ui.allocate_ui_with_layout(
-                            vec2(w, 34.),
-                            Layout::top_down(Align::Min),
-                            |ui| self.search_bar(ui),
-                        );
-                        if icon_button(ui, Icon::Close, "Close search   Esc").clicked() {
-                            self.close_search()
-                        }
+            chrome::main_pane(ctx, |ui| {
+                ui.set_min_size(ui.available_size());
+                chrome::clear_caption(ui);
+                let pad = if ui.available_width() < 680. { 14 } else { 24 };
+                eframe::egui::Frame::NONE
+                    .inner_margin(Margin {
+                        left: pad,
+                        right: pad,
+                        top: 8,
+                        bottom: 20,
+                    })
+                    .show(ui, |ui| {
+                        workspace_column(ui, 900., Id::new("search-view"), |ui| {
+                            self.search_workspace(ui);
+                        });
                     });
-                    ui.add_space(8.);
-                    self.search_panel(ui);
-                });
+            });
             return true;
         }
-        let max = width - nav_w - if split { 804. } else { 490. };
+        let max = inspector_room(width, nav_w, split);
         self.inspector_docks = max >= 268.;
         if let Some(i) = self.selected.filter(|_| self.ws.right) {
             let delay = self.details_at - ctx.input(|i| i.time);
@@ -341,9 +461,18 @@ impl App {
                 self.inspector_docks = true;
                 TopBottomPanel::bottom("bottom-inspector")
                     .resizable(true)
+                    .frame(eframe::egui::Frame::NONE.outer_margin(Margin {
+                        top: 0,
+                        ..chrome::pane_margin(ctx, ctx.available_rect())
+                    }))
+                    .show_separator_line(false)
                     .default_height(220.)
                     .max_height(ctx.content_rect().height() * 0.5)
-                    .show(ctx, |ui| self.inspector(ui, i));
+                    .show(ctx, |ui| {
+                        floating(ui, Margin::ZERO, tokens().sidebar, 12, |ui| {
+                            self.inspector(ui, i)
+                        })
+                    });
                 return false;
             }
             if placement == Placement::Detached {
@@ -356,12 +485,24 @@ impl App {
                         .with_min_inner_size([260., 220.]),
                     |ctx, class| {
                         if class == ViewportClass::Embedded {
-                            Window::new("Inspector").show(ctx, |ui| self.inspector(ui, i));
+                            Window::new("Inspector")
+                                .frame(
+                                    popup_frame()
+                                        .inner_margin(12)
+                                        .corner_radius(radius_lg() as u8),
+                                )
+                                .show(ctx, |ui| self.inspector(ui, i));
                         } else {
                             if ctx.input(|i| i.viewport().close_requested()) {
                                 self.ws.right = false;
                             }
-                            CentralPanel::default().show(ctx, |ui| self.inspector(ui, i));
+                            CentralPanel::default()
+                                .frame(egui_frame(tokens().window, GAP))
+                                .show(ctx, |ui| {
+                                    floating(ui, Margin::ZERO, tokens().sidebar, 12, |ui| {
+                                        self.inspector(ui, i)
+                                    })
+                                });
                         }
                     },
                 );
@@ -370,6 +511,11 @@ impl App {
             if placement == Placement::Floating {
                 self.inspector_docks = true;
                 Window::new("Inspector")
+                    .frame(
+                        popup_frame()
+                            .inner_margin(12)
+                            .corner_radius(radius_lg() as u8),
+                    )
                     .default_width(self.ws.inspector_width)
                     .default_height(400.)
                     .constrain_to(ctx.content_rect())
@@ -412,15 +558,48 @@ impl App {
                     .title_bar(false)
                     .resizable(false)
                     .anchor(Align2::RIGHT_TOP, [-12., 12.])
-                    .frame(surface(tokens().elevated, 12))
+                    .frame(eframe::egui::Frame::NONE)
                     .show(ctx, |ui| {
-                        ui.set_width(self.ws.inspector_width.min(width - 54.));
-                        ui.set_height((ctx.content_rect().height() - 64.).max(120.));
-                        self.inspector(ui, i)
+                        squircle_floating_panel(
+                            ui,
+                            tokens().elevated,
+                            Stroke::new(1_f32, tokens().strong),
+                            radius_lg(),
+                            Margin::same(12),
+                            |ui| {
+                                ui.set_width(self.ws.inspector_width.min((width - 54.).max(1.)));
+                                ui.set_height((ctx.content_rect().height() - 64.).max(120.));
+                                self.inspector(ui, i)
+                            },
+                        );
                     });
             }
         }
         false
+    }
+    fn search_workspace(&mut self, ui: &mut Ui) {
+        let mut close = false;
+        ui_page_header(
+            ui,
+            Icon::Search,
+            "Search",
+            Some("Search notes by title, path, metadata, tags, or body"),
+            |ui| {
+                if ui.available_width() > 450. {
+                    ui_keycap(ui, "Esc");
+                }
+                close = ui_icon_text_button(ui, Icon::Close, "Close", ButtonVariant::Ghost)
+                    .on_hover_text("Close search   Esc")
+                    .clicked();
+            },
+        );
+        if close {
+            self.close_search();
+            return;
+        }
+        self.search_bar(ui);
+        ui.add_space(SPACE_SM);
+        self.search_panel(ui);
     }
     fn navigation(&mut self, ui: &mut Ui, wide: bool, compact: bool) {
         let ctx = ui.ctx().clone();
@@ -447,22 +626,55 @@ impl App {
                             .font(semibold(19.))
                             .color(tokens().text),
                     );
-                    icon_menu(ui, Icon::ChevronDown, "Vault and workspace", |ui| {
+                    icon_menu(ui, Icon::ChevronDown, "Space and layout", |ui| {
                         ui.set_max_width(280.);
-                        ui.label(this.root.display().to_string());
-                        for (action, label) in [
-                            (Action::NewNote, "New note"),
-                            (Action::Open, "Open note"),
-                            (Action::Palette, "Commands"),
-                            (Action::Layouts, "Save or restore workspace"),
-                            (Action::Rebuild, "Rebuild index"),
+                        let path = this.root.display().to_string();
+                        eframe::egui::Frame::NONE
+                            .inner_margin(Margin::symmetric(8, 5))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    Label::new(
+                                        RichText::new(&path)
+                                            .font(medium(12.))
+                                            .color(tokens().secondary),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&path);
+                            });
+                        ui_menu_separator(ui);
+                        for (action, label, icon) in [
+                            (Action::NewNote, "New note", Icon::Plus),
+                            (Action::Open, "Open note", Icon::File),
+                            (Action::Palette, "Commands", Icon::Code),
+                            (Action::Layouts, "Save or restore layout", Icon::Layers),
+                            (Action::Rebuild, "Rebuild index", Icon::Refresh),
                         ] {
-                            if ui.button(label).clicked() {
+                            if ui_menu_item(
+                                ui,
+                                Some(icon),
+                                label,
+                                this.ws.keys.binding(action),
+                                false,
+                                true,
+                            )
+                            .clicked()
+                            {
                                 this.execute(action, &ctx);
                                 ui.close()
                             }
                         }
-                        if ui.button("Open local folder…").clicked() {
+                        ui_menu_separator(ui);
+                        if ui_menu_item(
+                            ui,
+                            Some(Icon::FolderOpen),
+                            "Open local folder…",
+                            "",
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
                             ui.close();
                             this.pick_vault(ui.ctx())
                         }
@@ -496,7 +708,7 @@ impl App {
                     if wide {
                         ui.horizontal(|ui| {
                             ui.add_space(6.);
-                            caption(ui, "WORKSPACE")
+                            caption(ui, "SPACE")
                         });
                         ui.add_space(2.)
                     }
@@ -552,7 +764,7 @@ impl App {
                 }
             }
         };
-        let footer = if wide { h + 34. } else { h + 6. };
+        let footer = h + 6.;
         let body = (height - footer).max(36.);
         ui.allocate_ui_with_layout(
             vec2(ui.available_width(), body),
@@ -606,7 +818,7 @@ impl App {
                             2 => this.bookmarks(ui),
                             3 => this.tags(ui),
                             4 => {
-                                context_heading(ui, "GRAPH CONTROLS", |_| {});
+                                context_heading(ui, "NETWORK CONTROLS", |_| {});
                                 ScrollArea::vertical().show(ui, |ui| this.graph_controls(ui));
                             }
                             5 if !this.ws.views.is_empty() => {
@@ -619,13 +831,13 @@ impl App {
                                             &name,
                                             "",
                                             None,
-                                            this.ws.views[&name] == this.ws.db,
+                                            saved_view_active(&this.ws, &name),
                                         )
                                         .on_hover_text(&name)
                                         .clicked()
                                         {
-                                            this.ws.db = this.ws.views[&name].clone();
-                                            this.show_view(View::Database)
+                                            let saved = this.ws.views[&name].clone();
+                                            this.restore_saved_view(saved, true);
                                         }
                                     }
                                 });
@@ -657,31 +869,6 @@ impl App {
             self.nav_popup = false;
             self.show_view(View::Settings)
         }
-        if wide && !self.ws.navigation.hide_status {
-            ui.horizontal(|ui| {
-                ui.add_space(8.);
-                let (r, _) = ui.allocate_exact_size(vec2(8., 15.), Sense::hover());
-                let (c, label) = if !self.error.is_empty() {
-                    (tokens().warning, "Check index".into())
-                } else if self.worker.is_none() || self.platform.rebuilding {
-                    (tokens().muted, "Indexing…".into())
-                } else if self.feed.live() {
-                    (
-                        tokens().success,
-                        format!("Live   ·   {} notes", self.g.notes),
-                    )
-                } else {
-                    (tokens().warning, "Watch inactive".into())
-                };
-                ui.painter().circle_filled(r.center(), 3., c);
-                ui.small(label).on_hover_text(format!(
-                    "{} links · {} unresolved\n{}",
-                    self.g.links,
-                    self.g.missing,
-                    self.root.display()
-                ));
-            });
-        }
     }
     fn inspector(&mut self, ui: &mut Ui, i: usize) {
         chrome::clear_caption(ui);
@@ -696,7 +883,7 @@ impl App {
             "Properties",
             "Related notes",
             "Unlinked mentions",
-            "Local graph",
+            "Map",
             "Conflict",
         ];
         let eligible = |index| match index {
@@ -752,19 +939,22 @@ impl App {
                 )
                 .on_hover_text(&n.path);
             }
-            if n.kind == Kind::Note && ui.button("Open note").clicked() {
+            if n.kind == Kind::Note
+                && ui_button(ui, "Open note", ButtonVariant::Secondary).clicked()
+            {
                 self.open_note(i, None, 0)
             }
         }
         ui.add_space(4.);
-        ComboBox::from_id_salt("inspector-section")
-            .selected_text(labels[self.ws.inspector])
-            .width(ui.available_width())
-            .show_ui(ui, |ui| {
-                for k in choices {
-                    ui.selectable_value(&mut self.ws.inspector, k, labels[k]);
-                }
-            });
+        let options: Vec<_> = choices.into_iter().map(|k| (k, labels[k])).collect();
+        ui_select(
+            ui,
+            "inspector-section",
+            labels[self.ws.inspector],
+            ui.available_width(),
+            &mut self.ws.inspector,
+            &options,
+        );
         ui.add_space(6.);
         let section = self.ws.inspector;
         if section == 5 {
@@ -778,24 +968,31 @@ impl App {
         ScrollArea::vertical()
             .id_salt((&n.path, section))
             .show(ui, |ui| {
-                if self.frame.pinned.get(i) == Some(&true) && ui.button("Unpin").clicked() {
+                if self.frame.pinned.get(i) == Some(&true)
+                    && ui_button(ui, "Unpin", ButtonVariant::Secondary).clicked()
+                {
                     self.pin(i, None)
                 }
                 match section {
                     0 => {
-                        ui.toggle_value(&mut self.reader.source, "Source");
+                        ui_segmented(
+                            ui,
+                            "reader-source",
+                            &mut self.reader.source,
+                            &[(false, "Formatted"), (true, "Source")],
+                        );
                         self.read_note(ui, i);
                     }
                     1 => self.note_outline(ui, i),
                     2 | 3 => self.note_links(ui, i, section == 2),
                     4 => {
-                        surface(tokens().panel, 10).show(ui, |ui| {
+                        ui_card(ui, SPACE_MD, |ui| {
                             ui.set_width(ui.available_width());
                             self.note_properties(ui, i);
                         });
                     }
                     7 => {
-                        if ui.button("Open local graph beside").clicked() {
+                        if ui_button(ui, "Open map beside", ButtonVariant::Secondary).clicked() {
                             self.visit(
                                 Place {
                                     view: View::Graph,
@@ -818,35 +1015,104 @@ impl App {
         self.contributions_for(ui, extensions::Slot::Context, Some(i));
         let kind = self.g.nodes[i].kind;
         if kind == Kind::Note {
-            if ui.button("Find connection").clicked() {
+            if ui_menu_item(ui, Some(Icon::Link), "Find connection", "", false, true).clicked() {
                 self.show_graph(false);
                 self.begin_route(i);
                 ui.close()
             }
-            if ui.button("Open in Obsidian").clicked() {
+            if ui_menu_item(
+                ui,
+                Some(Icon::External),
+                "Open in Obsidian",
+                "",
+                false,
+                true,
+            )
+            .clicked()
+            {
                 self.open_external(i, false);
                 ui.close()
             }
         }
-        if kind != Kind::Ghost && ui.button("Reveal in Explorer").clicked() {
+        if kind != Kind::Ghost
+            && ui_menu_item(
+                ui,
+                Some(Icon::Folder),
+                "Reveal in Explorer",
+                "",
+                false,
+                true,
+            )
+            .clicked()
+        {
             self.open_external(i, true);
             ui.close()
         }
-        if ui.button("Bookmark").clicked() {
+        if ui_menu_item(ui, Some(Icon::Bookmark), "Bookmark", "", false, true).clicked() {
             self.bookmark();
             ui.close()
         }
     }
 }
+pub(super) fn limit_chars(value: &mut String, max: usize) {
+    if let Some((end, _)) = value.char_indices().nth(max) {
+        value.truncate(end);
+    }
+}
+
+pub(super) fn workspace_column(ui: &mut Ui, width: f32, id: Id, body: impl FnOnce(&mut Ui)) {
+    let mut rect = ui.available_rect_before_wrap();
+    rect = rect.shrink2(vec2(((rect.width() - width) * 0.5).max(0.), 0.));
+    ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
+        ui.set_width(rect.width());
+        ui.multiply_opacity(0.88 + 0.12 * page_entrance(ui, id));
+        body(ui);
+    });
+}
+
+fn move_target(ui: &mut Ui, i: usize, len: usize) -> Option<usize> {
+    let down = ui
+        .add_enabled_ui(i + 1 < len, |ui| {
+            icon_button(ui, Icon::ChevronDown, "Move down")
+        })
+        .inner
+        .clicked();
+    let up = ui
+        .add_enabled_ui(i > 0, |ui| icon_button(ui, Icon::ChevronUp, "Move up"))
+        .inner
+        .clicked();
+    if down {
+        Some(i + 1)
+    } else if up {
+        i.checked_sub(1)
+    } else {
+        None
+    }
+}
+
+/// A side pane: `margin` apart from its neighbours, flush with the window edges it meets.
 fn floating(ui: &mut Ui, margin: Margin, color: Color32, pad: i8, content: impl FnOnce(&mut Ui)) {
-    let rect = ui.max_rect() - margin;
-    ui.painter().rect(
+    let area = ui.max_rect();
+    let edge = chrome::pane_margin(ui.ctx(), area);
+    let margin = Margin {
+        left: margin.left.min(edge.left),
+        right: margin.right.min(edge.right),
+        top: margin.top.min(edge.top),
+        bottom: margin.bottom.min(edge.bottom),
+    };
+    let rect = area - margin;
+    let p = ui.painter();
+    p.add(chrome::pane_fill(ui.ctx(), rect, radius_lg(), color));
+    p.add(chrome::pane_stroke(
+        ui.ctx(),
         rect,
-        tokens().radius,
-        color,
+        radius_lg(),
         Stroke::new(1_f32, tokens().border),
-        StrokeKind::Inside,
-    );
+    ));
+    // The top-edge highlight belongs to panes that float clear of the window's top edge.
+    if rect.top() > ui.ctx().content_rect().top() + 0.5 {
+        sheen(p, rect, radius_lg());
+    }
     let mut child = ui.new_child(UiBuilder::new().max_rect(rect.shrink(pad as f32)));
     child.set_clip_rect(rect.shrink(2.));
     content(&mut child);
@@ -877,6 +1143,21 @@ fn obsidian_uri_encodes_vault_and_path() {
     );
 }
 #[test]
+fn saved_view_sidebar_highlight_follows_the_current_surface() {
+    let mut ws = Workspace::default();
+    let saved = serde_json::from_str(r#"{"saved_in_collections":false}"#).unwrap();
+    ws.views.insert("Reading".into(), saved);
+    ws.tabs[0].page.view = View::Library;
+    assert!(saved_view_active(&ws, "Reading"));
+    ws.tabs[0].page.view = View::Database;
+    assert!(!saved_view_active(&ws, "Reading"));
+    ws.views.insert("Legacy".into(), Default::default());
+    assert!(saved_view_active(&ws, "Legacy"));
+    ws.tabs[0].page.view = View::Note;
+    assert!(!saved_view_active(&ws, "Legacy"));
+}
+
+#[test]
 fn legacy_sidebar_lists_map_onto_the_remaining_links() {
     // Saved with 12 links: Home, Search, Library, Bookmarks, Recently opened, Tags, Graph,
     // Database, Canvas, Knowledge health, Learning paths, Extensions.
@@ -892,9 +1173,9 @@ fn legacy_sidebar_lists_map_onto_the_remaining_links() {
         labels,
         [
             "Extensions",
-            "Canvas",
-            "Database",
-            "Graph",
+            "Board",
+            "Collections",
+            "Network",
             "Tags",
             "Bookmarks",
             "Library",
@@ -914,4 +1195,14 @@ fn legacy_sidebar_lists_map_onto_the_remaining_links() {
         assert_eq!(fallback.order, Navigation::default().order, "{raw}");
     }
     assert!(SECTIONS.iter().all(|s| LINKS.iter().any(|l| l.0 == *s)));
+}
+
+#[test]
+fn legacy_status_preference_is_read_but_not_saved() {
+    let nav: Navigation = serde_json::from_str(r#"{"hide_status":true}"#).unwrap();
+    assert!(nav.hide_status);
+    assert!(serde_json::to_value(nav)
+        .unwrap()
+        .get("hide_status")
+        .is_none());
 }

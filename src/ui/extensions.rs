@@ -150,6 +150,35 @@ mod tests {
         assert!(Manifest::parse(&raw.replace("ui.theme", "ui.command"), false).is_err());
     }
     #[test]
+    fn desktop_extensions_safe_mode_clears_scrollbar() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        let mut right = 0.;
+        for _ in 0..2 {
+            let raw = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1100., 480.))),
+                ..Default::default()
+            };
+            let out = ctx.run(raw, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    right = ui.available_rect_before_wrap().right();
+                    app.extension_page(ui);
+                });
+            });
+            let edge = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == "Safe mode" => {
+                        Some(t.pos.x + t.galley.size().x)
+                    }
+                    _ => None,
+                })
+                .expect("Safe mode label");
+            assert!(right - edge >= SPACE_MD - 0.5, "clearance {}", right - edge);
+        }
+    }
+    #[test]
     fn builtin_controls_use_live_graph_and_active_provider() {
         let ctx = Context::default();
         let mut app = App::new(Default::default(), &ctx);
@@ -532,21 +561,26 @@ impl Host {
         }
         if let Some(d) = self.deadline {
             let left = d.saturating_duration_since(Instant::now());
-            TopBottomPanel::bottom("focus session").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.colored_label(
-                        tokens().accent,
-                        format!(
-                            "Focus   {:02}:{:02}",
-                            left.as_secs() / 60,
-                            left.as_secs() % 60
-                        ),
-                    );
-                    if ui.small_button("End session").clicked() {
-                        self.deadline = None;
-                    }
+            TopBottomPanel::bottom("focus session")
+                .frame(bottom_bar_frame())
+                .show(ctx, |ui| {
+                    bottom_bar_fill(ui);
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            tokens().accent,
+                            format!(
+                                "Focus   {:02}:{:02}",
+                                left.as_secs() / 60,
+                                left.as_secs() % 60
+                            ),
+                        );
+                        if ui_button_sized(ui, "End session", ButtonVariant::Ghost, CONTROL_SM)
+                            .clicked()
+                        {
+                            self.deadline = None;
+                        }
+                    });
                 });
-            });
             ctx.request_repaint_after(left.min(Duration::from_secs(1)));
         }
         false
@@ -588,45 +622,99 @@ impl App {
         }
     }
     pub(super) fn extensions_view(&mut self, ui: &mut Ui) {
-        egui_frame(tokens().bg, 16).show(ui, |ui| {
-            ui.set_max_width(ui.available_width().min(920.));
-            ScrollArea::vertical()
-                .id_salt("extensions")
-                .show(ui, |ui| self.extension_list(ui));
+        let pad = if ui.available_width() < 620. { 14 } else { 24 };
+        egui_frame(tokens().bg, pad).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().min(920.), ui.available_height()),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        self.extension_page(ui);
+                    },
+                );
+            });
         });
     }
+    fn extension_page(&mut self, ui: &mut Ui) {
+        let community = self.lua.community;
+        ScrollArea::vertical()
+            .id_salt(("extensions", community))
+            .show(ui, |ui| {
+                eframe::egui::Frame::NONE
+                    .inner_margin(Margin {
+                        right: SPACE_MD as i8,
+                        ..Margin::ZERO
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.multiply_opacity(
+                            0.85 + 0.15
+                                * page_entrance(ui, ui.id().with(("extensions", community))),
+                        );
+                        ui.spacing_mut().item_spacing.y = SPACE_MD;
+                        let mut actions = |ui: &mut Ui, narrow: bool| {
+                            let tabs = |ui: &mut Ui, community: &mut bool| {
+                                ui_segmented(
+                                    ui,
+                                    "extensions-tabs",
+                                    community,
+                                    &[(false, "Installed"), (true, "Community")],
+                                )
+                            };
+                            if narrow {
+                                tabs(ui, &mut self.lua.community);
+                            }
+                            if self.platform.host.forced_safe {
+                                badge(ui, "Safe startup", tokens().warning);
+                            } else if ui_toggle(ui, &mut self.ws.extensions.safe, "Safe mode")
+                                .on_hover_text("Disable local extensions")
+                                .changed()
+                            {
+                                self.platform.host.reload(&self.ws.extensions);
+                                self.lua.invalidate();
+                                ui.ctx().request_repaint();
+                            }
+                            if !narrow {
+                                tabs(ui, &mut self.lua.community);
+                            }
+                        };
+                        let subtitle = Some(
+                            "Built-in capabilities, local Luau plugins, and community registries",
+                        );
+                        if ui.available_width() < 680. {
+                            ui_page_header(ui, Icon::Code, "Extensions", subtitle, |_| {});
+                            ui.horizontal_wrapped(|ui| actions(ui, true));
+                        } else {
+                            ui_page_header(ui, Icon::Code, "Extensions", subtitle, |ui| {
+                                actions(ui, false)
+                            });
+                        }
+                        if self.ws.extensions.safe || self.platform.host.forced_safe {
+                            squircle_panel(
+                                ui,
+                                tokens().warning.gamma_multiply(0.08),
+                                Stroke::NONE,
+                                radius_sm(),
+                                Margin::same(10),
+                                |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.colored_label(
+                                tokens().warning,
+                                "Safe mode is on. Local extensions and Luau plugins are paused.",
+                            );
+                                },
+                            );
+                        }
+                        if self.lua.community {
+                            self.community_ui(ui);
+                        } else {
+                            self.plugins_ui(ui);
+                            self.extension_list(ui);
+                        }
+                    });
+            });
+    }
     fn extension_list(&mut self, ui: &mut Ui) {
-        ui.label(
-            RichText::new("Extensions")
-                .font(semibold(26.))
-                .color(tokens().text),
-        );
-        if self.platform.host.forced_safe {
-            ui.colored_label(
-                tokens().warning,
-                "Safe startup · Local extensions are disabled until restart",
-            );
-        } else if ui
-            .checkbox(
-                &mut self.ws.extensions.safe,
-                "Safe mode · Disable local extensions",
-            )
-            .changed()
-        {
-            self.platform.host.reload(&self.ws.extensions);
-            self.lua.invalidate();
-            ui.ctx().request_repaint();
-        }
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.lua.community, false, "Installed");
-            ui.selectable_value(&mut self.lua.community, true, "Community");
-        });
-        ui.separator();
-        if self.lua.community {
-            self.community_ui(ui);
-            return;
-        }
-        self.plugins_ui(ui);
         let conflicts = self
             .extension_rows(Slot::Command)
             .into_iter()
@@ -637,56 +725,90 @@ impl App {
         let mut error = None;
         let mut reload = false;
         let mut provider = None;
-        ui.label("Local providers   ·   API 1 + 2");
-        ui.add_space(8.);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Built-in & Local Providers").font(semibold(16.)));
+            badge(ui, "API 1 + 2", tokens().muted);
+        });
+        let width = ui.available_width();
         ui.horizontal_wrapped(|ui| {
             ui.allocate_ui_with_layout(
-                vec2(ui.available_width().min(238.), 34.),
+                vec2((width - 470.).clamp(160., 260.).min(width), CONTROL_MD),
                 Layout::top_down(Align::Min),
-                |ui| filter_field(ui, &mut host.query, "Find extensions…"),
+                |ui| {
+                    field(
+                        ui,
+                        &mut host.query,
+                        "Find extensions…",
+                        ui.make_persistent_id("extension-filter"),
+                    )
+                },
             );
-            ComboBox::from_id_salt("category")
-                .selected_text(if host.category.is_empty() {
+            let mut choice = None;
+            ui_select_menu(
+                ui,
+                "category",
+                if host.category.is_empty() {
                     "All categories"
                 } else {
                     &host.category
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut host.category, String::new(), "All categories");
+                },
+                150.,
+                |ui| {
+                    if ui_menu_item(
+                        ui,
+                        None,
+                        "All categories",
+                        "",
+                        host.category.is_empty(),
+                        true,
+                    )
+                    .clicked()
+                    {
+                        choice = Some(String::new());
+                        ui.close();
+                    }
                     for name in host
                         .entries
                         .iter()
                         .map(|m| m.category.as_str())
                         .collect::<BTreeSet<_>>()
                     {
-                        ui.selectable_value(&mut host.category, name.into(), name);
+                        if ui_menu_item(ui, None, name, "", name == host.category, true).clicked() {
+                            choice = Some(name.to_owned());
+                            ui.close();
+                        }
                     }
-                });
+                },
+            );
+            if let Some(name) = choice {
+                host.category = name;
+            }
             if (!host.query.is_empty() || !host.category.is_empty())
-                && ui.button("Clear filters").clicked()
+                && ui_button(ui, "Clear filters", ButtonVariant::Ghost).clicked()
             {
                 host.query.clear();
                 host.category.clear();
             }
-            if ui.button("Install JSON…").clicked() {
-                if let Some(file) = rfd::FileDialog::new()
-                    .add_filter("Manifest", &["json"])
-                    .pick_file()
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if icon_button(ui, Icon::Refresh, "Reload all").clicked() {
+                    reload = true;
+                }
+                if ui_icon_text_button(ui, Icon::Plus, "Install JSON…", ButtonVariant::Secondary)
+                    .clicked()
                 {
-                    match super::platform::read_text(&file, 16384).and_then(|s| settings.install(s))
+                    if let Some(file) = rfd::FileDialog::new()
+                        .add_filter("Manifest", &["json"])
+                        .pick_file()
                     {
-                        Ok(manifest) => host.installed(manifest),
-                        Err(e) => error = Some(e),
+                        match super::platform::read_text(&file, 16384)
+                            .and_then(|s| settings.install(s))
+                        {
+                            Ok(manifest) => host.installed(manifest),
+                            Err(e) => error = Some(e),
+                        }
                     }
                 }
-            }
-            if ui
-                .button("Reload all")
-                .on_hover_text("Revalidate installed copies and stop any focus timer")
-                .clicked()
-            {
-                reload = true;
-            }
+            });
         });
         if let Some(message) = &host.feedback {
             let dismiss = ui
@@ -712,7 +834,13 @@ impl App {
             .cloned()
             .collect::<Vec<_>>()
         {
-            if ui.button(format!("Remove invalid copy · {id}")).clicked() {
+            if ui_button(
+                ui,
+                &format!("Remove invalid copy · {id}"),
+                ButtonVariant::Danger,
+            )
+            .clicked()
+            {
                 settings.remove(&id);
                 reload = true;
             }
@@ -732,14 +860,14 @@ impl App {
             let local = settings.local.contains_key(&m.id);
             let blocked = local && (settings.safe || host.forced_safe);
             let active = settings.enabled(&m.id, host.forced_safe);
-            ui.add_space(5.);
             ui.push_id(&m.id, |ui| {
-                surface(tokens().panel, 12).show(ui, |ui| {
+                ui_card(ui, 14., |ui| {
                     ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 5.;
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(&m.name)
-                                .font(semibold(16.))
+                                .font(semibold(15.))
                                 .color(tokens().text),
                         );
                         badge(
@@ -752,22 +880,18 @@ impl App {
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let operation = if active {
-                                "Disable"
-                            } else if blocked {
-                                "Safe mode"
-                            } else {
-                                "Enable"
-                            };
                             let help = if matches!(m.contributes, Contract::Many(_)) {
                                 "Adds independent entries alongside other providers."
                             } else {
                                 "One provider per feature. Enabling replaces its current provider."
                             };
+                            let mut enabled = active;
                             if ui
-                                .add_enabled(!blocked, Button::new(operation))
+                                .add_enabled_ui(!blocked, |ui| ui_toggle(ui, &mut enabled, ""))
+                                .inner
+                                .on_disabled_hover_text("Local providers are disabled in safe mode")
                                 .on_hover_text(help)
-                                .clicked()
+                                .changed()
                             {
                                 settings.toggle(m, &host.entries, active);
                                 host.runtime.revoke(&m.id);
@@ -775,9 +899,16 @@ impl App {
                                     host.deadline = None;
                                 }
                             }
+                            if blocked {
+                                badge(ui, "Safe mode", tokens().warning);
+                            }
                         });
                     });
-                    ui.label(&m.description);
+                    ui.label(
+                        RichText::new(&m.description)
+                            .size(13.)
+                            .color(tokens().secondary),
+                    );
                     for (id, key) in &conflicts {
                         if id.split_once(':').is_some_and(|(p, _)| p == m.id) {
                             ui.colored_label(
@@ -786,124 +917,183 @@ impl App {
                             );
                         }
                     }
-                    ui.small(format!(
-                        "{}   ·   {}   ·   v{}   ·   {}",
-                        m.category,
-                        m.author,
-                        m.version,
-                        if active { "Enabled" } else { "Disabled" }
-                    ));
-                    if local {
-                        ui.small(format!("Requests   {}", m.permissions.join("   ·   ")));
-                    }
-                    ui.collapsing("Permissions and settings", |ui| {
-                        ui.label(format!("{}   ·   API {} compatible", m.id, m.api_version));
-                        if !local {
-                            ui.label(m.permissions.join("   ·   "));
-                        }
-                        if ui
-                            .button("Reload provider")
-                            .on_hover_text(
-                                "Recheck the installed manifest and clear its running session",
-                            )
-                            .clicked()
-                        {
-                            provider = Some(m.id.clone());
-                        }
-                        if let Contract::Many(entries) = &m.contributes {
-                            for entry in entries {
-                                ui.small(entry.description(&m.id));
+                    ui.label(
+                        RichText::new(format!("{} · {} · v{}", m.category, m.author, m.version))
+                            .size(11.5)
+                            .color(tokens().muted),
+                    );
+                    ui_collapsible(
+                        ui,
+                        "provider-settings",
+                        "Permissions and settings",
+                        false,
+                        |ui| {
+                            ui.label(format!("{}   ·   API {} compatible", m.id, m.api_version));
+                            if !m.permissions.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("Permissions");
+                                    for permission in &m.permissions {
+                                        badge(ui, permission, tokens().muted);
+                                    }
+                                });
                             }
-                            ui.label("Private label prefix");
-                            ui.add(
-                                TextEdit::singleline(
-                                    &mut settings.private.entry(m.id.clone()).or_default().message,
+                            if let Contract::Many(entries) = &m.contributes {
+                                for entry in entries {
+                                    ui.small(entry.description(&m.id));
+                                }
+                                ui.label("Private label prefix");
+                                let message =
+                                    &mut settings.private.entry(m.id.clone()).or_default().message;
+                                if ui_text_input(
+                                    ui,
+                                    message,
+                                    "Label prefix",
+                                    Some(ui.available_width().min(320.)),
                                 )
-                                .char_limit(80),
-                            );
-                        }
-                        if let Contract::Exclusive(k) = m.contributes {
-                            match k {
-                                Timer => {
-                                    ui.add(
-                                        Slider::new(
-                                            &mut settings
-                                                .private
-                                                .entry(m.id.clone())
-                                                .or_default()
-                                                .minutes,
-                                            1..=120,
-                                        )
-                                        .text("Minutes"),
-                                    );
+                                .changed()
+                                {
+                                    *message = message.chars().take(80).collect();
                                 }
-                                Words => {
-                                    ui.add(
-                                        Slider::new(
-                                            &mut settings
-                                                .private
-                                                .entry(m.id.clone())
-                                                .or_default()
-                                                .wpm,
-                                            80..=600,
-                                        )
-                                        .text("Words per minute"),
-                                    );
-                                }
-                                Welcome => {
-                                    ui.add(
-                                        TextEdit::singleline(
-                                            &mut settings
-                                                .private
-                                                .entry(m.id.clone())
-                                                .or_default()
-                                                .message,
-                                        )
-                                        .char_limit(160),
-                                    );
-                                }
-                                _ => {}
                             }
-                        }
-                        if settings.private.contains_key(&m.id)
-                            && ui.button("Reset preferences").clicked()
-                        {
-                            settings.private.remove(&m.id);
-                            if matches!(m.contributes, Contract::Many(_)) {
-                                settings
-                                    .private
-                                    .entry(m.id.clone())
-                                    .or_default()
-                                    .message
-                                    .clear();
+                            if let Contract::Exclusive(k) = m.contributes {
+                                match k {
+                                    Timer => ui_setting_row(
+                                        ui,
+                                        "Focus duration",
+                                        "",
+                                        false,
+                                        &mut false,
+                                        |ui| {
+                                            let minutes = &mut settings
+                                                .private
+                                                .entry(m.id.clone())
+                                                .or_default()
+                                                .minutes;
+                                            let mut n = *minutes as u8;
+                                            if ui_slider_u8(ui, &mut n, 1..=120, " min").changed() {
+                                                *minutes = n.into();
+                                            }
+                                        },
+                                    ),
+                                    Words => ui_setting_row(
+                                        ui,
+                                        "Reading speed",
+                                        "",
+                                        false,
+                                        &mut false,
+                                        |ui| {
+                                            let wpm = &mut settings
+                                                .private
+                                                .entry(m.id.clone())
+                                                .or_default()
+                                                .wpm;
+                                            let mut n = usize::from(*wpm);
+                                            if ui_slider_usize(ui, &mut n, 80..=600, " wpm")
+                                                .changed()
+                                            {
+                                                *wpm = n as u16;
+                                            }
+                                        },
+                                    ),
+                                    Welcome => ui_setting_row(
+                                        ui,
+                                        "Greeting message",
+                                        "",
+                                        false,
+                                        &mut false,
+                                        |ui| {
+                                            let message = &mut settings
+                                                .private
+                                                .entry(m.id.clone())
+                                                .or_default()
+                                                .message;
+                                            if ui_text_input(
+                                                ui,
+                                                message,
+                                                "Welcome message",
+                                                Some(ui.available_width().min(360.)),
+                                            )
+                                            .changed()
+                                            {
+                                                *message = message.chars().take(160).collect();
+                                            }
+                                        },
+                                    ),
+                                    _ => {}
+                                }
                             }
-                        }
-                        if host.confirm.as_ref() == Some(&m.id) && ui.button("Cancel").clicked() {
-                            host.confirm = None;
-                        }
-                        if local
-                            && ui
-                                .button(if host.confirm.as_ref() == Some(&m.id) {
-                                    "Confirm uninstall"
-                                } else {
-                                    "Uninstall"
-                                })
+                            ui.horizontal_wrapped(|ui| {
+                                if ui_button(ui,"Reload",ButtonVariant::Secondary)
+                                .on_hover_text(
+                                    "Recheck the installed manifest and clear its running session",
+                                )
                                 .clicked()
-                        {
-                            if host.confirm.as_ref() == Some(&m.id) {
-                                settings.remove(&m.id);
-                                host.confirm = None;
-                                reload = true;
-                            } else {
-                                host.confirm = Some(m.id.clone())
+                            {
+                                provider = Some(m.id.clone());
                             }
-                        }
-                    });
+                                if settings.private.contains_key(&m.id)
+                                    && ui_button(ui, "Reset preferences", ButtonVariant::Secondary)
+                                        .clicked()
+                                {
+                                    settings.private.remove(&m.id);
+                                    if matches!(m.contributes, Contract::Many(_)) {
+                                        settings
+                                            .private
+                                            .entry(m.id.clone())
+                                            .or_default()
+                                            .message
+                                            .clear();
+                                    }
+                                }
+                                if local {
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let confirming = host.confirm.as_ref() == Some(&m.id);
+                                        if ui_button(
+                                            ui,
+                                            if host.confirm.as_ref() == Some(&m.id) {
+                                                "Confirm uninstall"
+                                            } else {
+                                                "Uninstall"
+                                            },
+                                            ButtonVariant::Danger,
+                                        )
+                                        .clicked()
+                                        {
+                                            if host.confirm.as_ref() == Some(&m.id) {
+                                                settings.remove(&m.id);
+                                                host.confirm = None;
+                                                reload = true;
+                                            } else {
+                                                host.confirm = Some(m.id.clone())
+                                            }
+                                        }
+                                        if confirming
+                                            && ui_button(ui, "Cancel", ButtonVariant::Ghost)
+                                                .clicked()
+                                        {
+                                            host.confirm = None;
+                                        }
+                                    });
+                                }
+                            });
+                        },
+                    );
                 });
             });
         }
         if visible == 0 {
-            ui.label("No matching extensions.");
+            ui_empty_state(
+                ui,
+                Icon::Filter,
+                "No matching extensions",
+                "Try a different name or category.",
+                |ui| {
+                    if ui_button(ui, "Clear filters", ButtonVariant::Secondary).clicked() {
+                        host.query.clear();
+                        host.category.clear();
+                    }
+                },
+            );
         }
         if reload {
             host.reload(settings);

@@ -7,6 +7,116 @@ struct Card {
     size: [f32; 2],
     group: bool,
 }
+
+enum BoardJump {
+    Card(usize),
+    Previous,
+}
+
+#[derive(Clone, Default)]
+struct BoardFind {
+    query: String,
+    rows: Vec<usize>,
+    cursor: usize,
+    indexed: usize,
+    previous: Option<([f32; 2], f32)>,
+}
+
+impl BoardFind {
+    fn refresh(&mut self, cards: &[Card]) {
+        let q = self.query.trim().to_lowercase();
+        self.rows.clear();
+        self.rows
+            .extend(cards.iter().enumerate().filter_map(|(i, c)| {
+                (q.is_empty() || c.path.to_lowercase().contains(&q)).then_some(i)
+            }));
+        self.cursor = 0;
+        self.indexed = cards.len();
+    }
+
+    fn popup(&mut self, ui: &mut Ui, cards: &[Card], g: &Graph) -> Option<BoardJump> {
+        let find = icon_button(ui, Icon::Search, "Find on this board");
+        let mut picked = None;
+        ui_popup_menu(
+            &find,
+            Some(286.),
+            PopupCloseBehavior::CloseOnClickOutside,
+            |ui| {
+                let opened = find.clicked();
+                if opened {
+                    self.query.clear();
+                }
+                let field = filter_field(ui, &mut self.query, "Find a card or group");
+                if opened {
+                    field.request_focus();
+                }
+                let reset = opened || field.changed() || self.indexed != cards.len();
+                if reset {
+                    self.refresh(cards);
+                }
+                if self.previous.is_some()
+                    && context_row(ui, Icon::Back, "Return to prior view", "", None, false)
+                        .clicked()
+                {
+                    picked = Some(BoardJump::Previous);
+                    ui.close();
+                    return;
+                }
+                let len = self.rows.len();
+                if len == 0 {
+                    ui.weak("No matching cards on this board.");
+                    return;
+                }
+                let before = self.cursor;
+                if field.has_focus() {
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowDown)) {
+                        self.cursor = (self.cursor + 1) % len;
+                    }
+                    if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowUp)) {
+                        self.cursor = (self.cursor + len - 1) % len;
+                    }
+                }
+                if !opened && field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    picked = Some(BoardJump::Card(self.rows[self.cursor]));
+                    ui.close();
+                    return;
+                }
+                let mut area = ScrollArea::vertical()
+                    .id_salt("board-find")
+                    .max_height(210.);
+                if reset || self.cursor != before {
+                    let pitch = 42. + ui.spacing().item_spacing.y;
+                    area =
+                        area.vertical_scroll_offset(self.cursor.saturating_sub(2) as f32 * pitch);
+                }
+                area.show_rows(ui, 42., len, |ui, range| {
+                    for row in range {
+                        let i = self.rows[row];
+                        let card = &cards[i];
+                        let (icon, kind) = if card.group {
+                            (Icon::Layers, "Group")
+                        } else if note_id(g, &card.path).is_some() {
+                            (Icon::File, "Note")
+                        } else {
+                            (Icon::Warning, "Unavailable")
+                        };
+                        let detail =
+                            format!("{kind} {}  ({:.0}, {:.0})", i + 1, card.xy[0], card.xy[1]);
+                        if context_row(ui, icon, &card.path, &detail, None, row == self.cursor)
+                            .on_hover_text(&card.path)
+                            .clicked()
+                        {
+                            picked = Some(BoardJump::Card(i));
+                            ui.close();
+                        }
+                    }
+                });
+            },
+        );
+        picked
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub(super) struct Board {
@@ -24,6 +134,8 @@ pub(super) struct Board {
     query: String,
     #[serde(skip)]
     name: String,
+    #[serde(skip)]
+    find: BoardFind,
 }
 impl Default for Board {
     fn default() -> Self {
@@ -37,10 +149,41 @@ impl Default for Board {
             connect: None,
             query: String::new(),
             name: String::new(),
+            find: BoardFind::default(),
         }
     }
 }
 impl Board {
+    pub(super) fn rename_path(&mut self, from: &str, to: &str) {
+        for card in &mut self.cards {
+            if !card.group && card.path == from {
+                card.path = to.into();
+            }
+        }
+        self.find.refresh(&self.cards);
+    }
+
+    fn reveal_card(&mut self, i: usize, viewport: Vec2) {
+        let Some(c) = self.cards.get(i) else {
+            return;
+        };
+        let size = Vec2::from(c.size);
+        let center = Vec2::from(c.xy) + size * 0.5;
+        if !center.is_finite() || !size.is_finite() || size.min_elem() <= 0. {
+            return;
+        }
+        if self.find.previous.is_none() {
+            self.find.previous = Some((self.pan, self.zoom));
+        }
+        self.zoom = ((viewport - Vec2::splat(48.)) / size)
+            .min_elem()
+            .clamp(0.02, 1.25);
+        self.pan = (viewport * 0.5 - center * self.zoom).into();
+        self.selected = Some(i);
+        self.connect = None;
+        self.fit_pending = false;
+    }
+
     pub fn add(&mut self, path: String) {
         self.zoom = self.zoom.clamp(0.02, 3.);
         let size = vec2(256., 148.);
@@ -88,7 +231,7 @@ impl Board {
     fn import(&mut self, bytes: &[u8], g: &Graph) -> Result<(), String> {
         let json: serde_json::Value = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         let mut ids = std::collections::HashMap::new();
-        for node in json["nodes"].as_array().ok_or("No Canvas nodes")? {
+        for node in json["nodes"].as_array().ok_or("No valid nodes in file")? {
             let Some(id) = node["id"].as_str() else {
                 continue;
             };
@@ -126,6 +269,7 @@ impl Board {
         Ok(())
     }
     fn fit(&mut self, size: Vec2) {
+        self.find.previous = None;
         let mut bounds = Rect::NOTHING;
         for c in &self.cards {
             bounds = bounds.union(Rect::from_min_size(c.xy.into(), c.size.into()));
@@ -141,6 +285,7 @@ impl Board {
         }
     }
     fn zoom_at(&mut self, point: Vec2, ratio: f32) {
+        self.find.previous = None;
         let pan = Vec2::from(self.pan);
         let old = self.zoom;
         self.zoom = (old * ratio).clamp(0.02, 3.);
@@ -229,12 +374,12 @@ fn draw_card(
     } else {
         tokens().border
     };
-    p.rect(
+    paint_squircle(
+        p,
         area,
-        8.,
+        radius_lg() * z.min(1.),
         fill,
         Stroke::new(if selected { 1.5_f32 } else { 1_f32 }, stroke),
-        StrokeKind::Inside,
     );
     let color = n.map_or(
         if c.group {
@@ -245,12 +390,13 @@ fn draw_card(
         |n| n.color(),
     );
     if z < 0.38 {
-        p.rect_filled(
+        paint_squircle_filled(
+            p,
             Rect::from_min_size(
                 area.min + vec2(3., 3.),
                 vec2((area.width() - 6.).max(0.), 2.),
             ),
-            2.,
+            radius_xs().min(2.),
             color,
         );
         return;
@@ -325,25 +471,29 @@ impl App {
         let viewport = ui.available_rect_before_wrap();
         let p = ui.painter_at(viewport);
         grid(&p, viewport, b.pan.into(), b.zoom);
-        let mut zoom = 1.;
+        let mut zoom = None;
         let mut fit = false;
         let mut import = false;
+        let mut locate = None;
         ui.add_space(12.);
         ui.horizontal(|ui| {
             ui.add_space(10.);
             let narrow = ui.available_width() < 340.;
-            egui_frame(tokens().elevated, 4)
-                .corner_radius(10.)
-                .stroke(Stroke::new(1_f32, tokens().border))
-                .show(ui, |ui| {
+            squircle_panel(
+                ui,
+                tokens().elevated,
+                Stroke::new(1_f32, tokens().border),
+                radius_md(),
+                Margin::same(4),
+                |ui| {
                     ui.spacing_mut().item_spacing.x = 2.;
-                    let add = ui
-                        .button("Add")
-                        .on_hover_text("Add note, group or Canvas file");
-                    Popup::menu(&add)
-                        .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-                        .show(|ui| {
-                            ui.set_width(290.);
+                    let add = ui_button_sized(ui, "Add", ButtonVariant::Secondary, CONTROL_SM)
+                        .on_hover_text("Add note, group or .canvas file");
+                    ui_popup_menu(
+                        &add,
+                        Some(280.),
+                        PopupCloseBehavior::CloseOnClickOutside,
+                        |ui| {
                             ui.label(
                                 RichText::new("Add a note")
                                     .font(semibold(14.))
@@ -376,8 +526,8 @@ impl App {
                                 }
                             });
                             ui.separator();
-                            ui.add(TextEdit::singleline(&mut b.name).hint_text("Group name"));
-                            if ui.button("Add group").clicked() {
+                            ui_text_input(ui, &mut b.name, "Group name", None);
+                            if ui_button(ui, "Add group", ButtonVariant::Primary).clicked() {
                                 let name = std::mem::take(&mut b.name);
                                 b.add(if name.trim().is_empty() {
                                     "Group".into()
@@ -389,26 +539,27 @@ impl App {
                                 c.size = [430., 310.];
                                 ui.close();
                             }
-                            if ui.button("Import .canvas").clicked() {
+                            if ui_button(ui, "Import .canvas", ButtonVariant::Ghost).clicked() {
                                 import = true;
                                 ui.close();
                             }
-                        });
+                        },
+                    );
+                    locate = b.find.popup(ui, &b.cards, &g);
                     if !narrow {
                         ui.separator();
                     }
                     if icon_button(ui, Icon::Minus, "Zoom out").clicked() {
-                        zoom = 1. / 1.2;
+                        zoom = Some(1. / 1.2);
                     }
-                    if ui
-                        .add(Button::new(format!("{:.0}%", b.zoom * 100.)).frame(false))
+                    if ui_chip_button(ui, &format!("{:.0}%", b.zoom * 100.), false)
                         .on_hover_text("Reset zoom")
                         .clicked()
                     {
-                        zoom = 1. / b.zoom;
+                        zoom = Some(1. / b.zoom);
                     }
                     if icon_button(ui, Icon::Plus, "Zoom in").clicked() {
-                        zoom = 1.2;
+                        zoom = Some(1.2);
                     }
                     if icon_button(ui, Icon::Fit, "Fit all cards").clicked() {
                         fit = true;
@@ -421,11 +572,12 @@ impl App {
                             b.connect = None;
                         }
                     }
-                });
+                },
+            );
         });
         if import {
             if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Canvas", &["canvas"])
+                .add_filter("JSON Canvas", &["canvas"])
                 .pick_file()
             {
                 let result = p
@@ -439,7 +591,7 @@ impl App {
                             && p.metadata().is_ok_and(|m| m.len() < 16_000_000)
                     })
                     .ok_or_else(|| {
-                        "Select a local .canvas file in this vault (under 16 MB)".to_string()
+                        "Select a local .canvas file in this space (under 16 MB)".to_string()
                     })
                     .and_then(|p| std::fs::read(p).map_err(|e| e.to_string()))
                     .and_then(|bytes| b.import(&bytes, &g));
@@ -454,6 +606,7 @@ impl App {
         let (rect, r) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
         let p = ui.painter_at(rect);
         if r.dragged() {
+            b.find.previous = None;
             b.pan = (Vec2::from(b.pan) + r.drag_delta()).into();
         }
         if r.clicked() {
@@ -464,7 +617,7 @@ impl App {
             b.fit_pending = false;
             b.fit(rect.size());
         }
-        if zoom != 1. {
+        if let Some(zoom) = zoom {
             b.zoom_at(rect.size() * 0.5, zoom);
         }
         if let Some(mouse) = ui
@@ -476,6 +629,18 @@ impl App {
                 b.zoom_at(mouse - rect.min, (delta * 0.003).exp());
             }
         }
+        if let Some(jump) = locate {
+            match jump {
+                BoardJump::Card(i) => b.reveal_card(i, rect.size()),
+                BoardJump::Previous => {
+                    if let Some((pan, zoom)) = b.find.previous.take() {
+                        b.pan = pan;
+                        b.zoom = zoom;
+                    }
+                }
+            }
+            ui.ctx().request_repaint();
+        }
         let origin = rect.min + Vec2::from(b.pan);
         let z = b.zoom;
         let cards: Vec<_> = b
@@ -484,23 +649,18 @@ impl App {
             .map(|c| Rect::from_min_size(origin + Vec2::from(c.xy) * z, Vec2::from(c.size) * z))
             .collect();
         if cards.is_empty() {
-            p.text(
-                rect.center() - vec2(0., 14.),
-                Align2::CENTER_CENTER,
-                "Start a canvas",
-                semibold(18.),
-                tokens().text,
+            let mut empty = ui.new_child(
+                UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(Layout::top_down(Align::Center)),
             );
-            let message = p.layout(
-                "Choose Add to place a note or group. Right-click a card to connect it.".into(),
-                FontId::proportional(14.),
-                tokens().secondary,
-                (rect.width() - 24.).clamp(1., 400.),
-            );
-            p.galley(
-                rect.center() + vec2(-message.size().x * 0.5, 8.),
-                message,
-                tokens().secondary,
+            empty.add_space((rect.height() * 0.5 - 92.).max(0.));
+            ui_empty_state(
+                &mut empty,
+                Icon::Canvas,
+                "Start a board",
+                "Choose Add to place a note or group. Right-click a card to connect it.",
+                |_| {},
             );
         }
         for &(a, d) in &b.edges {
@@ -562,16 +722,20 @@ impl App {
                         }
                     }
                 }
-                response.context_menu(|ui| {
-                    if ui.button("Connect to…").clicked() {
+                studio_context_menu(&response, 236., |ui| {
+                    if ui_menu_item(ui, Some(Icon::Link), "Connect to…", "", false, true).clicked()
+                    {
                         b.connect = Some(i);
                         ui.close()
                     }
-                    if ui.button("Disconnect").clicked() {
+                    if ui_menu_item(ui, Some(Icon::Minus), "Disconnect", "", false, true).clicked()
+                    {
                         b.edges.retain(|&(a, d)| a != i && d != i);
                         ui.close()
                     }
-                    if ui.button("Remove from canvas").clicked() {
+                    if ui_menu_item(ui, Some(Icon::Close), "Remove from board", "", false, true)
+                        .clicked()
+                    {
                         remove = Some(i);
                         ui.close()
                     }
@@ -650,4 +814,68 @@ fn more_than_six_additions_stay_distinct() {
                     .intersects(Rect::from_min_size(other.xy.into(), other.size.into())))
         );
     }
+}
+
+#[test]
+fn rename_updates_all_note_cards_and_find_but_leaves_groups_in_place() {
+    let mut board = Board::default();
+    for _ in 0..3 {
+        board.add("Old.md".into());
+    }
+    board.cards[1].group = true;
+    board.find.query = "New".into();
+    board.rename_path("Old.md", "archive/New.md");
+    assert_eq!(board.cards[1].path, "Old.md");
+    assert_eq!(board.find.rows, [0, 2]);
+}
+
+#[test]
+fn board_find_matches_placements_groups_and_missing_paths() {
+    let mut b = Board::default();
+    for path in ["A/Résumé.md", "Team", "A/Résumé.md", "Lost.md"] {
+        b.add(path.into());
+    }
+    b.cards[1].group = true;
+    for (query, ids) in [
+        (" RÉSUMÉ ", vec![0, 2]),
+        ("team", vec![1]),
+        ("lost", vec![3]),
+        ("absent", vec![]),
+    ] {
+        b.find.query = query.into();
+        b.find.refresh(&b.cards);
+        assert_eq!(b.find.rows, ids);
+    }
+    assert!(serde_json::to_value(&b).unwrap().get("find").is_none());
+}
+
+#[test]
+fn board_find_centers_one_instance_without_editing_links_or_layout() {
+    let mut b = Board::default();
+    b.add("same.md".into());
+    b.add("same.md".into());
+    b.edges.push((0, 1));
+    b.connect = Some(0);
+    b.cards[1].xy = [12000., -900.];
+    let view = vec2(540., 300.);
+    let old = (b.pan, b.zoom);
+    b.reveal_card(1, view);
+    assert_eq!(b.find.previous, Some(old));
+    assert_eq!(b.selected, Some(1));
+    assert!(!b.fit_pending && b.connect.is_none());
+    assert_eq!(b.edges, [(0, 1)]);
+    assert_eq!(b.cards[1].xy, [12000., -900.]);
+    let c = &b.cards[1];
+    let center = Vec2::from(c.xy) + Vec2::from(c.size) * 0.5;
+    assert!((center * b.zoom + Vec2::from(b.pan) - view * 0.5).length() < 0.01);
+    b.reveal_card(0, view);
+    assert_eq!(b.selected, Some(0));
+    assert_eq!(b.find.previous, Some(old));
+    b.zoom_at(view * 0.5, 1.2);
+    assert_eq!(b.find.previous, None);
+    let adjusted = (b.pan, b.zoom);
+    b.reveal_card(1, view);
+    assert_eq!(b.find.previous, Some(adjusted));
+    b.fit(view);
+    assert_eq!(b.find.previous, None);
 }

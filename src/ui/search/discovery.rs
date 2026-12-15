@@ -3,26 +3,42 @@ use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::collections::{HashMap, HashSet};
 
 pub(crate) fn properties(source: &str) -> Vec<(String, String)> {
+    property_rows(source)
+        .into_iter()
+        .map(|(key, value, _)| (key, value))
+        .collect()
+}
+/// Display rows of the frontmatter. The third item is the byte offset of the
+/// row's line when it is a top-level `key:` line, the identity editors use;
+/// indented keys are shown as rows of their own but carry no identity.
+pub(crate) fn property_rows(source: &str) -> Vec<(String, String, Option<usize>)> {
     let Some((front, _)) = frontmatter(source) else {
         return vec![];
     };
-    let mut props: Vec<(String, String)> = Vec::new();
-    for line in front.lines() {
+    let mut at = front.as_ptr() as usize - source.as_ptr() as usize;
+    let mut props: Vec<(String, String, Option<usize>)> = Vec::new();
+    for raw in front.split_inclusive('\n') {
+        let start = at;
+        at += raw.len();
+        let line = raw.strip_suffix('\n').unwrap_or(raw);
+        let line = line.strip_suffix('\r').unwrap_or(line);
         let text = line.trim();
         if text.is_empty() || text.starts_with('#') {
             continue;
         }
         if let Some(item) = text.strip_prefix("- ") {
-            if let Some((_, value)) = props.last_mut() {
+            if let Some((_, value, _)) = props.last_mut() {
                 if !value.is_empty() {
                     value.push_str(", ");
                 }
                 value.push_str(item.trim().trim_matches(['\'', '"']));
             }
         } else if let Some((name, value)) = text.split_once(':') {
+            let top = !line.starts_with(char::is_whitespace);
             props.push((
                 name.trim().trim_matches(['\'', '"']).into(),
                 value.trim().trim_matches(['\'', '"']).into(),
+                top.then_some(start),
             ))
         }
     }

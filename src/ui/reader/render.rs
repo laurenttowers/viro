@@ -9,7 +9,7 @@ use table::TableLayout;
 #[derive(Default)]
 pub(super) struct LayoutCache {
     doc: std::sync::Weak<Document>,
-    metrics: [f32; 9],
+    metrics: [f32; 11],
     source: bool,
     heights: Vec<f32>,
     rows: std::collections::HashMap<Id, TableLayout>,
@@ -26,6 +26,8 @@ impl LayoutCache {
             prefs.tracking,
             f32::from(prefs.weight),
             prefs.heading_scale,
+            u8::from(prefs.wrap) as f32,
+            u8::from(prefs.numbers) as f32,
         ];
         let current = Arc::downgrade(doc);
         if !self.doc.ptr_eq(&current) || self.metrics != metrics || self.source != source {
@@ -59,6 +61,7 @@ pub(super) fn skip_height(ui: &mut Ui, h: f32) -> bool {
 pub(super) struct Page<'a> {
     pub layout: &'a mut LayoutCache,
     pub app: &'a App,
+    pub prefs: &'a Preferences,
     pub mark: Option<usize>,
     pub scroll: bool,
     pub pattern: Option<&'a Regex>,
@@ -68,6 +71,15 @@ pub(super) struct Page<'a> {
     pub edit_revision: Option<u64>,
 }
 impl Paragraph {
+    // Plain paragraphs have inline anchors but no enclosing Markdown span.
+    pub(super) fn source_start(&self) -> Option<usize> {
+        if self.span.is_empty() {
+            self.anchors.first().map(|(span, _)| span.start)
+        } else {
+            Some(self.span.start)
+        }
+    }
+
     pub(super) fn anchor(&self, raw: &str, offset: usize) -> Option<usize> {
         if !raw.is_char_boundary(offset) {
             return None;
@@ -99,39 +111,64 @@ impl Page<'_> {
             self.next = Some((id, offset, mode))
         }
     }
+    fn preview_target(&self, ui: &mut Ui, doc: &Document, id: usize, offset: Option<usize>) {
+        let n = &self.app.g.nodes[id];
+        let Some(excerpt) = fragment_excerpt(doc, id, &n.info.source, offset) else {
+            self.app.preview(ui, id);
+            return;
+        };
+        let origin = if id == doc.id {
+            "Shown source"
+        } else {
+            "Indexed source"
+        };
+        ui.set_max_width(328.);
+        ui.add(Label::new(RichText::new(&n.title).font(semibold(15.))).truncate());
+        ui.add(
+            Label::new(
+                RichText::new(format!("{origin}  /  {}", n.path))
+                    .size(12.)
+                    .color(tokens().muted),
+            )
+            .truncate(),
+        );
+        ui.add_space(4.);
+        ui.add(Label::new(RichText::new(excerpt).size(13.).color(tokens().secondary)).wrap());
+    }
+
     fn label(
         &mut self,
         ui: &mut Ui,
-        p: &Paragraph,
+        (doc, p): (&Document, &Paragraph),
         mut job: LayoutJob,
         mark: Option<usize>,
         width: f32,
         align: Align,
     ) {
         for s in &mut job.sections {
-            s.format.font_id.size *= self.app.prefs.size / 16.;
+            s.format.font_id.size *= self.prefs.size / 16.;
             if s.format.font_id.family == FontFamily::Proportional {
                 let size = s.format.font_id.size;
-                s.format.font_id = match self.app.prefs.weight {
+                s.format.font_id = match self.prefs.weight {
                     1 => semibold(size),
                     2 => FontId::new(size, FontFamily::Name("bold".into())),
-                    _ => self.app.prefs.face.font(ui, size),
+                    _ => self.prefs.face.font(ui, size),
                 };
             }
-            s.format.extra_letter_spacing = self.app.prefs.tracking;
+            s.format.extra_letter_spacing = self.prefs.tracking;
             let line = if p.heading.is_some() {
-                s.format.font_id.size *= self.app.prefs.heading_scale;
+                s.format.font_id.size *= self.prefs.heading_scale;
                 if width.is_finite() {
                     s.format.font_id.size = s
                         .format
                         .font_id
                         .size
-                        .min((width * 0.09).max(1.5 * self.app.prefs.size));
+                        .min((width * 0.09).max(1.5 * self.prefs.size));
                 }
                 s.format.extra_letter_spacing -= s.format.font_id.size * 0.022;
                 1.26
             } else {
-                self.app.prefs.line
+                self.prefs.line
             };
             s.format.line_height = Some(s.format.font_id.size * line);
         }
@@ -176,7 +213,7 @@ impl Page<'_> {
         }
         if let Some(task) = &p.task {
             let caret = galley.pos_from_cursor(eframe::egui::text::CCursor::new(task.character));
-            let size = self.app.prefs.size;
+            let size = self.prefs.size;
             let center = response.rect.min + caret.center().to_vec2() + vec2(size * 0.5, 0.);
             let rect = Rect::from_center_size(center, Vec2::splat(size * 0.91));
             let interactive = task.editable && self.edit_revision.is_some() && ui.is_enabled();
@@ -243,6 +280,9 @@ impl Page<'_> {
                     Stroke::new(1_f32, tokens().accent),
                     StrokeKind::Outside,
                 );
+                if p.fragments[k].is_some() && ui.is_rect_visible(rect) && !response.hovered() {
+                    link.show_tooltip_ui(|ui| self.preview_target(ui, doc, *id, p.fragments[k]));
+                }
                 if ui.input(|input| input.key_pressed(Key::Enter)) {
                     self.next = Some((*id, p.fragments[k], commands::open_mode(ui.ctx())));
                 }
@@ -273,7 +313,7 @@ impl Page<'_> {
                         self.click(&response, *id, p.fragments[k]);
                         response
                             .on_hover_cursor(CursorIcon::PointingHand)
-                            .on_hover_ui(|ui| self.app.preview(ui, *id));
+                            .on_hover_ui(|ui| self.preview_target(ui, doc, *id, p.fragments[k]));
                     }
                     break;
                 }
@@ -334,7 +374,7 @@ impl Page<'_> {
                                         section.format.color = color
                                     }
                                 }
-                                self.label(ui, p, job, None, width, Align::Min);
+                                self.label(ui, (doc, p), job, None, width, Align::Min);
                             },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -386,7 +426,7 @@ impl Page<'_> {
             response.scroll_to_me(Some(Align::Center))
         }
     }
-    fn code(&mut self, ui: &mut Ui, p: &Paragraph, mark: Option<usize>) {
+    fn code(&mut self, ui: &mut Ui, (doc, p): (&Document, &Paragraph), mark: Option<usize>) {
         let Block::Code {
             language: lang,
             syntax,
@@ -394,7 +434,7 @@ impl Page<'_> {
         else {
             return;
         };
-        let prefs = &self.app.prefs;
+        let prefs = self.prefs;
         let key = ui.id().with(("code", prefs.numbers, prefs.wrap));
         let (mut open, mut numbers, mut wrap) =
             ui.data(|d| d.get_temp(key))
@@ -444,13 +484,23 @@ impl Page<'_> {
                             ui.ctx().copy_text(p.job.text.clone())
                         }
                         if compact {
-                            icon_menu(ui, Icon::More, "Code options", |ui| {
-                                ui.checkbox(&mut numbers, "Line numbers");
-                                ui.checkbox(&mut wrap, "Wrap code");
-                            });
+                            let more = icon_button(ui, Icon::More, "Code options");
+                            ui_popup_menu(
+                                &more,
+                                Some(200.),
+                                PopupCloseBehavior::CloseOnClickOutside,
+                                |ui| {
+                                    ui_menu_toggle(ui, "Line numbers", &mut numbers);
+                                    ui_menu_toggle(ui, "Wrap code", &mut wrap);
+                                },
+                            );
                         } else {
-                            ui.toggle_value(&mut wrap, "Wrap");
-                            ui.toggle_value(&mut numbers, "Lines");
+                            if ui_chip_button(ui, "Wrap", wrap).clicked() {
+                                wrap = !wrap;
+                            }
+                            if ui_chip_button(ui, "Lines", numbers).clicked() {
+                                numbers = !numbers;
+                            }
                         }
                     });
                 });
@@ -473,10 +523,10 @@ impl Page<'_> {
                         }
                     });
                     if wrap {
-                        self.label(ui, p, job, mark, ui.available_width(), Align::Min)
+                        self.label(ui, (doc, p), job, mark, ui.available_width(), Align::Min)
                     } else {
                         ScrollArea::horizontal().id_salt("lines").show(ui, |ui| {
-                            self.label(ui, p, job, mark, f32::INFINITY, Align::Min)
+                            self.label(ui, (doc, p), job, mark, f32::INFINITY, Align::Min)
                         });
                     }
                 }
@@ -484,25 +534,35 @@ impl Page<'_> {
         ui.data_mut(|d| d.insert_temp(key, (open, numbers, wrap)));
     }
     pub fn document(&mut self, ui: &mut Ui, doc: &Document) {
+        self.document_with_source(ui, doc, false);
+    }
+
+    pub(super) fn document_with_source(
+        &mut self,
+        ui: &mut Ui,
+        doc: &Document,
+        split: bool,
+    ) -> Option<usize> {
+        let mut jump = None;
+        let revision = self.edit_revision.filter(|_| split);
+        let secondary = revision.is_some() && ui.input(|i| i.pointer.secondary_clicked());
+        let reveal = reveal_path(doc, self.mark.filter(|_| self.scroll));
         let mut hidden = None;
         for (k, p) in doc.paragraphs.iter().enumerate() {
             if let Some(pos) = p.heading {
-                let depth = doc.raw[pos..].bytes().take_while(|&c| c == b'#').count();
+                let depth = heading_depth(doc, pos);
                 if hidden.is_some_and(|d| depth > d) {
                     continue;
                 }
                 let id = ui.id().with(("fold", doc.id, pos));
                 let mut folded = ui.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
-                if self.scroll && self.mark.is_some_and(|m| m >= pos) {
+                if folded && reveal.contains(&pos) {
                     folded = false;
                 }
                 // A fold affordance lives in the margin and must not advance the
                 // reading cursor or change the next heading's alignment.
                 let center = ui.next_widget_position()
-                    + vec2(
-                        -12.,
-                        8. + self.app.prefs.size * self.app.prefs.heading_scale * 0.9,
-                    );
+                    + vec2(-12., 8. + self.prefs.size * self.prefs.heading_scale * 0.9);
                 let rect = Rect::from_center_size(center, vec2(21., 22.));
                 let fold = ui
                     .interact(rect, id, Sense::click())
@@ -547,7 +607,29 @@ impl Page<'_> {
             }
             let r = ui.push_id(k, |ui| self.block(ui, doc, p));
             self.layout.measure(k, r.response.rect.height());
+            // Observe the outer block without overlaying a click target on selectable
+            // labels, task boxes or links. Embedded notes use the parent's embed span.
+            if let Some(revision) = revision {
+                let Some(offset) = p.source_start().filter(|&m| doc.raw.is_char_boundary(m)) else {
+                    continue;
+                };
+                let id = ui.id().with(("edit-source", doc.id, revision, offset));
+                let clicked =
+                    secondary && ui.is_enabled() && ui.rect_contains_pointer(r.response.rect);
+                if clicked || Popup::is_id_open(ui.ctx(), id) {
+                    Popup::context_menu(&r.response)
+                        .id(id)
+                        .open_memory(clicked.then_some(SetOpenCommand::Bool(true)))
+                        .show(|ui| {
+                            if ui.button("Edit source here").clicked() {
+                                jump = Some(offset);
+                                ui.close();
+                            }
+                        });
+                }
+            }
         }
+        jump
     }
     pub fn blocks(&mut self, ui: &mut Ui, doc: &Document, blocks: &[Paragraph]) {
         for (k, p) in blocks.iter().enumerate() {
@@ -561,12 +643,22 @@ impl Page<'_> {
         }
         match &p.kind {
             Block::Cell(parts) => self.blocks(ui, doc, parts),
-            Block::Text => self.label(ui, p, p.job.clone(), mark, ui.available_width(), Align::Min),
+            Block::Text => self.label(
+                ui,
+                (doc, p),
+                p.job.clone(),
+                mark,
+                ui.available_width(),
+                Align::Min,
+            ),
             Block::Rule => {
-                ui.separator();
+                let rule = ui.separator();
+                if self.scroll && mark.is_some() {
+                    rule.scroll_to_me(Some(Align::Center));
+                }
             }
             Block::Quote { kind, fold, body } => self.quote(ui, doc, p, kind, *fold, body),
-            Block::Code { .. } => self.code(ui, p, mark),
+            Block::Code { .. } => self.code(ui, (doc, p), mark),
             Block::Table { align, rows } => self.table(ui, doc, p, align, rows),
             Block::Embed {
                 attachment,
@@ -612,7 +704,7 @@ impl Page<'_> {
                                     );
                                 });
                                 ui.weak(
-                                    "Check the link in the source note or refresh the vault index.",
+                                    "Check the link in the source note or refresh the space index.",
                                 );
                             });
                     }
@@ -620,4 +712,109 @@ impl Page<'_> {
             }
         }
     }
+}
+
+fn heading_depth(doc: &Document, pos: usize) -> usize {
+    doc.raw[pos..].bytes().take_while(|&b| b == b'#').count()
+}
+
+fn reveal_path(doc: &Document, mark: Option<usize>) -> Vec<usize> {
+    let Some(mark) = mark.filter(|&m| m < doc.raw.len() && doc.raw.is_char_boundary(m)) else {
+        return Vec::new();
+    };
+    let mut path = Vec::new();
+    let mut depth = usize::MAX;
+    for pos in doc.paragraphs.iter().rev().filter_map(|p| p.heading) {
+        if pos <= mark {
+            let level = heading_depth(doc, pos);
+            if level < depth {
+                path.push(pos);
+                depth = level;
+            }
+        }
+    }
+    path
+}
+
+fn fragment_excerpt(
+    doc: &Document,
+    target: usize,
+    indexed: &str,
+    offset: Option<usize>,
+) -> Option<String> {
+    let source = if target == doc.id {
+        doc.raw.as_str()
+    } else {
+        indexed
+    };
+    let start = offset?;
+    let tail = source.get(start..)?;
+    let end = tail.char_indices().nth(240).map_or(tail.len(), |(i, _)| i);
+    let mut lines = tail[..end].lines();
+    let mut excerpt = lines.next()?.trim().to_owned();
+    for line in lines.map(str::trim).filter(|s| !s.is_empty()).take(3) {
+        let rest = line.trim_start_matches('#');
+        if rest.len() != line.len() && (rest.is_empty() || rest.starts_with([' ', '\t'])) {
+            break;
+        }
+        if !excerpt.is_empty() {
+            excerpt.push('\n');
+        }
+        excerpt.push_str(line);
+    }
+    (!excerpt.is_empty()).then_some(excerpt)
+}
+
+#[test]
+fn jumps_reveal_only_the_target_branch() {
+    let raw = "intro\n## A\n### Old\n## B\n### New\n#### Deep\nénd\n## C";
+    let [a, old, b, new, deep, c] =
+        ["## A", "### Old", "## B", "### New", "#### Deep", "## C"].map(|s| raw.find(s).unwrap());
+    let doc = Document {
+        id: 0,
+        raw: raw.to_owned(),
+        paragraphs: [a, old, b, new, deep, c]
+            .into_iter()
+            .map(|pos| Paragraph {
+                heading: Some(pos),
+                ..Default::default()
+            })
+            .collect(),
+    };
+    let at = raw.find('é').unwrap();
+    assert_eq!(reveal_path(&doc, Some(at)), [deep, new, b]);
+    assert_eq!(reveal_path(&doc, Some(c)), [c]);
+    assert_eq!(reveal_path(&doc, Some(old)), [old, a]);
+    for miss in [None, Some(0), Some(at + 1), Some(raw.len())] {
+        assert!(reveal_path(&doc, miss).is_empty());
+    }
+}
+
+#[test]
+fn fragment_excerpt_uses_displayed_snapshot_and_bounds() {
+    let doc = Document {
+        id: 2,
+        raw: "## Changed\n\nDraft text\n## Next\nNot here".into(),
+        paragraphs: Vec::new(),
+    };
+    let saved = "## Old\nSaved";
+    assert_eq!(
+        fragment_excerpt(&doc, 2, saved, Some(0)).as_deref(),
+        Some("## Changed\nDraft text")
+    );
+    assert_eq!(
+        fragment_excerpt(&doc, 3, saved, Some(0)).as_deref(),
+        Some(saved)
+    );
+    for offset in [None, Some(1), Some(2), Some(99)] {
+        assert!(fragment_excerpt(&doc, 3, "é", offset).is_none());
+    }
+    let long = "é".repeat(300);
+    assert_eq!(
+        fragment_excerpt(&doc, 3, &long, Some(0))
+            .unwrap()
+            .chars()
+            .count(),
+        240
+    );
 }

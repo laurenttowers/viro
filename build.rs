@@ -1,13 +1,128 @@
 #[path = "src/mark.rs"]
 #[expect(dead_code, reason = "the build script only rasterizes the icon")]
 mod mark;
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn rustc_version() -> String {
+    let rustc = env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().replace("\r\n", "\n"))
+        .unwrap_or_else(|| "unknown".into())
+}
+
+fn detect_sdk_version(rc: &Path) -> String {
+    // Expected Windows Kits layout: .../Windows Kits/10/bin/<sdk-version>/x64/rc.exe
+    rc.parent()
+        .and_then(|arch| arch.parent())
+        .and_then(|ver| ver.file_name())
+        .and_then(|s| s.to_str())
+        .filter(|s| s.starts_with("10."))
+        .unwrap_or("unknown")
+        .to_owned()
+}
+
+fn record_build_inputs(out: &Path, sdk_version: &str, rc_path: Option<&Path>) {
+    let target = env::var("TARGET").unwrap_or_else(|_| "unknown".into());
+    let profile = env::var("PROFILE").unwrap_or_else(|_| "unknown".into());
+    let rustc = rustc_version();
+    let rc_str = rc_path
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "none".into());
+    let manifest = format!(
+        "{{\n  \"package_version\": {},\n  \"target\": {},\n  \"profile\": {},\n  \"rustc\": {},\n  \"windows_sdk\": {},\n  \"rc_exe\": {}\n}}\n",
+        json_escape(env!("CARGO_PKG_VERSION")),
+        json_escape(&target),
+        json_escape(&profile),
+        json_escape(&rustc),
+        json_escape(sdk_version),
+        json_escape(&rc_str),
+    );
+    fs::write(out.join("build-inputs.json"), &manifest).unwrap();
+    if let Some(dest) = env::var_os("VIRO_BUILD_MANIFEST_PATH") {
+        let dest = PathBuf::from(dest);
+        if let Some(parent) = dest.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).unwrap();
+            }
+        }
+        fs::write(&dest, &manifest).unwrap();
+    }
+    println!("cargo:rustc-env=VIRO_BUILD_TARGET={target}");
+    println!("cargo:rustc-env=VIRO_WINDOWS_SDK={sdk_version}");
+}
+
+fn resolve_rc() -> PathBuf {
+    if let Some(explicit) = env::var_os("VIRO_RC_EXE") {
+        let path = PathBuf::from(explicit);
+        assert!(
+            path.is_file(),
+            "VIRO_RC_EXE does not point to an existing rc.exe: {}",
+            path.display()
+        );
+        return path;
+    }
+    let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default())
+        .join("Windows Kits/10/bin");
+    if let Ok(pinned) = env::var("VIRO_WINDOWS_SDK_VERSION") {
+        let pinned = pinned.trim();
+        if !pinned.is_empty() {
+            let candidate = sdk.join(pinned).join("x64/rc.exe");
+            assert!(
+                candidate.is_file(),
+                "Pinned Windows SDK {pinned} rc.exe not found at {}",
+                candidate.display()
+            );
+            return candidate;
+        }
+    }
+    fs::read_dir(sdk)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path().join("x64/rc.exe"))
+        .filter(|p| p.is_file())
+        .max()
+        .unwrap_or_else(|| "rc.exe".into())
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/mark.rs");
+    println!("cargo:rerun-if-changed=rust-toolchain.toml");
+    println!("cargo:rerun-if-env-changed=VIRO_WINDOWS_SDK_VERSION");
+    println!("cargo:rerun-if-env-changed=VIRO_RC_EXE");
+    println!("cargo:rerun-if-env-changed=VIRO_BUILD_MANIFEST_PATH");
+    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        record_build_inputs(&out, "none", None);
         return;
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut ico = vec![0, 0, 1, 0, sizes.len() as u8, 0];
     let mut images = Vec::new();
@@ -64,17 +179,10 @@ END
 "#
     );
     fs::write(out.join("viro.rc"), resources).unwrap();
-    let sdk = PathBuf::from(env::var_os("ProgramFiles(x86)").unwrap_or_default())
-        .join("Windows Kits/10/bin");
-    let rc = fs::read_dir(sdk)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path().join("x64/rc.exe"))
-        .filter(|p| p.is_file())
-        .max()
-        .unwrap_or_else(|| "rc.exe".into());
-    assert!(Command::new(rc)
+    let rc = resolve_rc();
+    let sdk_version = detect_sdk_version(&rc);
+    record_build_inputs(&out, &sdk_version, Some(&rc));
+    assert!(Command::new(&rc)
         .current_dir(&out)
         .args(["/nologo", "viro.rc"])
         .status()

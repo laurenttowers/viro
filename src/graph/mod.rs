@@ -151,6 +151,14 @@ fn domain_colors_accept_hex_and_skip_bad_entries() {
     assert!(!colors.contains_key("Bad"));
     assert!(parse_domain_colors(b"not json").is_empty());
 }
+/// Direction of links between an origin node and a peer node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairDirection {
+    None,
+    Incoming,
+    Outgoing,
+    Both,
+}
 #[derive(Default)]
 pub struct Graph {
     /// Resolver inventory. Only the note prefix shares IDs with `nodes`.
@@ -167,6 +175,16 @@ pub struct Graph {
     path_order: Vec<usize>,
 }
 impl Graph {
+    pub fn pair_direction(&self, origin: usize, peer: usize) -> PairDirection {
+        let incoming = self.occurrences.contains_key(&(peer, origin));
+        let outgoing = self.occurrences.contains_key(&(origin, peer));
+        match (incoming, outgoing) {
+            (true, true) => PairDirection::Both,
+            (true, false) => PairDirection::Incoming,
+            (false, true) => PairDirection::Outgoing,
+            (false, false) => PairDirection::None,
+        }
+    }
     pub fn path_id(&self, path: &str) -> Option<usize> {
         if path.is_empty() {
             return None;
@@ -279,4 +297,36 @@ impl Graph {
             println!("  {} <- {}", n.path, self.nodes[n.incoming[0]].path)
         }
     }
+}
+
+#[test]
+fn pair_direction_classifies_exact_directed_pairs_even_with_self_links() {
+    use crate::parse::{scan, File};
+    let files = [
+        ("Center.md", "[[Center]] [[Out]] [[Both]]"),
+        ("In.md", "[[Center]]"),
+        ("Out.md", "[[In]]"),
+        ("Both.md", "[[Center]]"),
+    ]
+    .into_iter()
+    .map(|(p, text)| {
+        (
+            p.into(),
+            File {
+                stamp: (std::time::UNIX_EPOCH, 0),
+                data: Some(scan(text)),
+            },
+        )
+    })
+    .collect();
+    let g = Graph::build(&files);
+    let center = g.path_id("Center.md").unwrap();
+    let inc = g.path_id("In.md").unwrap();
+    let out = g.path_id("Out.md").unwrap();
+    let both = g.path_id("Both.md").unwrap();
+    assert_eq!(g.pair_direction(center, inc), PairDirection::Incoming);
+    assert_eq!(g.pair_direction(center, out), PairDirection::Outgoing);
+    assert_eq!(g.pair_direction(center, both), PairDirection::Both);
+    assert_eq!(g.pair_direction(inc, both), PairDirection::None);
+    assert_eq!(g.pair_direction(out, inc), PairDirection::Outgoing);
 }

@@ -2,20 +2,20 @@
 <title id="t">The ten built-in Viro themes: Viro Midnight, Graphite, Moonlight, Forest, Ember, Paper, Amethyst, Monochrome, OLED, High Contrast</title>
 <style>.s{font-family:Inter,"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif}</style>
 <g transform="translate(28 20)">
-<rect width="232" height="168" rx="18" fill="#09090b" stroke="#29292e" stroke-width="2"/>
-<rect x="12" y="12" width="52" height="112" rx="10" fill="#0e0e11" stroke="#29292e"/>
-<rect x="20" y="24" width="36" height="6" rx="3" fill="#9999a6" fill-opacity="0.7"/>
-<rect x="20" y="40" width="28" height="6" rx="3" fill="#9999a6" fill-opacity="0.7"/>
-<rect x="20" y="56" width="20" height="6" rx="3" fill="#9999a6" fill-opacity="0.7"/>
-<rect x="74" y="12" width="146" height="112" rx="10" fill="#19191c" stroke="#29292e"/>
+<rect width="232" height="168" rx="18" fill="#09090b" stroke="#222229" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#0e0e11" stroke="#222229"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#19191f" stroke="#222229"/>
 <text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#f4f4f5">Aa</text>
-<rect x="88" y="66" width="102" height="6" rx="3" fill="#9999a6" fill-opacity="0.8"/>
-<rect x="88" y="80" width="72" height="6" rx="3" fill="#9999a6" fill-opacity="0.5"/>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.5"/>
 <circle cx="202" cy="38" r="9" fill="#b69afa"/>
 <rect x="88" y="94" width="56" height="12" rx="6" fill="#b69afa" fill-opacity="0.9"/>
 <text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#f4f4f5">Viro Midnight</text>
 <circle cx="208" cy="145" r="5" fill="#b69afa"/>
-<circle cx="192" cy="145" r="5" fill="#9999a6"/>
+<circle cx="192" cy="145" r="5" fill="#8e8e9b"/>
 <circle cx="176" cy="145" r="5" fill="#f4f4f5"/>
 </g>
 <g transform="translate(276 20)">

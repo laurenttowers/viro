@@ -77,6 +77,10 @@ pub fn catalog(root: &Path) -> Option<PathBuf> {
 pub fn global_catalog() -> Option<PathBuf> {
     Some(app_directory(None)?.join("viro-vaults.json"))
 }
+/// Self-update preferences, shared by every vault.
+pub fn updates() -> Option<PathBuf> {
+    Some(app_directory(None)?.join("updates.json"))
+}
 fn location(root: &Path, profile: &Profile) -> Option<PathBuf> {
     let vault = root.canonicalize().ok()?;
     let dir = app_directory(Some(&vault))?;
@@ -120,7 +124,7 @@ pub fn read(root: &Path, profile: &Profile) -> Option<Saved> {
 // OS locks are released even if the previous process exited abnormally.
 pub fn lease(root: &Path, profile: &Profile) -> std::io::Result<(fs::File, PathBuf)> {
     let path = workspace(root, profile)
-        .ok_or_else(|| std::io::Error::other("Local workspace unavailable"))?;
+        .ok_or_else(|| std::io::Error::other("Local layout unavailable"))?;
     acquire(path)
 }
 pub(crate) fn acquire(path: PathBuf) -> std::io::Result<(fs::File, PathBuf)> {
@@ -132,10 +136,83 @@ pub(crate) fn acquire(path: PathBuf) -> std::io::Result<(fs::File, PathBuf)> {
         .open(path.with_extension("lock"))?;
     lock.try_lock().map_err(|e| {
         std::io::Error::other(format!(
-            "Cannot acquire workspace writer (another window may be open): {e}"
+            "Cannot acquire layout writer (another window may be open): {e}"
         ))
     })?;
     Ok((lock, path))
+}
+
+pub(crate) fn acquire_wait(
+    path: PathBuf,
+    timeout: std::time::Duration,
+) -> std::io::Result<(fs::File, PathBuf)> {
+    let lock_path = path.with_extension("lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    let start = std::time::Instant::now();
+    loop {
+        match lock.try_lock() {
+            Ok(()) => return Ok((lock, path)),
+            Err(fs::TryLockError::WouldBlock) if start.elapsed() < timeout => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    format!(
+                        "Timed out waiting for OS lock {} (another window may be writing)",
+                        lock_path.display()
+                    ),
+                ));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+pub(crate) fn plugin_data_lock(dir: &Path) -> std::io::Result<PathBuf> {
+    let canonical = dir.canonicalize()?;
+    let hash = canonical
+        .to_string_lossy()
+        .to_lowercase()
+        .bytes()
+        .fold(0xcbf29ce484222325u64, |h, b| {
+            (h ^ b as u64).wrapping_mul(1099511628211)
+        });
+    let locks = {
+        #[cfg(test)]
+        {
+            std::env::temp_dir().join("viro-test-locks")
+        }
+        #[cfg(not(test))]
+        {
+            let base = app_directory(None)
+                .or_else(|| {
+                    let local = PathBuf::from(std::env::var_os("LOCALAPPDATA")?)
+                        .canonicalize()
+                        .ok()?;
+                    let viro = local.join("viro");
+                    fs::create_dir_all(&viro).ok()?;
+                    viro.canonicalize().ok()
+                })
+                .filter(|p| !p.starts_with(&canonical));
+            match base {
+                Some(b) => b.join("locks"),
+                None => std::env::temp_dir().join("viro-locks"),
+            }
+        }
+    };
+    if locks.starts_with(&canonical) {
+        return Err(std::io::Error::other(
+            "Lock directory cannot reside inside plugin folder",
+        ));
+    }
+    fs::create_dir_all(&locks)?;
+    Ok(locks.join(format!("plugin-data-{hash:016x}.json")))
 }
 
 pub(crate) fn replace(
@@ -190,7 +267,7 @@ pub fn workspace(root: &Path, profile: &Profile) -> Option<PathBuf> {
 }
 pub fn store(root: &Path, profile: &Profile, bytes: &[u8]) -> std::io::Result<()> {
     let path = workspace(root, profile)
-        .ok_or_else(|| std::io::Error::other("Local workspace unavailable"))?;
+        .ok_or_else(|| std::io::Error::other("Local layout unavailable"))?;
     replace(&path, |out| out.write_all(bytes))
 }
 
@@ -243,4 +320,21 @@ fn failed_write_does_not_poison_the_next_attempt() {
     assert_eq!(fs::read_dir(&dir.0).unwrap().count(), 1);
     replace(&file, |out| out.write_all(b"replacement")).unwrap();
     assert_eq!(fs::read(&file).unwrap(), b"replacement");
+}
+#[test]
+fn acquire_wait_honors_timeout_and_releases_cleanly() {
+    let dir = crate::fixture::Fixture::new();
+    let path = dir.0.join("shared.json");
+    let (held, _) = acquire(path.clone()).unwrap();
+    let err = acquire_wait(path.clone(), std::time::Duration::from_millis(30)).unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+    let waiter_path = path.clone();
+    let handle = std::thread::spawn(move || {
+        acquire_wait(waiter_path, std::time::Duration::from_secs(2)).is_ok()
+    });
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    drop(held);
+    assert!(handle.join().unwrap());
+    let lock_path = plugin_data_lock(&dir.0).unwrap();
+    assert!(!lock_path.starts_with(&dir.0));
 }

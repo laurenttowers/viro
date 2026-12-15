@@ -11,19 +11,36 @@ pub(super) struct Hit {
 }
 
 // A broad single-letter query may hit millions of characters. Keep an exact
-// count, but retain only a bounded sample for the expandable context list.
+// count and the first match span inline; retain full display ranges lazily.
 #[derive(Debug, Default)]
 pub(super) struct Matches {
     pub count: usize,
+    pub first: Option<Range<usize>>,
     pub spans: Vec<Range<usize>>,
     cost: i64,
 }
+#[derive(Clone, Copy)]
+enum EvalMode {
+    Exists,
+    Summary,
+    Spans(usize),
+}
 impl Matches {
-    fn append(&mut self, other: Self, limit: usize) {
+    fn record_first(&mut self, span: Range<usize>) {
+        if self.first.as_ref().is_none_or(|cur| span.start < cur.start) {
+            self.first = Some(span);
+        }
+    }
+    fn append(&mut self, other: Self, mode: EvalMode) {
         self.cost += other.cost;
         self.count += other.count;
-        self.spans
-            .extend(other.spans.into_iter().take(limit - self.spans.len()));
+        if let Some(span) = other.first {
+            self.record_first(span);
+        }
+        if let EvalMode::Spans(limit) = mode {
+            self.spans
+                .extend(other.spans.into_iter().take(limit - self.spans.len()));
+        }
     }
     fn penalty(cost: i64) -> Self {
         Self {
@@ -218,14 +235,22 @@ enum Area<'a> {
     Field(&'a str, &'a str),
     Body(&'a str, usize),
 }
-fn text_hits(re: &Regex, text: &str, offset: usize, limit: usize) -> Option<Matches> {
-    if limit == 0 {
+fn text_hits(re: &Regex, text: &str, offset: usize, mode: EvalMode) -> Option<Matches> {
+    if matches!(mode, EvalMode::Exists) {
         return re.is_match(text).then(Matches::default);
     }
+    let span_limit = match mode {
+        EvalMode::Spans(limit) => limit,
+        EvalMode::Summary | EvalMode::Exists => 0,
+    };
     let mut hits = Matches::default();
     for m in re.find_iter(text) {
-        if hits.spans.len() < limit {
-            hits.spans.push(offset + m.start()..offset + m.end());
+        let range = offset + m.start()..offset + m.end();
+        if hits.first.is_none() {
+            hits.first = Some(range.clone());
+        }
+        if hits.spans.len() < span_limit {
+            hits.spans.push(range);
         }
         hits.count += 1;
     }
@@ -242,37 +267,49 @@ impl Expr {
             Self::Pattern(..) => false,
         }
     }
-    fn evaluate(&self, n: &Node, area: Area<'_>, limit: usize) -> Option<Matches> {
+    fn evaluate(&self, n: &Node, area: Area<'_>, mode: EvalMode) -> Option<Matches> {
         match self {
             Self::All(terms) | Self::Any(terms) => {
                 let cost = if matches!(self, Self::All(_)) {
                     let mut sum = 0i64;
                     for term in terms {
-                        sum = sum.saturating_add(term.evaluate(n, area, 0)?.cost);
+                        sum = sum.saturating_add(term.evaluate(n, area, EvalMode::Exists)?.cost);
                     }
                     sum
                 } else {
                     terms
                         .iter()
-                        .filter_map(|t| t.evaluate(n, area, 0))
+                        .filter_map(|t| t.evaluate(n, area, EvalMode::Exists))
                         .map(|m| m.cost)
                         .min()?
                 };
                 let mut result = Matches::penalty(cost);
-                if limit > 0 {
+                let span_limit = match mode {
+                    EvalMode::Spans(limit) => limit,
+                    EvalMode::Summary | EvalMode::Exists => 0,
+                };
+                if !matches!(mode, EvalMode::Exists) {
                     // Streams are source-ordered. Count a connected overlap once even past the sample.
                     let mut end = None;
                     for span in self.ranges(n, area) {
                         if end.is_some_and(|e| span.start < e) {
                             end = Some(span.end.max(end.unwrap_or_default()));
-                            if result.count <= limit {
+                            if result.count == 1 {
+                                if let Some(first) = result.first.as_mut() {
+                                    first.end = first.end.max(span.end);
+                                }
+                            }
+                            if result.count <= span_limit {
                                 if let Some(last) = result.spans.last_mut() {
                                     last.end = last.end.max(span.end);
                                 }
                             }
                         } else {
                             end = Some(span.end);
-                            if result.count < limit {
+                            if result.first.is_none() {
+                                result.first = Some(span.clone());
+                            }
+                            if result.count < span_limit {
                                 result.spans.push(span)
                             }
                             result.count += 1;
@@ -286,9 +323,11 @@ impl Expr {
                     Area::Everywhere { .. } => Area::Everywhere { fuzzy: false },
                     _ => area,
                 };
-                term.evaluate(n, exact, 0).is_none().then(Matches::default)
+                term.evaluate(n, exact, EvalMode::Exists)
+                    .is_none()
+                    .then(Matches::default)
             }
-            Self::Scope(field, term) => term.scoped(n, field, limit),
+            Self::Scope(field, term) => term.scoped(n, field, mode),
             Self::Property(key, value) => properties(&n.info.source)
                 .into_iter()
                 .any(|(k, v)| {
@@ -309,9 +348,9 @@ impl Expr {
                     })
                     .map(|_| Matches::default()),
                 Area::Field(_, text) => re.is_match(text).then(Matches::default),
-                Area::Body(text, offset) => text_hits(re, text, offset, limit),
+                Area::Body(text, offset) => text_hits(re, text, offset, mode),
                 Area::Everywhere { fuzzy: allow_fuzzy } => {
-                    let mut result = text_hits(re, &n.info.source, 0, limit);
+                    let mut result = text_hits(re, &n.info.source, 0, mode);
                     let cost = if let Some(m) = re.find(&n.title) {
                         if m.start() == 0 {
                             0
@@ -336,31 +375,31 @@ impl Expr {
             },
         }
     }
-    fn scoped(&self, n: &Node, field: &str, limit: usize) -> Option<Matches> {
+    fn scoped(&self, n: &Node, field: &str, mode: EvalMode) -> Option<Matches> {
         let src = n.info.source.as_ref();
         match field {
             "alias" => {
                 return super::aliases(src)
                     .iter()
-                    .find_map(|v| self.evaluate(n, Area::Field(field, v), limit))
+                    .find_map(|v| self.evaluate(n, Area::Field(field, v), mode))
             }
-            "file" => return self.evaluate(n, Area::Field(field, &n.title), limit),
-            "path" => return self.evaluate(n, Area::Field(field, &n.path), limit),
+            "file" => return self.evaluate(n, Area::Field(field, &n.title), mode),
+            "path" => return self.evaluate(n, Area::Field(field, &n.path), mode),
             "tag" => {
                 return n
                     .info
                     .tags
                     .iter()
-                    .find_map(|s| self.evaluate(n, Area::Field(field, s), limit))
+                    .find_map(|s| self.evaluate(n, Area::Field(field, s), mode))
             }
-            "content" => return self.evaluate(n, Area::Body(src, 0), limit),
+            "content" => return self.evaluate(n, Area::Body(src, 0), mode),
             _ => {}
         }
         let mut result = Matches::default();
         let mut any = false;
         for area in regions(n, field) {
-            if let Some(hits) = self.evaluate(n, area, limit) {
-                result.append(hits, limit);
+            if let Some(hits) = self.evaluate(n, area, mode) {
+                result.append(hits, mode);
                 any = true;
             }
         }
@@ -383,13 +422,13 @@ impl Expr {
             Self::Not(_) | Self::Property(..) => Box::new(std::iter::empty()),
             Self::Scope(field, term) => Box::new(
                 regions(n, field)
-                    .filter(move |a| term.evaluate(n, *a, 0).is_some())
+                    .filter(move |a| term.evaluate(n, *a, EvalMode::Exists).is_some())
                     .flat_map(move |a| term.ranges(n, a)),
             ),
             Self::Any(terms) | Self::All(terms) => {
                 let mut streams: Vec<_> = terms
                     .iter()
-                    .filter(|t| t.evaluate(n, area, 0).is_some())
+                    .filter(|t| t.evaluate(n, area, EvalMode::Exists).is_some())
                     .map(|t| t.ranges(n, area).peekable())
                     .collect();
                 Box::new(std::iter::from_fn(move || {
@@ -491,8 +530,17 @@ fn regions<'a>(n: &'a Node, field: &'a str) -> Box<dyn Iterator<Item = Area<'a>>
         ),
     }
 }
+#[cfg(test)]
 pub(super) fn rank(id: usize, n: &Node, terms: &Result<Expr, String>, query: &str) -> Option<Hit> {
     rank_with_limit(id, n, terms, query, 128)
+}
+pub(super) fn rank_summary(
+    id: usize,
+    n: &Node,
+    terms: &Result<Expr, String>,
+    query: &str,
+) -> Option<Hit> {
+    rank_with_mode(id, n, terms, query, EvalMode::Summary)
 }
 pub(super) fn rank_with_limit(
     id: usize,
@@ -501,11 +549,28 @@ pub(super) fn rank_with_limit(
     query: &str,
     limit: usize,
 ) -> Option<Hit> {
+    let mode = if limit == 0 {
+        EvalMode::Exists
+    } else {
+        EvalMode::Spans(limit)
+    };
+    rank_with_mode(id, n, terms, query, mode)
+}
+fn rank_with_mode(
+    id: usize,
+    n: &Node,
+    terms: &Result<Expr, String>,
+    query: &str,
+    mode: EvalMode,
+) -> Option<Hit> {
     let mut matches = terms
         .as_ref()
         .ok()?
-        .evaluate(n, Area::Everywhere { fuzzy: true }, limit)?;
+        .evaluate(n, Area::Everywhere { fuzzy: true }, mode)?;
     matches.spans.sort_unstable_by_key(|s| s.start);
+    if let Some(first) = matches.spans.first() {
+        matches.first = Some(first.clone());
+    }
     let rank = matches.cost
         + if query == n.title.to_lowercase() || query == n.search {
             -10000
@@ -515,7 +580,7 @@ pub(super) fn rank_with_limit(
     Some(Hit {
         id,
         rank,
-        offset: matches.spans.first().map(|m| m.start),
+        offset: matches.first.as_ref().map(|m| m.start),
         matches,
     })
 }

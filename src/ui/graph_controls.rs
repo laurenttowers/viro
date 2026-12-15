@@ -45,27 +45,24 @@ pub(super) fn section(ui: &mut Ui, title: &str, icon: Icon, body: impl FnOnce(&m
     );
     response.on_hover_cursor(CursorIcon::PointingHand);
     state.show_body_unindented(ui, |ui| {
-        egui_frame(tokens().panel, 8)
-            .corner_radius(8)
-            .show(ui, |ui| {
+        squircle_panel(
+            ui,
+            tokens().panel,
+            Stroke::new(1_f32, tokens().border),
+            radius_md(),
+            Margin::same(8),
+            |ui| {
                 ui.set_min_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 6.;
                 body(ui);
-            });
+            },
+        );
     });
-}
-
-pub(super) fn slider(ui: &mut Ui, label: &str, slider: Slider<'_>) -> bool {
-    let caption = ui.label(RichText::new(label).size(META).color(tokens().secondary));
-    ui.spacing_mut().slider_width = (ui.available_width() - 64.).clamp(40., 280.);
-    ui.add(slider.trailing_fill(true))
-        .labelled_by(caption.id)
-        .changed()
 }
 
 pub(super) fn domain(ui: &mut Ui, label: &str, enabled: &mut bool) -> bool {
     ui.horizontal(|ui| {
-        let changed = ui.checkbox(enabled, "").changed();
+        let changed = ui_checkbox(ui, enabled, "").changed();
         let (dot, _) = ui.allocate_exact_size(vec2(8., 12.), Sense::hover());
         ui.painter().circle_filled(dot.center(), 3.5, color(label));
         let text = RichText::new(label).size(13.).color(if *enabled {
@@ -149,7 +146,11 @@ impl App {
     pub(super) fn graph_filters(&mut self, ui: &mut Ui) {
         let filters = &mut self.filters;
         if filters.local {
-            if slider(ui, "Local depth", Slider::new(&mut filters.depth, 1..=3)) {
+            let depth = ui.label("Map depth");
+            if ui_slider_usize(ui, &mut filters.depth, 1..=3, "")
+                .labelled_by(depth.id)
+                .changed()
+            {
                 self.dirty = true;
                 self.fit = true;
             }
@@ -172,13 +173,9 @@ impl App {
             }
         }
         ui.separator();
-        self.dirty |= ui
-            .checkbox(&mut filters.attachments, "Attachments")
-            .changed();
-        self.dirty |= ui
-            .checkbox(&mut filters.ghosts, "Unresolved links")
-            .changed();
-        self.dirty |= ui.checkbox(&mut filters.orphans, "Orphan notes").changed();
+        self.dirty |= ui_toggle(ui, &mut filters.attachments, "Attachments").changed();
+        self.dirty |= ui_toggle(ui, &mut filters.ghosts, "Unresolved links").changed();
+        self.dirty |= ui_toggle(ui, &mut filters.orphans, "Orphan notes").changed();
         let max = self
             .g
             .nodes
@@ -187,42 +184,52 @@ impl App {
             .max()
             .unwrap_or(1)
             .max(1);
-        self.dirty |= slider(
-            ui,
-            "Minimum links",
-            Slider::new(&mut filters.min, 0..=max).logarithmic(true),
+        let caption = ui.label(
+            RichText::new("Minimum links")
+                .size(META)
+                .color(tokens().secondary),
         );
+        self.dirty |= ui_slider_usize_log(ui, &mut filters.min, 0..=max, "")
+            .labelled_by(caption.id)
+            .changed();
     }
 
     pub(super) fn graph_physics(&mut self, ui: &mut Ui) {
-        slider(
-            ui,
-            "Repulsion",
-            Slider::new(&mut self.forces.repel, 0.1..=100.),
+        let caption = ui.label(
+            RichText::new("Repulsion")
+                .size(META)
+                .color(tokens().secondary),
         );
-        slider(
-            ui,
-            "Distance",
-            Slider::new(&mut self.forces.distance, 5.0..=300.),
+        ui_slider_f32(ui, &mut self.forces.repel, 0.1..=100., "").labelled_by(caption.id);
+        let caption = ui.label(
+            RichText::new("Distance")
+                .size(META)
+                .color(tokens().secondary),
         );
-        slider(
-            ui,
-            "Link strength",
-            Slider::new(&mut self.forces.strength, 0.0..=0.2),
+        ui_slider_f32(ui, &mut self.forces.distance, 5.0..=300., "").labelled_by(caption.id);
+        let caption = ui.label(
+            RichText::new("Link strength")
+                .size(META)
+                .color(tokens().secondary),
         );
-        slider(
-            ui,
-            "Center force",
-            Slider::new(&mut self.forces.center, 0.0..=0.1),
+        ui_slider_f32(ui, &mut self.forces.strength, 0.0..=0.2, "").labelled_by(caption.id);
+        let caption = ui.label(
+            RichText::new("Center force")
+                .size(META)
+                .color(tokens().secondary),
         );
+        ui_slider_f32(ui, &mut self.forces.center, 0.0..=0.1, "").labelled_by(caption.id);
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Reheat").clicked() {
+            if ui_button(ui, "Reheat", ButtonVariant::Secondary).clicked() {
                 self.frozen = false;
                 self.send(Cmd::Heat);
             }
-            if ui
-                .button(if self.frozen { "Resume" } else { "Freeze" })
-                .clicked()
+            if ui_button(
+                ui,
+                if self.frozen { "Resume" } else { "Freeze" },
+                ButtonVariant::Ghost,
+            )
+            .clicked()
             {
                 self.execute(Action::Freeze, ui.ctx());
             }
@@ -243,6 +250,7 @@ impl App {
     fn zoom_graph(&mut self, zoom: f32) {
         self.fit = false;
         self.fly = None;
+        self.graph_runtime.record_user_input();
         self.zoom = zoom.clamp(0.0001, 12.);
     }
 
@@ -261,12 +269,12 @@ impl App {
         };
         let bottom = rect.bottom() - if rect.height() > 96. { 16. } else { 4. };
         let bounds = Rect::from_center_size(pos2(rect.center().x, bottom - 17.), vec2(width, 34.));
-        ui.painter().rect(
+        paint_squircle_elevated(
+            ui.painter(),
             bounds,
-            10.,
+            radius_md(),
             tokens().elevated,
             Stroke::new(1_f32, tokens().border),
-            StrokeKind::Inside,
         );
         ui.interact(bounds, ui.id().with("graph-bar"), Sense::click_and_drag());
         let mut row = ui.new_child(
@@ -278,9 +286,9 @@ impl App {
         row.spacing_mut().item_spacing.x = 2.;
         let can_focus = self.filters.local || self.selected.is_some();
         let scope = if self.filters.local {
-            "Show global graph"
+            "Show network"
         } else {
-            "Show local graph"
+            "Show map"
         };
         let playback = if self.frozen {
             "Resume simulation"
@@ -293,9 +301,11 @@ impl App {
             }
             if show_zoom {
                 let (label, r) = row.allocate_exact_size(vec2(50., 26.), Sense::click());
-                if r.hovered() || r.has_focus() {
-                    row.painter().rect_filled(label, 6., tokens().hover);
-                }
+                paint_squircle_filled(row.painter(), label, radius_sm(), tokens().input);
+                r.widget_info(|| {
+                    WidgetInfo::labeled(WidgetType::Button, row.is_enabled(), "Reset zoom to 100%")
+                });
+                row_fill(&row, &r, false);
                 row.painter().text(
                     label.center(),
                     Align2::CENTER_CENTER,
@@ -317,7 +327,7 @@ impl App {
             if icon_button(&mut row, Icon::Plus, "Zoom in   +").clicked() {
                 self.zoom_graph(self.zoom * 1.25);
             }
-            if icon_button(&mut row, Icon::Fit, "Fit graph   F").clicked() {
+            if icon_button(&mut row, Icon::Fit, "Fit network   F").clicked() {
                 self.fit = true;
             }
             if icon_button(
@@ -343,42 +353,66 @@ impl App {
                 })
                 .inner;
             if toggle
-                .on_disabled_hover_text("Select a node for a local graph")
+                .on_disabled_hover_text("Select a node for a map")
                 .clicked()
             {
                 self.graph_scope();
             }
         }
-        let more = icon_button(&mut row, Icon::More, "Graph options");
-        Popup::menu(&more).show(|ui| {
+        icon_menu(&mut row, Icon::More, "Network options", |ui| {
+            ui.set_width(240.);
             if compact {
-                for (title, zoom) in [
-                    ("Zoom in", self.zoom * 1.25),
-                    ("Zoom out", self.zoom / 1.25),
+                for (icon, title, zoom) in [
+                    (Icon::Plus, "Zoom in", self.zoom * 1.25),
+                    (Icon::Minus, "Zoom out", self.zoom / 1.25),
                 ] {
-                    if ui.button(title).clicked() {
+                    if ui_menu_item(ui, Some(icon), title, "", false, true).clicked() {
                         self.zoom_graph(zoom);
                     }
                 }
-                if ui.button("Fit graph").clicked() {
+                if ui_menu_item(ui, Some(Icon::Fit), "Fit network", "F", false, true).clicked() {
                     self.fit = true;
                 }
-                if ui.button(playback).clicked() {
+                if ui_menu_item(
+                    ui,
+                    Some(if self.frozen { Icon::Play } else { Icon::Pause }),
+                    playback,
+                    self.ws.keys.binding(Action::Freeze),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
                     self.execute(Action::Freeze, ui.ctx());
                 }
-                if ui.add_enabled(can_focus, Button::new(scope)).clicked() {
+                if ui_menu_item(ui, Some(Icon::Graph), scope, "L", false, can_focus).clicked() {
                     self.graph_scope();
                 }
-                ui.separator();
+                ui_menu_separator(ui);
             }
-            if ui.button("Graph controls").clicked() {
+            if ui_menu_item(
+                ui,
+                Some(Icon::Settings),
+                "Network controls",
+                self.ws.keys.binding(Action::GraphSettings),
+                false,
+                true,
+            )
+            .clicked()
+            {
                 self.execute(Action::GraphSettings, ui.ctx());
                 self.nav_popup = true;
             }
-            if ui
-                .button("Reset node positions")
-                .on_hover_text("Also on right-click in empty graph space")
-                .clicked()
+            if ui_menu_item(
+                ui,
+                Some(Icon::Refresh),
+                "Reset node positions",
+                "",
+                false,
+                true,
+            )
+            .on_hover_text("Also on right-click in empty network space")
+            .clicked()
             {
                 self.reset_positions();
             }

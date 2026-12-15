@@ -1,4 +1,5 @@
 use super::*;
+use crate::graph::PairDirection;
 
 fn draw_link(
     index: usize,
@@ -12,6 +13,88 @@ fn draw_link(
         || index.is_multiple_of(stride)
         || selected.is_some_and(touches)
         || hover.is_some_and(touches)
+}
+
+fn edge_budget(
+    edge_count: usize,
+    stride: usize,
+    selected_degree: usize,
+    hovered_degree: usize,
+) -> usize {
+    if stride <= 1 {
+        edge_count
+    } else {
+        edge_count
+            .div_ceil(stride)
+            .saturating_add(selected_degree)
+            .saturating_add(hovered_degree)
+            .min(edge_count)
+    }
+}
+
+fn local_pair_color(g: &Graph, local: Option<usize>, (a, b): (usize, usize), t: Tokens) -> Color32 {
+    if let Some(selected) = local {
+        let peer = if a == selected {
+            Some(b)
+        } else if b == selected {
+            Some(a)
+        } else {
+            None
+        };
+        if let Some(peer) = peer {
+            return match g.pair_direction(selected, peer) {
+                PairDirection::Incoming => t.info,
+                PairDirection::Outgoing => t.success,
+                PairDirection::Both | PairDirection::None => t.lavender,
+            };
+        }
+    }
+    t.lavender
+}
+
+const MAX_LABELS: usize = 512;
+
+fn top_labels<T: Ord>(labels: &mut [T], limit: usize) -> &[T] {
+    if limit == 0 {
+        return &[];
+    }
+    if labels.len() > limit {
+        let cutoff = labels.len() - limit;
+        labels.select_nth_unstable(cutoff);
+        let top = &mut labels[cutoff..];
+        top.sort_unstable();
+        top
+    } else {
+        labels.sort_unstable();
+        labels
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pick_world(
+    g: &Graph,
+    pos: &[Vec2],
+    visible: &[bool],
+    center: Pos2,
+    offset: Vec2,
+    zoom: f32,
+    radius_scale: f32,
+    point: Pos2,
+) -> Option<usize> {
+    let radius_factor = zoom * radius_scale;
+    pos.iter()
+        .enumerate()
+        .filter_map(|(i, &v)| {
+            if !visible[i] {
+                return None;
+            }
+            let s = center + (v + offset) * zoom;
+            let r = (g.nodes[i].radius() * radius_factor).clamp(1.35, 80.);
+            let d = s.distance_sq(point);
+            (d < (r + 4.).powi(2)).then_some((i, d))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|x| x.0)
 }
 
 // Bound background geometry during navigation. Keep the graph and layout exact.
@@ -68,23 +151,18 @@ impl App {
     }
     fn draw_graph(&mut self, ui: &mut Ui, slot: usize) {
         self.contributions_ui(ui, extensions::Slot::Graph);
-        self.route_bar(ui);
-        let (resp, paint) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
-        let rect = resp.rect;
-        if !rect.is_positive() {
-            return;
-        }
-        let camera = (self.offset, self.zoom);
-        let center = rect.center();
-        let grouped = self.enabled(Contribution::Groups);
         let g = self.g.clone();
         if self
             .graph_runtime
             .analysis
             .prepare(&g, &self.ws.graph.style)
         {
+            self.graph_runtime.note_graph_changed();
             self.graph_runtime.menu = None;
             self.graph_runtime.emphasis = [None; 8];
+        }
+        if self.graph_runtime.analysis.take_clustering_started() && self.fit {
+            self.graph_runtime.arm_lens_fit(self.ws.graph.style.mode);
         }
         let frame = ui.ctx().cumulative_frame_nr();
         if self.graph_runtime.playing
@@ -97,14 +175,31 @@ impl App {
             self.graph_runtime.playing = *progress < 1.;
             ui.ctx().request_repaint();
         }
+        self.route_bar(ui);
+        let (resp, paint) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        if !rect.is_positive() {
+            return;
+        }
+        let camera = (self.offset, self.zoom);
+        let center = rect.center();
+        let grouped = self.enabled(Contribution::Groups);
+        let style_mode = self.ws.graph.style.mode;
+        if self
+            .graph_runtime
+            .analysis
+            .poll_groups(&g, &self.ws.graph.style, ui.ctx())
+            && self.graph_runtime.take_ready_fit(style_mode)
+        {
+            self.fit = true;
+        }
         let style = &self.ws.graph.style;
-        self.graph_runtime.analysis.poll_groups(&g, style, ui.ctx());
+        let mut scratch = std::mem::take(&mut self.graph_runtime.scratch);
         let analysis = &self.graph_runtime.analysis;
-        let visible = self
-            .shown
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| {
+        scratch.visible.clear();
+        scratch
+            .visible
+            .extend(self.shown.iter().enumerate().map(|(i, &v)| {
                 v && analysis.visible(i, style.progress)
                     && (!self.graph_runtime.isolate
                         || self.graph_runtime.selection.is_empty()
@@ -112,20 +207,20 @@ impl App {
                         || g.nodes[i]
                             .neighbors()
                             .any(|j| self.graph_runtime.selection.contains(&j)))
-            })
-            .collect::<Vec<_>>();
-        let pos = self
-            .frame
-            .pos
-            .iter()
-            .zip(&analysis.shift)
-            .map(|(&p, &v)| p + v)
-            .collect::<Vec<_>>();
+            }));
+        scratch.pos.clear();
+        scratch.pos.extend(
+            self.frame
+                .pos
+                .iter()
+                .zip(&analysis.shift)
+                .map(|(&p, &v)| p + v),
+        );
         if self.fit {
             self.fly = None;
             let mut bounds = Rect::NOTHING;
-            for (i, &v) in pos.iter().enumerate() {
-                if visible[i] && (!self.route.active() || self.route.contains(i)) {
+            for (i, &v) in scratch.pos.iter().enumerate() {
+                if scratch.visible[i] && (!self.route.active() || self.route.contains(i)) {
                     bounds.extend_with(v.to_pos2())
                 }
             }
@@ -141,7 +236,7 @@ impl App {
             self.fit = self.frame.active;
         }
         if let Some(i) = self.fly {
-            let target = -pos[i];
+            let target = -scratch.pos[i];
             if ui.style().animation_time <= 0. {
                 self.offset = target;
                 self.zoom = self.zoom.max(1.7);
@@ -179,6 +274,7 @@ impl App {
                 false
             });
             if moving {
+                self.graph_runtime.record_user_input();
                 ui.ctx().request_repaint();
             }
         }
@@ -187,17 +283,54 @@ impl App {
             if delta != 0. {
                 self.fit = false;
                 self.fly = None;
+                self.graph_runtime.record_user_input();
                 let old = self.zoom;
                 self.zoom = (old * (delta * 0.0035).exp()).clamp(0.0001, 12.);
                 self.offset += (p - center) * (1. / self.zoom - 1. / old)
             }
         }
-        let screen: Vec<_> = pos
-            .iter()
-            .map(|&v| center + (v + self.offset) * self.zoom)
-            .collect();
+        let style_radius = self.ws.graph.style.radius;
+        if resp.drag_started() {
+            self.fit = false;
+            self.fly = None;
+            self.graph_runtime.record_user_input();
+            self.drag = ui.input(|i| i.pointer.press_origin()).and_then(|origin| {
+                pick_world(
+                    &g,
+                    &scratch.pos,
+                    &scratch.visible,
+                    center,
+                    self.offset,
+                    self.zoom,
+                    style_radius,
+                    origin,
+                )
+            });
+        }
+        if resp.dragged() {
+            if let Some(i) = self.drag {
+                if let Some(p) = resp.interact_pointer_pos() {
+                    let shift = self.graph_runtime.analysis.shift[i];
+                    let target = (p - center) / self.zoom - self.offset - shift;
+                    self.pin(i, Some(target));
+                    scratch.pos[i] = target + shift;
+                }
+            } else {
+                self.offset += resp.drag_delta() / self.zoom
+            }
+        }
+        if resp.drag_stopped() {
+            self.drag = None
+        }
+        let visible = &scratch.visible;
+        let pos = &scratch.pos;
+        scratch.screen.clear();
+        scratch
+            .screen
+            .extend(pos.iter().map(|&v| center + (v + self.offset) * self.zoom));
+        let screen = &scratch.screen;
         let zoom = self.zoom;
-        let radius_factor = zoom * style.radius;
+        let radius_factor = zoom * style_radius;
         let radius = |i: usize| (g.nodes[i].radius() * radius_factor).clamp(1.35, 80.);
         let pick = |p: Pos2| {
             screen
@@ -211,26 +344,6 @@ impl App {
                 .map(|x| x.0)
         };
         let hover = cursor.and_then(pick);
-        if resp.drag_started() {
-            self.fit = false;
-            self.fly = None;
-            self.drag = ui.input(|i| i.pointer.press_origin()).and_then(pick)
-        }
-        if resp.dragged() {
-            if let Some(i) = self.drag {
-                if let Some(p) = resp.interact_pointer_pos() {
-                    self.pin(
-                        i,
-                        Some((p - center) / self.zoom - self.offset - analysis.shift[i]),
-                    )
-                }
-            } else {
-                self.offset += resp.drag_delta() / self.zoom
-            }
-        }
-        if resp.drag_stopped() {
-            self.drag = None
-        }
         if resp.clicked() && ui.input(|i| i.modifiers.command || i.modifiers.ctrl) {
             if let Some(i) = hover {
                 if !self.graph_runtime.selection.remove(&i) {
@@ -285,20 +398,22 @@ impl App {
             self.graph_runtime.emphasis[slot] = hover;
         }
         let emphasis = self.graph_runtime.emphasis[slot];
-        let mut lit = vec![true; screen.len()];
+        scratch.lit.clear();
+        scratch.lit.resize(screen.len(), true);
         if self.route.active() {
-            for (i, on) in lit.iter_mut().enumerate() {
+            for (i, on) in scratch.lit.iter_mut().enumerate() {
                 *on = self.route.contains(i)
             }
         } else if let Some(i) = emphasis {
-            lit.fill(false);
-            lit[i] = true;
+            scratch.lit.fill(false);
+            scratch.lit[i] = true;
             for j in g.nodes[i].neighbors() {
-                lit[j] = true
+                scratch.lit[j] = true
             }
         } else if !self.query.trim().is_empty() {
-            lit.clone_from(&self.hits)
+            scratch.lit.clone_from(&self.hits)
         }
+        let lit = &scratch.lit;
         if let Some(i) = hover.filter(|_| !resp.dragged()) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             resp.clone().on_hover_ui_at_pointer(|ui| {
@@ -315,8 +430,18 @@ impl App {
             // Redraw in full even after a single wheel event on a settled graph.
             ui.ctx().request_repaint();
         }
-        let mut marks =
-            super::gpu::Batch::new(rect, g.edges.len().div_ceil(stride) + screen.len(), slot);
+        let hovered = hover.or(emphasis);
+        let selected_degree = self.selected.map_or(0, |i| g.nodes[i].degree());
+        let hovered_degree = hovered
+            .filter(|&h| Some(h) != self.selected)
+            .map_or(0, |i| g.nodes[i].degree());
+        let edge_cap = edge_budget(g.edges.len(), stride, selected_degree, hovered_degree);
+        let mut marks = super::gpu::Batch::from_scratch(
+            rect,
+            edge_cap + screen.len(),
+            slot,
+            std::mem::take(&mut scratch.instances),
+        );
         let local = self.selected.filter(|_| self.filters.local);
         let base_alpha = if local.is_some() { 52. } else { 11. };
         let base_color = tokens()
@@ -329,17 +454,9 @@ impl App {
         };
         let dim_edge = base_color.gamma_multiply(dim);
         let focus = hover.or(local).or(self.selected);
-        let mut direction = vec![0u8; screen.len()];
-        if let Some(id) = local {
-            for &j in &g.nodes[id].incoming {
-                direction[j] |= 1
-            }
-            for &j in &g.nodes[id].outgoing {
-                direction[j] |= 2
-            }
-        }
+        let palette = tokens();
         for (index, &(a, b)) in g.edges.iter().enumerate() {
-            if !draw_link(index, stride, (a, b), self.selected, hover)
+            if !draw_link(index, stride, (a, b), self.selected, hovered)
                 || !visible[a]
                 || !visible[b]
                 || !rect.intersects(Rect::from_two_pos(screen[a], screen[b]))
@@ -359,14 +476,10 @@ impl App {
             let c = if !active {
                 dim_edge
             } else if self.route.active() {
-                tokens().warning.gamma_multiply(style.opacity.min(1.))
+                palette.warning.gamma_multiply(style.opacity.min(1.))
             } else if near {
-                match direction[a] | direction[b] {
-                    1 => tokens().info,
-                    2 => tokens().success,
-                    _ => tokens().lavender,
-                }
-                .gamma_multiply(0.52 * style.opacity.min(1.))
+                local_pair_color(&g, local, (a, b), palette)
+                    .gamma_multiply(0.52 * style.opacity.min(1.))
             } else {
                 base_color
             };
@@ -415,9 +528,9 @@ impl App {
         if style.tags {
             self.graph_runtime
                 .analysis
-                .tags(&mut marks, &paint, &screen, &visible, zoom);
+                .tags(&mut marks, &paint, screen, visible, zoom);
         }
-        let mut labels = vec![];
+        scratch.labels.clear();
         for (i, &p) in screen.iter().enumerate() {
             if !visible[i] || !rect.expand(80.).contains(p) {
                 continue;
@@ -481,12 +594,15 @@ impl App {
             }
             marks.disk(p, r, c);
             if focus || n.root() || self.zoom > style.threshold && lit[i] {
-                labels.push((Some(i) == hover, focus, n.root(), n.degree(), i))
+                scratch
+                    .labels
+                    .push((Some(i) == hover, focus, n.root(), n.degree(), i))
             }
         }
-        paint.add(eframe::egui_wgpu::Callback::new_paint_callback(rect, marks));
-        labels.sort_unstable();
-        let mut occupied = Vec::<Rect>::new();
+        let (draw, recycled) = marks.commit(&mut self.graph_runtime.gpu_slots[slot]);
+        scratch.instances = recycled;
+        paint.add(eframe::egui_wgpu::Callback::new_paint_callback(rect, draw));
+        scratch.occupied.clear();
         // Keep the dense graph budget unchanged. On small maps, try above the node
         // when a neighbouring disk would obscure the label below it.
         let blocked = |label: Rect| {
@@ -495,10 +611,10 @@ impl App {
                     visible[id] && label.distance_sq_to_pos(center) < (radius(id) + 2.).powi(2)
                 })
         };
-        for (_, focus, root, _, i) in labels.into_iter().rev().take(512) {
+        for &(_, focus, root, _, i) in top_labels(&mut scratch.labels, MAX_LABELS).iter().rev() {
             let strong = focus || root;
             let p = screen[i] + vec2(0., radius(i) + 4.);
-            if !strong && occupied.iter().any(|rect| rect.contains(p)) {
+            if !strong && scratch.occupied.iter().any(|rect| rect.contains(p)) {
                 continue;
             }
             let title = &g.nodes[i].title;
@@ -531,15 +647,16 @@ impl App {
                     continue;
                 }
             }
-            if occupied.iter().any(|r| r.intersects(label)) {
+            if scratch.occupied.iter().any(|r| r.intersects(label)) {
                 continue;
             }
-            occupied.push(label.expand2(vec2(8., 5.)));
+            scratch.occupied.push(label.expand2(vec2(8., 5.)));
             if strong {
                 paint.rect_filled(label.expand2(vec2(6., 3.)), 6., tokens().elevated);
             }
             paint.galley(label.min, galley, Color32::WHITE);
         }
+        self.graph_runtime.scratch = scratch;
         if resp.secondary_clicked() {
             // A note opens its own menu; anywhere else opens the graph menu.
             self.graph_runtime.menu = Some(
@@ -549,12 +666,24 @@ impl App {
             );
         }
         if let Some(menu) = self.graph_runtime.menu {
-            resp.context_menu(|ui| match menu {
+            studio_context_menu(&resp, 224., |ui| match menu {
                 graph_tools::Menu::Node(i) => {
-                    ui.strong(&g.nodes[i].title);
+                    ui.horizontal(|ui| {
+                        ui.add_space(SPACE_SM);
+                        ui.add(
+                            Label::new(
+                                RichText::new(&g.nodes[i].title)
+                                    .font(semibold(13.5))
+                                    .color(tokens().text),
+                            )
+                            .truncate(),
+                        );
+                    });
+                    ui_menu_separator(ui);
                     self.note_menu(ui, i);
                     if self.frame.pinned.get(i) == Some(&true)
-                        && nav_row(ui, Icon::Pin, "Unpin node", "", false, 25.).clicked()
+                        && ui_menu_item(ui, Some(Icon::Pin), "Unpin node", "", false, true)
+                            .clicked()
                     {
                         self.pin(i, None);
                         ui.close();
@@ -571,14 +700,22 @@ impl App {
             };
             let badge = paint.layout_no_wrap(caption, medium(12.), tokens().text);
             let origin = rect.left_top() + vec2(14., 12.);
-            paint.rect_filled(
-                Rect::from_min_size(origin, badge.size()).expand2(vec2(7., 4.)),
-                5.,
-                tokens().panel,
+            squircle::paint_squircle(
+                &paint,
+                Rect::from_min_size(origin, badge.size()).expand2(vec2(8., 5.)),
+                radius_sm(),
+                tokens().elevated,
+                Stroke::new(1_f32, tokens().border),
             );
             paint.galley(origin, badge, tokens().text);
         }
-        let count = visible.iter().filter(|&&x| x).count();
+        let count = self
+            .graph_runtime
+            .scratch
+            .visible
+            .iter()
+            .filter(|&&x| x)
+            .count();
         if count == 0 {
             let empty = g.notes == 0;
             if empty && rect.height() >= 204. {
@@ -592,7 +729,7 @@ impl App {
                 center,
                 Align2::CENTER_CENTER,
                 if empty {
-                    "No notes in this vault"
+                    "No notes in this space"
                 } else {
                     "No visible notes"
                 },
@@ -603,17 +740,24 @@ impl App {
                 let mut reset = ui.new_child(
                     UiBuilder::new()
                         .max_rect(Rect::from_center_size(
-                            center + vec2(0., 32.),
-                            vec2(144., 28.),
+                            center + vec2(0., 34.),
+                            vec2(176., CONTROL_MD),
                         ))
                         .layout(Layout::centered_and_justified(Direction::LeftToRight)),
                 );
                 if empty {
-                    if reset.button("Open local folder…").clicked() {
+                    if ui_button(&mut reset, "Open local folder…", ButtonVariant::Primary).clicked()
+                    {
                         self.pick_vault(ui.ctx());
                         return;
                     }
-                } else if reset.button("Clear graph filters").clicked() {
+                } else if ui_button(
+                    &mut reset,
+                    "Clear network filters",
+                    ButtonVariant::Secondary,
+                )
+                .clicked()
+                {
                     self.filters = Default::default();
                     self.ws.graph.style.progress = 1.;
                     self.graph_runtime.playing = false;
@@ -891,5 +1035,122 @@ mod tests {
             assert!(app.zoom.is_finite());
             assert_eq!(app.g.links, 2);
         }
+    }
+
+    #[test]
+    fn local_pair_color_distinguishes_directed_and_non_incident_edges() {
+        let files = [
+            ("Selected.md", "[[Selected]] [[Out]] [[Both]]"),
+            ("In.md", "[[Selected]] [[Out]]"),
+            ("Out.md", ""),
+            ("Both.md", "[[Selected]]"),
+        ]
+        .into_iter()
+        .map(|(path, source)| {
+            (
+                path.into(),
+                File {
+                    stamp: (std::time::UNIX_EPOCH, 0),
+                    data: Some(scan(source)),
+                },
+            )
+        })
+        .collect();
+        let g = Graph::build(&files);
+        let t = tokens();
+        let sel = g.path_id("Selected.md").unwrap();
+        let inc = g.path_id("In.md").unwrap();
+        let out = g.path_id("Out.md").unwrap();
+        let both = g.path_id("Both.md").unwrap();
+        assert_eq!(local_pair_color(&g, Some(sel), (inc, sel), t), t.info);
+        assert_eq!(local_pair_color(&g, Some(sel), (sel, out), t), t.success);
+        assert_eq!(local_pair_color(&g, Some(sel), (sel, both), t), t.lavender);
+        // Non-incident edge between an incoming neighbor and outgoing neighbor stays neutral.
+        assert_eq!(local_pair_color(&g, Some(sel), (inc, out), t), t.lavender);
+        assert_eq!(local_pair_color(&g, None, (sel, out), t), t.lavender);
+    }
+
+    #[test]
+    fn edge_budget_reserves_capacity_for_focused_edges_and_caps_at_total() {
+        assert_eq!(edge_budget(100_000, 1, 500, 300), 100_000);
+        assert_eq!(edge_budget(100_000, 5, 1_200, 800), 22_000);
+        assert_eq!(edge_budget(1_000, 5, 900, 900), 1_000);
+    }
+
+    #[test]
+    fn top_labels_matches_full_sort_order_and_ties() {
+        let mut raw: Vec<(bool, bool, bool, usize, usize)> = (0..2_000)
+            .map(|i| (i == 777, i % 97 == 0, i % 53 == 0, (i * 31) % 40, i))
+            .collect();
+        let mut expected = raw.clone();
+        expected.sort_unstable();
+        let expected_top: Vec<_> = expected.into_iter().rev().take(MAX_LABELS).collect();
+
+        let actual_top: Vec<_> = top_labels(&mut raw, MAX_LABELS)
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        assert_eq!(actual_top, expected_top);
+
+        let mut small = vec![(false, false, false, 3, 1), (true, true, false, 1, 0)];
+        let actual_small: Vec<_> = top_labels(&mut small, MAX_LABELS)
+            .iter()
+            .rev()
+            .copied()
+            .collect();
+        assert_eq!(actual_small[0].4, 0);
+        assert_eq!(actual_small[1].4, 1);
+    }
+
+    #[test]
+    fn dragging_node_projects_updated_pose_in_the_same_frame() {
+        let ctx = Context::default();
+        let mut app = App::new(PathBuf::from("tests/fixtures/drag-sync"), &ctx);
+        app.g = two_notes();
+        app.frame.pos = vec![vec2(0., 0.), vec2(120., 0.)];
+        app.frame.pinned = vec![false; 2];
+        app.fit = false;
+        app.offset = Vec2::ZERO;
+        app.zoom = 1.;
+        app.graph_runtime.cameras[0] = Some((Vec2::ZERO, 1., false));
+        app.sync();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(800., 600.));
+        let center = screen.center();
+        let mut run = |events: Vec<Event>| {
+            let _ = ctx.run(
+                RawInput {
+                    events,
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default()
+                        .frame(eframe::egui::Frame::NONE)
+                        .show(ctx, |ui| app.canvas(ui));
+                },
+            );
+        };
+        // Initial frame to establish layout.
+        run(vec![Event::PointerMoved(center)]);
+        // Press on node 0 at screen center.
+        run(vec![
+            Event::PointerMoved(center),
+            Event::PointerButton {
+                pos: center,
+                button: PointerButton::Primary,
+                pressed: true,
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        // Drag node 0 by (+40, +25) in a single frame.
+        let target = center + vec2(40., 25.);
+        run(vec![Event::PointerMoved(target)]);
+        assert_eq!(app.drag, Some(0));
+        assert!((app.frame.pos[0] - vec2(40., 25.)).length() < 0.01);
+        assert!(
+            (app.graph_runtime.scratch.screen[0] - target).length() < 0.01,
+            "drawn screen coordinate must update in the same frame as drag input"
+        );
     }
 }

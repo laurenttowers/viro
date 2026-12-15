@@ -46,28 +46,33 @@ const CATEGORIES: [(&str, Icon, &str); 7] = [
         "size height paragraph text font weight width wrap code reading",
     ),
     ("Navigation", Icon::Layers, "sidebar inspector layout icons order toolbar"),
-    ("Graph", Icon::Graph, "groups physics node filters arrows lens"),
+    ("Network", Icon::Graph, "graph groups physics node filters arrows lens map"),
     ("Search", Icon::Search, "history delay"),
     ("Shortcuts", Icon::Code, "bindings keys commands keyboard"),
     (
-        "Vault",
+        "Space",
         Icon::Folder,
-        "folder profile index rebuild storage backup export import reset path",
+        "vault folder profile index rebuild storage backup export import reset path update version release",
     ),
 ];
-fn row(ui: &mut Ui, label: &str, control: impl FnOnce(&mut Ui)) {
-    if ui.available_width() < 344. {
-        ui.label(RichText::new(label).color(tokens().text));
-        control(ui);
-    } else {
-        ui.horizontal(|ui| {
-            ui.set_min_height(36.);
-            ui.label(RichText::new(label).color(tokens().text));
-            ui.with_layout(Layout::right_to_left(Align::Center), control);
-        });
-    }
-    ui.separator();
+fn changed_only(query: &str) -> bool {
+    query
+        .split_whitespace()
+        .any(|s| s.eq_ignore_ascii_case("@modified"))
 }
+
+fn toggle_changed_only(query: &mut String) {
+    *query = if changed_only(query) {
+        query
+            .split_whitespace()
+            .filter(|s| !s.eq_ignore_ascii_case("@modified"))
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        format!("@modified {}", query.trim())
+    };
+}
+
 impl App {
     pub(super) fn recover_workspace(&mut self) {
         let backup = || -> std::io::Result<()> {
@@ -153,111 +158,156 @@ impl App {
     pub(super) fn settings(&mut self, ui: &mut Ui) {
         let pad = if ui.available_width() > 740. { 24 } else { 12 };
         egui_frame(tokens().bg, pad).show(ui, |ui| {
-            let width = ui.available_width();
-            ui.label(
-                RichText::new("Settings")
-                    .font(semibold(26.))
-                    .color(tokens().text),
-            );
-            let search = ui
-                .allocate_ui_with_layout(
-                    vec2(width.min(360.), 34.),
+            ui.vertical_centered(|ui| {
+                ui.allocate_ui_with_layout(
+                    vec2(ui.available_width().min(982.), ui.available_height()),
                     Layout::top_down(Align::Min),
-                    |ui| filter_field(ui, &mut self.platform.filter, "Find settings…"),
-                )
-                .inner;
-            let q = self.platform.filter.to_lowercase();
-            let matches = |k: usize| {
-                let (title, _, keywords) = CATEGORIES[k];
-                title.to_lowercase().contains(&q) || keywords.contains(&q)
-            };
-            if !q.trim().is_empty() {
-                ScrollArea::vertical()
-                    .id_salt("setting-results")
-                    .show(ui, |ui| {
-                        let mut found = self.individual_settings(ui, None, &q);
-                        for (k, (title, _, _)) in
-                            CATEGORIES.iter().enumerate().filter(|(k, _)| matches(*k))
-                        {
-                            found = true;
-                            if ui.button(*title).clicked() {
-                                self.platform.filter.clear();
-                                self.category = k;
+                    |ui| {
+                        let width = ui.available_width();
+                        let mut return_focus = None;
+                        let search = |ui: &mut Ui| {
+                            let query = &mut self.platform.filter;
+                            let chip = ui_chip_button(ui, "Changed only", changed_only(query))
+                                .on_hover_text("Filter searchable controls that differ from defaults (@modified)");
+                            return_focus = Some(chip.id);
+                            if chip.clicked() {
+                                toggle_changed_only(query);
                             }
+                            ui.allocate_ui_with_layout(
+                                vec2((width - 148.).clamp(148., 300.), CONTROL_MD),
+                                Layout::top_down(Align::Min),
+                                |ui| filter_field(ui, query, "Find settings…"),
+                            );
+                        };
+                        if width < 700. {
+                            ui_page_header(ui, Icon::Settings, "Settings", None, |_| {});
+                            ui.horizontal_wrapped(search);
+                            ui.add_space(SPACE_MD);
+                        } else {
+                            ui_page_header(ui, Icon::Settings, "Settings", None, search);
                         }
-                        if !found {
-                            ui.label("No matching control. Try a shorter phrase.");
+                        let q = self.platform.filter.to_lowercase();
+                        let modified = changed_only(&q);
+                        let matches = |k: usize| {
+                            if modified {
+                                return false;
+                            }
+                            let (title, _, keywords) = CATEGORIES[k];
+                            title.to_lowercase().contains(&q) || keywords.contains(&q)
+                        };
+                        if !q.trim().is_empty() {
+                            ScrollArea::vertical()
+                                .id_salt("setting-results")
+                                .show(ui, |ui| {
+                                    settings_scroll_content(ui, |ui| {
+                                        let mut found = self.individual_settings(ui, None, &q, return_focus);
+                                        for (k, (title, _, _)) in CATEGORIES
+                                            .iter()
+                                            .enumerate()
+                                            .filter(|(k, _)| matches(*k))
+                                        {
+                                            found = true;
+                                            if ui_icon_text_button(
+                                                ui,
+                                                CATEGORIES[k].1,
+                                                title,
+                                                ButtonVariant::Ghost,
+                                            )
+                                            .clicked()
+                                            {
+                                                self.platform.filter.clear();
+                                                self.category = k;
+                                            }
+                                        }
+                                        if !found {
+                                            ui.label(if modified {
+                                                "No changed controls match. Clear the search or turn off Changed only."
+                                            } else {
+                                                "No matching control. Try a shorter phrase."
+                                            });
+                                        }
+                                    });
+                                });
+                            return;
                         }
-                    });
-                return;
-            }
-            if search.changed() && !matches(self.category) {
-                if let Some(k) = (0..CATEGORIES.len()).find(|&k| matches(k)) {
-                    self.category = k
-                }
-            }
-            if !(0..CATEGORIES.len()).any(matches) {
-                ui.label("No settings match this search.");
-                return;
-            }
-            ui.add_space(10.);
-            if width > 620. {
-                ui.horizontal_top(|ui| {
-                    ui.allocate_ui_with_layout(
-                        vec2(196., ui.available_height()),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(196.);
-                            ScrollArea::vertical().id_salt("categories").show(ui, |ui| {
-                                ui.spacing_mut().item_spacing.y = 2.;
-                                for (k, (title, icon, _)) in CATEGORIES.iter().enumerate() {
-                                    if !matches(k) {
-                                        continue;
-                                    }
-                                    if nav_row(ui, *icon, title, "", self.category == k, 32.)
-                                        .clicked()
-                                    {
-                                        self.category = k
-                                    }
-                                }
+                        if width > 620. {
+                            ui.horizontal_top(|ui| {
+                                ui.allocate_ui_with_layout(
+                                    vec2(214., ui.available_height()),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        let rail = ui.available_rect_before_wrap();
+                                        ui.painter().vline(
+                                            rail.right() - 1.,
+                                            rail.y_range(),
+                                            Stroke::new(1_f32, tokens().subtle),
+                                        );
+                                        ui.set_width(198.);
+                                        ScrollArea::vertical().id_salt("categories").show(
+                                            ui,
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.;
+                                                for (k, (title, icon, _)) in
+                                                    CATEGORIES.iter().enumerate()
+                                                {
+                                                    if nav_row(
+                                                        ui,
+                                                        *icon,
+                                                        title,
+                                                        "",
+                                                        self.category == k,
+                                                        NAV_HEIGHT,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        self.category = k;
+                                                    }
+                                                }
+                                                ui.add_space(SPACE_MD);
+                                                version(ui);
+                                            },
+                                        );
+                                    },
+                                );
+                                ui.add_space(SPACE_SM);
+                                ui.vertical(|ui| {
+                                    ui.set_width(ui.available_width());
+                                    self.settings_content(ui)
+                                });
                             });
-                            ui.add_space(8.);
+                        } else {
+                            let choices = std::array::from_fn::<_, { CATEGORIES.len() }, _>(|i| {
+                                (i, CATEGORIES[i].0)
+                            });
+                            ui_select(
+                                ui,
+                                "categories",
+                                CATEGORIES[self.category].0,
+                                width,
+                                &mut self.category,
+                                &choices,
+                            );
                             version(ui);
-                        },
-                    );
-                    ui.add_space(16.);
-                    ui.vertical(|ui| {
-                        ui.set_width(ui.available_width().min(740.));
-                        self.settings_content(ui)
-                    });
-                });
-            } else {
-                ComboBox::from_id_salt("categories")
-                    .selected_text(CATEGORIES[self.category].0)
-                    .width(width)
-                    .show_ui(ui, |ui| {
-                        for (k, (title, _, _)) in CATEGORIES.iter().enumerate() {
-                            if !matches(k) {
-                                continue;
-                            }
-                            ui.selectable_value(&mut self.category, k, *title);
+                            self.settings_content(ui);
                         }
-                    });
-                version(ui);
-                self.settings_content(ui);
-            }
+                    },
+                );
+            });
         });
     }
     fn settings_content(&mut self, ui: &mut Ui) {
         let category = self.category;
+        ui.multiply_opacity(0.85 + 0.15 * page_entrance(ui, ui.id().with(("settings", category))));
         ScrollArea::vertical()
             .id_salt(("preferences", category))
-            .show(ui, |ui| self.settings_page(ui, category));
+            .show(ui, |ui| {
+                settings_scroll_content(ui, |ui| self.settings_page(ui, category))
+            });
     }
     fn settings_page(&mut self, ui: &mut Ui, category: usize) {
         let ctx = ui.ctx().clone();
-        ui.spacing_mut().item_spacing.y = 7.;
-        ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.y = 3.;
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(CATEGORIES[category].0)
                     .font(semibold(18.))
@@ -265,83 +315,146 @@ impl App {
             );
             if category <= SEARCH {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if icon_button(ui, Icon::Refresh, "Reset category to defaults").clicked() {
+                    if ui_icon_text_button(
+                        ui,
+                        Icon::Refresh,
+                        "Reset defaults",
+                        ButtonVariant::Ghost,
+                    )
+                    .clicked()
+                    {
                         self.reset_category(category);
                     }
                 });
             }
         });
-        ui.add_space(6.);
-        ui.small(match category {
-            APPEARANCE | NAVIGATION => "Workspace layout · Live preview",
-            _ => "Current vault profile · Changes apply immediately",
-        });
+
+        ui.label(
+            RichText::new(match category {
+                APPEARANCE | NAVIGATION => "Layout · Live preview",
+                _ => "Current space profile · Changes apply immediately",
+            })
+            .size(12.)
+            .color(tokens().muted),
+        );
+        ui.spacing_mut().item_spacing.y = SPACE_MD;
+        ui.add_space(SPACE_XS);
         if category != GRAPH {
-            self.individual_settings(ui, Some(category), "");
+            self.individual_settings(ui, Some(category), "", None);
         }
         match category {
             APPEARANCE => {
                 self.themes(ui);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Reset active theme").clicked() {
+                    if ui_button(ui, "Reset active theme", ButtonVariant::Ghost).clicked() {
                         self.ws.appearance.reset_theme();
                     }
-                    if ui.button("Manage layouts and templates").clicked() {
+                    if ui_button(ui, "Manage layouts and templates", ButtonVariant::Ghost).clicked()
+                    {
                         self.execute(Action::Layouts, &ctx)
                     }
                 });
                 ui.small("Windows display scaling is applied automatically.");
             }
             READER => {
-                self.font_settings(ui);
+                ui_section_card(
+                    ui,
+                    "Fonts",
+                    None,
+                    |_| {},
+                    |ui| {
+                        self.font_settings(ui);
+                        self.prefs.typography(ui);
+                    },
+                );
                 let p = &mut self.prefs;
-                p.typography(ui);
                 ui.add_space(10.);
                 caption(ui, "PREVIEW");
-                egui_frame(tokens().panel, 16).corner_radius(tokens().radius).show(ui, |ui| {
-                    ui.label(RichText::new("Connected knowledge")
-                        .font(semibold(p.size * 1.4 * p.heading_scale))
-                        .color(tokens().text));
+                ui_card(ui, SPACE_LG, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(
+                        RichText::new("Connected knowledge")
+                            .font(semibold(p.size * 1.4 * p.heading_scale))
+                            .color(tokens().text),
+                    );
                     ui.add_space(p.gap);
                     let sample = "Every link connects two ideas. Follow a reference to read its source, \
-                                  or explore the local graph to see how the surrounding notes fit together.";
-                    ui.label(RichText::new(sample).font(p.face.font(ui, p.size))
-                        .extra_letter_spacing(p.tracking)
-                        .line_height(Some(p.size * p.line))
-                        .color(tokens().text));
+                                  or explore the local map to see how the surrounding notes fit together.";
+                    ui.label(
+                        RichText::new(sample)
+                            .font(p.face.font(ui, p.size))
+                            .extra_letter_spacing(p.tracking)
+                            .line_height(Some(p.size * p.line))
+                            .color(tokens().text),
+                    );
                 });
             }
             NAVIGATION => {
-                ui.horizontal_wrapped(|ui| {
-                    for m in self
-                        .platform
-                        .host
-                        .packages(&self.ws.extensions)
-                        .filter(|m| m.icons.is_some())
-                    {
-                        ui.selectable_value(
-                            &mut self.ws.layout.navigation.icons,
-                            Some(m.id.clone()),
-                            format!("Icons · {}", m.name),
-                        );
-                    }
-                    if self.ws.navigation.icons.is_some() {
-                        ui.selectable_value(&mut self.ws.navigation.icons, None, "Default icons");
-                    }
-                });
+                let icon_packs: Vec<_> = self
+                    .platform
+                    .host
+                    .packages(&self.ws.extensions)
+                    .filter(|m| m.icons.is_some())
+                    .map(|m| (m.id.clone(), m.name.clone()))
+                    .collect();
+                if !icon_packs.is_empty() || self.ws.navigation.icons.is_some() {
+                    ui_section_card(
+                        ui,
+                        "Icon packs",
+                        None,
+                        |_| {},
+                        |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                                for (id, name) in &icon_packs {
+                                    if ui_chip_button(
+                                        ui,
+                                        &format!("Icons · {name}"),
+                                        self.ws.layout.navigation.icons.as_ref() == Some(id),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.ws.layout.navigation.icons = Some(id.clone());
+                                    }
+                                }
+                                if self.ws.navigation.icons.is_some()
+                                    && ui_chip_button(ui, "Default icons", false).clicked()
+                                {
+                                    self.ws.navigation.icons = None;
+                                }
+                            });
+                        },
+                    );
+                }
                 self.ws.navigation.edit(ui);
             }
-            GRAPH => self.graph_controls(ui),
+            GRAPH => ui_section_card(
+                ui,
+                "Network controls",
+                None,
+                |_| {},
+                |ui| self.graph_controls(ui),
+            ),
             SEARCH => {
-                row(ui, "Recent searches", |ui| {
-                    if ui.button("Clear history").clicked() {
-                        self.ws.recent_options.clear();
-                        self.ws.searches.clear()
-                    }
-                });
-                ui.label("Search runs locally and respects the active graph filters.");
+                ui_section_card(
+                    ui,
+                    "Recent searches",
+                    Some("Search runs locally and respects the active network filters."),
+                    |_| {},
+                    |ui| {
+                        if ui_button(ui, "Clear history", ButtonVariant::Ghost).clicked() {
+                            self.ws.recent_options.clear();
+                            self.ws.searches.clear()
+                        }
+                    },
+                );
             }
-            SHORTCUTS => self.bindings(ui),
+            SHORTCUTS => ui_section_card(
+                ui,
+                "Keyboard shortcuts",
+                None,
+                |_| {},
+                |ui| self.bindings(ui),
+            ),
             _ => self.vault_settings(ui),
         }
     }
@@ -380,93 +493,131 @@ impl App {
     }
     fn vault_settings(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
-        ui.heading(format!("Profile · {}", self.platform.profile.name()));
-        ui.label("Each profile has separate layouts, history, extensions and settings for this vault. Enter a name to create or reopen one.");
-        ui.horizontal_wrapped(|ui| {
-            ui.add(
-                TextEdit::singleline(&mut self.platform.profile_name)
-                    .char_limit(40)
-                    .hint_text("Profile name"),
-            );
-            match self.platform.profile_name.parse::<cache::Profile>() {
-                Ok(p) if p != self.platform.profile => {
-                    if ui.button("Switch profile").clicked() {
-                        self.platform.pending_profile = Some(p);
+        ui_section_card(
+            ui,
+            "Profile",
+            None,
+            |ui| badge(ui, self.platform.profile.name(), tokens().lavender),
+            |ui| {
+                ui.label("Each profile has separate layouts, history, extensions and settings for this space. Enter a name to create or reopen one.");
+                ui.horizontal_wrapped(|ui| {
+                    if ui_text_input(
+                        ui,
+                        &mut self.platform.profile_name,
+                        "Profile name",
+                        Some(196.),
+                    )
+                    .changed()
+                    {
+                        self.platform.profile_name =
+                            self.platform.profile_name.chars().take(40).collect();
+                    }
+                    match self.platform.profile_name.parse::<cache::Profile>() {
+                        Ok(p) if p != self.platform.profile => {
+                            if ui_button(ui, "Switch profile", ButtonVariant::Primary).clicked() {
+                                self.platform.pending_profile = Some(p);
+                                self.pending_root = Some(self.root.clone());
+                            }
+                        }
+                        Err(msg) if !self.platform.profile_name.is_empty() => {
+                            ui.colored_label(tokens().warning, msg);
+                        }
+                        _ => {}
+                    }
+                    if self.platform.profile != cache::Profile::default()
+                        && ui_button(ui, "Return to default", ButtonVariant::Ghost).clicked()
+                    {
+                        self.platform.pending_profile = Some(Default::default());
                         self.pending_root = Some(self.root.clone());
                     }
-                }
-                Err(msg) if !self.platform.profile_name.is_empty() => {
-                    ui.colored_label(tokens().warning, msg);
-                }
-                _ => {}
-            }
-            if self.platform.profile != cache::Profile::default()
-                && ui.button("Return to default").clicked()
-            {
-                self.platform.pending_profile = Some(Default::default());
-                self.pending_root = Some(self.root.clone());
-            }
-        });
-        ui.separator();
-        ui.label(RichText::new(self.root.display().to_string()).color(tokens().text));
-        ui.label(format!(
-            "{} notes   ·   {} links   ·   {} unresolved",
-            self.g.notes, self.g.links, self.g.missing
-        ));
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("Open local folder…").clicked() {
-                self.pick_vault(&ctx)
-            }
-            if ui
-                .button("Rebuild index")
-                .on_hover_text(
-                    "Viro refreshes the index after a half-second pause in file changes.",
-                )
-                .clicked()
-            {
-                self.execute(Action::Rebuild, &ctx)
-            }
-        });
-        self.vault_catalog(ui);
-        ui.add_space(10.);
-        caption(ui, "STORAGE");
-        match cache::workspace(&self.root, &self.platform.profile) {
-            Some(p) => {
-                let path = p.display().to_string();
+                });
+            },
+        );
+        ui_section_card(
+            ui,
+            "Current Space",
+            None,
+            |_| {},
+            |ui| {
+                ui.label(RichText::new(self.root.display().to_string()).color(tokens().text));
+                ui.label(format!(
+                    "{} notes   ·   {} links   ·   {} unresolved",
+                    self.g.notes, self.g.links, self.g.missing
+                ));
                 ui.horizontal_wrapped(|ui| {
-                    ui.small(&path)
-                        .on_hover_text("Workspace, settings and history");
-                    if ui.small_button("Copy path").clicked() {
-                        ctx.copy_text(path.clone())
+                    if ui_button(ui, "Open local folder…", ButtonVariant::Secondary).clicked() {
+                        self.pick_vault(&ctx)
+                    }
+                    if ui_button(ui, "Rebuild index", ButtonVariant::Ghost)
+                        .on_hover_text(
+                            "Viro refreshes the index after a half-second pause in file changes.",
+                        )
+                        .clicked()
+                    {
+                        self.execute(Action::Rebuild, &ctx)
                     }
                 });
-            }
-            None => {
-                ui.colored_label(tokens().error, "No safe local storage directory.");
-            }
-        }
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Export personalization")
+            },
+        );
+        self.vault_catalog(ui);
+        ui.add_space(10.);
+        ui_section_card(
+            ui,
+            "Storage & Personalization",
+            None,
+            |_| {},
+            |ui| {
+                match cache::workspace(&self.root, &self.platform.profile) {
+                    Some(p) => {
+                        let path = p.display().to_string();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(&path)
+                                .on_hover_text("Layout, settings and history");
+                            if ui_button(ui, "Copy path", ButtonVariant::Ghost).clicked() {
+                                ctx.copy_text(path.clone())
+                            }
+                        });
+                    }
+                    None => {
+                        ui.colored_label(tokens().error, "No safe local storage directory.");
+                    }
+                }
+                ui.horizontal_wrapped(|ui| {
+            if ui_button(ui,"Export personalization",ButtonVariant::Secondary)
                 .on_hover_text("Appearance, sidebar, Home, reading and shortcuts")
                 .clicked()
             {
                 let data = self.personalization();
                 self.platform.export(&self.root, "settings", &data)
             }
-            if ui.button("Import personalization…").clicked() {
+            if ui_button(ui,"Import personalization…",ButtonVariant::Secondary).clicked() {
                 self.import_settings(ui)
             }
-            ui.menu_button("Reset preferences…", |ui| {
-                ui.label("Restore appearance, reader, navigation, keyboard, search, graph and notification defaults. Keep saved layouts, Home, themes, annotations and extension data.");
-                if ui.button("Reset preferences").clicked() {
+            ui_menu_button(ui,None,"Reset preferences…",ButtonVariant::Ghost, |ui| {
+                ui.label("Restore appearance, reader, navigation, keyboard, search, network and notification defaults. Keep saved layouts, Home, themes, annotations and extension data.");
+                if ui_button(ui,"Reset preferences",ButtonVariant::Danger).clicked() {
                     self.reset_preferences(&ctx);
                     ui.close();
                 }
             });
         });
+            },
+        );
+        self.update.settings_ui(ui);
     }
 }
+fn settings_scroll_content(ui: &mut Ui, body: impl FnOnce(&mut Ui)) {
+    eframe::egui::Frame::NONE
+        .inner_margin(Margin {
+            right: SPACE_MD as i8,
+            ..Margin::ZERO
+        })
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            body(ui);
+        });
+}
+
 fn version(ui: &mut Ui) {
     ui.add(Label::new(
         RichText::new(concat!("Viro ", env!("CARGO_PKG_VERSION")))

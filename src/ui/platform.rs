@@ -130,6 +130,10 @@ impl Platform {
             },
         );
     }
+    #[cfg(test)]
+    pub fn toast_text(&self) -> Option<&str> {
+        self.toast.as_ref().map(|(msg, _)| msg.as_str())
+    }
     pub fn warning(&mut self, msg: &str) {
         self.publish(msg, Severity::Warning)
     }
@@ -152,43 +156,75 @@ impl Platform {
             Ok(name)
         })();
         match result {
-            Ok(name) => self.notify(&format!("Saved {name} · Settings → Vault"), false),
+            Ok(name) => self.notify(&format!("Saved {name} · Settings → Space"), false),
             Err(_) => self.notify("Export failed. Check storage access.", true),
         }
     }
     pub fn overlays(&mut self, ctx: &Context, w: &Workspace) {
+        if self.exporting.is_some() {
+            TopBottomPanel::bottom("export-job")
+                .frame(bottom_bar_frame())
+                .show(ctx, |ui| {
+                    bottom_bar_fill(ui);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label("Exporting records…");
+                        if ui_button_sized(ui, "Cancel", ButtonVariant::Ghost, CONTROL_SM).clicked()
+                        {
+                            self.exporting = None;
+                            self.warning("Export canceled");
+                        }
+                    });
+                });
+        }
+        // The updater and draft strip are laid out after overlays. Use their last measured inset.
+        let late_bars = ctx
+            .data_mut(|d| d.remove_temp::<f32>(Id::new("late-bottom-inset")))
+            .unwrap_or_default();
         let now = Instant::now();
         if let Some(until) = self.until.filter(|&u| u > now && !w.dnd) {
             ctx.request_repaint_after(until - now);
             if let Some((msg, error)) = &self.toast {
                 Area::new("notification".into())
-                    .anchor(Align2::RIGHT_BOTTOM, [-18., -18.])
+                    .anchor(
+                        Align2::RIGHT_BOTTOM,
+                        [
+                            -18.,
+                            -18. - (ctx.content_rect().bottom() - ctx.available_rect().bottom())
+                                .max(late_bars),
+                        ],
+                    )
                     .order(Order::Foreground)
                     .show(ctx, |ui| {
-                        surface(tokens().elevated, 12).show(ui, |ui| {
-                            ui.set_max_width(320.);
-                            ui.colored_label(
-                                error.color(),
-                                format!("{}   ·   {msg}", error.name()),
-                            );
-                            if ui.small_button("Dismiss").clicked() {
-                                self.until = None;
-                            }
-                        });
+                        squircle_floating_panel(
+                            ui,
+                            tokens().elevated,
+                            Stroke::new(1_f32, tokens().strong),
+                            radius_lg(),
+                            Margin::same(12),
+                            |ui| {
+                                ui.set_width((ctx.content_rect().width() - 60.).clamp(150., 320.));
+                                ui.horizontal(|ui| {
+                                    let (dot, _) =
+                                        ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
+                                    ui.painter().circle_filled(dot.center(), 3.5, error.color());
+                                    ui.label(RichText::new(error.name()).font(semibold(13.5)));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if icon_button(ui, Icon::Close, "Dismiss").clicked() {
+                                            self.until = None;
+                                        }
+                                    });
+                                });
+                                ui.label(RichText::new(msg).color(tokens().secondary));
+                            },
+                        );
                     });
             }
         }
-        if self.exporting.is_some() {
-            TopBottomPanel::bottom("export-job").show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Exporting records…");
-                    if ui.button("Cancel").clicked() {
-                        self.exporting = None;
-                        self.warning("Export canceled");
-                    }
-                });
-            });
-        }
     }
+}
+
+pub(super) fn remember_bottom_inset(ctx: &Context) {
+    let inset = ctx.content_rect().bottom() - ctx.available_rect().bottom();
+    ctx.data_mut(|d| d.insert_temp(Id::new("late-bottom-inset"), inset));
 }

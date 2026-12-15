@@ -29,6 +29,31 @@ pub(super) struct Snapshot {
     pub root: PathBuf,
     pub active: Option<usize>,
 }
+const HOST_CALL_LIMIT: u32 = 256;
+
+fn check_deadline(deadline: &Cell<Instant>) -> mlua::Result<()> {
+    if Instant::now() >= deadline.get() {
+        return Err(E::runtime("execution budget exceeded"));
+    }
+    Ok(())
+}
+
+fn build_bounded_sequence<'a>(
+    l: &Lua,
+    deadline: &Cell<Instant>,
+    iter: impl IntoIterator<Item = &'a str>,
+) -> mlua::Result<Table> {
+    let table = l.create_table()?;
+    for (idx, item) in iter.into_iter().enumerate() {
+        if idx & 63 == 0 {
+            check_deadline(deadline)?;
+        }
+        table.raw_set(idx + 1, item)?;
+    }
+    check_deadline(deadline)?;
+    Ok(table)
+}
+
 pub(super) struct Host {
     pub snapshot: Snapshot,
     pub package: Package,
@@ -43,12 +68,14 @@ pub(super) struct Host {
     previous: String,
     bytes: usize,
     loading: bool,
+    pub revoked: bool,
     pub pending: Pending,
     calls: u32,
+    deadline: Rc<Cell<Instant>>,
 }
 impl Host {
     pub fn flush(&mut self, ctx: Option<&Context>) -> Result<()> {
-        self.pending.flush(&self.package, ctx)
+        self.pending.flush(&mut self.package, ctx)
     }
     pub fn navigate(&mut self, e: Effect) {
         if self
@@ -59,24 +86,27 @@ impl Host {
             self.effects.push(e)
         }
     }
+    fn check_deadline(&self) -> mlua::Result<()> {
+        check_deadline(&self.deadline)
+    }
     fn memoize(
         &mut self,
         l: &Lua,
         index: usize,
-        build: impl FnOnce(&Graph) -> mlua::Result<Table>,
+        build: impl FnOnce(&Graph, &Cell<Instant>) -> mlua::Result<Table>,
     ) -> mlua::Result<Table> {
         if let Some(key) = &self.memo[index] {
             return l.registry_value(key);
         }
-        let table = build(&self.snapshot.graph)?;
+        let table = build(&self.snapshot.graph, &self.deadline)?;
         table.set_readonly(true);
         self.memo[index] = Some(l.create_registry_value(table.clone())?);
         Ok(table)
     }
     pub fn set_setting(&mut self, key: &str, value: Json) -> Result<()> {
         self.bytes = updated_size(self.bytes, &self.package.data.settings, key, &value)?;
-        self.package.data.settings.insert(key.into(), value);
-        self.pending.mark();
+        self.package.data.settings.insert(key.into(), value.clone());
+        self.pending.mark_setting(key.into(), value);
         Ok(())
     }
     fn register(&self, k: &str, used: bool) -> mlua::Result<()> {
@@ -105,8 +135,12 @@ impl Host {
         )
     }
     fn check(&mut self, p: &str) -> mlua::Result<()> {
+        if self.revoked {
+            return Err(E::runtime("permission revoked"));
+        }
+        self.check_deadline()?;
         self.calls += 1;
-        if self.calls > 256 || self.effects.len() >= 32 {
+        if self.calls > HOST_CALL_LIMIT || self.effects.len() >= 32 {
             return Err(E::runtime("host call limit"));
         }
         if !p.is_empty() && !self.package.manifest.allows(p) {
@@ -142,8 +176,9 @@ fn bounded(s: String) -> mlua::Result<String> {
     Ok(s)
 }
 // Walk raw tables with a shared budget. Aliases and cycles count on every visit.
-fn json(v: Value, depth: usize, left: &mut usize) -> mlua::Result<Json> {
+fn json(v: Value, depth: usize, left: &mut usize, deadline: &Cell<Instant>) -> mlua::Result<Json> {
     let fail = || E::runtime("invalid or oversized storage value");
+    check_deadline(deadline)?;
     *left = left.checked_sub(8).ok_or_else(fail)?;
     if depth > 16 {
         return Err(fail());
@@ -160,9 +195,12 @@ fn json(v: Value, depth: usize, left: &mut usize) -> mlua::Result<Json> {
         Value::Table(t) => {
             let mut values = serde_json::Map::new();
             let mut seq = Vec::new();
-            for pair in t.pairs::<Value, Value>() {
+            for (idx, pair) in t.pairs::<Value, Value>().enumerate() {
+                if idx & 31 == 0 {
+                    check_deadline(deadline)?;
+                }
                 let (k, v) = pair?;
-                let val = json(v, depth + 1, left)?;
+                let val = json(v, depth + 1, left, deadline)?;
                 match k {
                     Value::String(k) if seq.is_empty() => {
                         *left = left.checked_sub(k.as_bytes().len()).ok_or_else(fail)?;
@@ -200,14 +238,20 @@ fn note_path(s: &Snapshot, path: &str) -> Result<PathBuf> {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("md"))
     {
-        return Err("outside vault".into());
+        return Err("outside space".into());
     }
     Ok(file)
 }
-fn read_note(snapshot: &Snapshot, path: &str) -> Result<String> {
+fn read_note(snapshot: &Snapshot, path: &str, deadline: &Cell<Instant>) -> Result<String> {
+    if Instant::now() >= deadline.get() {
+        return Err("execution budget exceeded".into());
+    }
     let file = note_path(snapshot, path)?;
     #[cfg(not(windows))]
     {
+        if Instant::now() >= deadline.get() {
+            return Err("execution budget exceeded".into());
+        }
         read(&file, SCRIPT)
     }
     #[cfg(windows)]
@@ -243,12 +287,23 @@ fn read_note(snapshot: &Snapshot, path: &str) -> Result<String> {
         {
             return Err("note path changed".into());
         }
-        let mut text = String::new();
-        f.take(SCRIPT + 1).read_to_string(&mut text)?;
-        if text.len() > SCRIPT as usize {
-            return Err("note too large".into());
+        let mut raw = Vec::new();
+        let mut reader = f.take(SCRIPT + 1);
+        let mut chunk = [0u8; 16 * 1024];
+        loop {
+            if Instant::now() >= deadline.get() {
+                return Err("execution budget exceeded".into());
+            }
+            let n = reader.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&chunk[..n]);
+            if raw.len() > SCRIPT as usize {
+                return Err("note too large".into());
+            }
         }
-        Ok(text)
+        Ok(String::from_utf8(raw)?)
     }
 }
 pub(super) struct Vm {
@@ -320,8 +375,10 @@ impl Vm {
             slots: BTreeMap::new(),
             events: Default::default(),
             loading: true,
+            revoked: false,
             pending: Pending::default(),
             calls: 0,
+            deadline: deadline.clone(),
         }));
         let mut vm = Self {
             unload: false,
@@ -352,16 +409,36 @@ impl Vm {
             self.lua.expire_registry_values();
         }
     }
+    pub fn begin_frame(&self, deadline: Instant) {
+        self.frame.set(Some(deadline));
+        self.deadline.set(deadline);
+        if let Ok(mut host) = self.host.try_borrow_mut() {
+            host.calls = 0;
+        }
+    }
+    pub fn exhausted(&self) -> bool {
+        self.frame.get().is_some_and(|t| Instant::now() >= t)
+            || self
+                .host
+                .try_borrow()
+                .is_ok_and(|h| h.calls >= HOST_CALL_LIMIT)
+    }
     pub fn call<T: mlua::FromLuaMulti>(
         &self,
         f: Function,
         args: impl mlua::IntoLuaMulti,
     ) -> mlua::Result<T> {
-        self.host.try_borrow_mut().map_err(E::external)?.calls = 0;
+        if self.frame.get().is_none() {
+            self.host.try_borrow_mut().map_err(E::external)?.calls = 0;
+        }
         let now = Instant::now();
         let limit = now + Duration::from_millis(15);
-        self.deadline
-            .set(self.frame.get().map_or(limit, |end| end.min(limit)));
+        let effective = self.frame.get().map_or(limit, |end| end.min(limit));
+        self.deadline.set(effective);
+        if Instant::now() >= effective {
+            self.overrun.set(true);
+            return Err(E::runtime("execution budget exceeded"));
+        }
         let result = f.call(args);
         self.overrun.set(
             now.elapsed() > Duration::from_millis(10) || Instant::now() >= self.deadline.get(),
@@ -401,7 +478,12 @@ impl Vm {
                         let mut state = state.try_borrow_mut().map_err(E::external)?;
                         let $h = &mut *state;
                         $h.check($perm)?;
-                        $body
+                        let run = |$l: &Lua, $h: &mut Host, $a: $ty| $body;
+                        let out = run($l, $h, $a);
+                        if out.is_ok() {
+                            $h.check_deadline()?;
+                        }
+                        out
                     })?,
                 )?;
             }};
@@ -502,8 +584,8 @@ impl Vm {
                 let name = bounded(name)?;
                 let target = match name.as_str() {
                     "extensions" | "settings" => return Err(E::runtime("protected view")),
-                    "home" | "graph" | "library" | "database" | "canvas" | "health"
-                    | "learning" => name,
+                    "home" | "network" | "graph" | "library" | "collections" | "database"
+                    | "board" | "canvas" | "health" | "learning" => name,
                     _ if h.views.contains_key(&name) => format!("{}:{name}", h.package.manifest.id),
                     _ if name.split_once(':').is_some_and(|(id, k)| {
                         id == h.package.manifest.id && h.views.contains_key(k)
@@ -533,11 +615,14 @@ impl Vm {
             Ok(t)
         });
         bind!("vault", "read_note", "vault.read", |_l, h, path: String| {
-            read_note(&h.snapshot, &bounded(path)?).map_err(|e| E::runtime(e.to_string()))
+            read_note(&h.snapshot, &bounded(path)?, &h.deadline)
+                .map_err(|e| E::runtime(e.to_string()))
         });
         bind!("vault", "list_notes", "vault.read", |l, h, _a: ()| {
-            h.memoize(l, 0, |g| {
-                l.create_sequence_from(
+            h.memoize(l, 0, |g, deadline| {
+                build_bounded_sequence(
+                    l,
+                    deadline,
                     g.nodes
                         .iter()
                         .take(g.notes.min(2000))
@@ -565,36 +650,50 @@ impl Vm {
                         })
                         .take(1000)
                         .map(|&i| g.nodes[i].path.as_str());
-                    l.create_sequence_from(ids)
+                    build_bounded_sequence(l, &h.deadline, ids)
                 })?,
             )?;
         }
         bind!("graph", "orphans", "graph.read", |l, h, _a: ()| {
-            h.memoize(l, 1, |g| {
-                l.create_sequence_from(
-                    g.nodes
-                        .iter()
-                        .take(g.notes)
-                        .filter(|n| n.degree() == 0)
-                        .take(1000)
-                        .map(|n| n.path.as_str()),
-                )
+            h.memoize(l, 1, |g, deadline| {
+                let mut paths = Vec::new();
+                for (idx, n) in g.nodes.iter().take(g.notes).enumerate() {
+                    if idx & 63 == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    if n.degree() == 0 {
+                        paths.push(n.path.as_str());
+                        if paths.len() >= 1000 {
+                            break;
+                        }
+                    }
+                }
+                build_bounded_sequence(l, deadline, paths)
             })
         });
         bind!("graph", "tags", "graph.read", |l, h, _a: ()| {
-            h.memoize(l, 2, |g| {
-                let tags = g
-                    .nodes
-                    .iter()
-                    .take(g.notes)
-                    .flat_map(|n| &n.info.tags)
-                    .take(10000)
-                    .collect::<BTreeSet<_>>();
-                l.create_sequence_from(tags.into_iter().take(1000).map(String::as_str))
+            h.memoize(l, 2, |g, deadline| {
+                let mut tags = BTreeSet::new();
+                let mut seen = 0usize;
+                'outer: for (idx, n) in g.nodes.iter().take(g.notes).enumerate() {
+                    if idx & 63 == 0 {
+                        check_deadline(deadline)?;
+                    }
+                    for tag in &n.info.tags {
+                        tags.insert(tag.as_str());
+                        seen += 1;
+                        if seen >= 10000 {
+                            break 'outer;
+                        }
+                    }
+                }
+                build_bounded_sequence(l, deadline, tags.into_iter().take(1000))
             })
         });
         bind!("search", "run", "search.run", |l, h, q: String| {
-            l.to_value(&search::plugin_hits(&h.snapshot.graph, &bounded(q)?).map_err(E::runtime)?)
+            let hits = search::plugin_hits(&h.snapshot.graph, &bounded(q)?).map_err(E::runtime)?;
+            h.check_deadline()?;
+            l.to_value(&hits)
         });
         bind!("settings", "get", "", |l, h, k: String| {
             match h.setting(&k) {
@@ -621,12 +720,11 @@ impl Vm {
             if !key(&k) {
                 return Err(E::runtime("invalid storage key"));
             }
-            let data = &mut h.package.data;
-            let value = json(v, 0, &mut (DATA as usize))?;
-            h.bytes = updated_size(h.bytes, &data.storage, &k, &value)
+            let value = json(v, 0, &mut (DATA as usize), &h.deadline)?;
+            h.bytes = updated_size(h.bytes, &h.package.data.storage, &k, &value)
                 .map_err(|e| E::runtime(e.to_string()))?;
-            data.storage.insert(k, value);
-            h.pending.mark();
+            h.package.data.storage.insert(k.clone(), value.clone());
+            h.pending.mark_storage(k, value);
             Ok(())
         });
         Ok(api)
@@ -634,7 +732,7 @@ impl Vm {
 }
 impl Drop for Vm {
     fn drop(&mut self) {
-        if self.unload {
+        if self.unload && self.host.try_borrow().is_ok_and(|h| !h.revoked) {
             // The previous UI frame may have ended long before shutdown.
             self.frame.set(None);
             if let Ok(Some(f)) = self.lua.globals().raw_get::<Option<Function>>("onunload") {

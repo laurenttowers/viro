@@ -102,6 +102,24 @@ pub(super) fn shortcut(key: Key, m: Modifiers) -> Option<Action> {
         .map(|item| item.2)
 }
 
+/// Chords owned by the focused Markdown editor when IME composition is not active.
+pub(in crate::ui) fn owns_shortcut(key: Key, m: Modifiers) -> bool {
+    let normalized = Modifiers {
+        command: m.command || m.ctrl,
+        ctrl: m.ctrl,
+        alt: m.alt,
+        shift: m.shift,
+        mac_cmd: m.mac_cmd,
+    };
+    if shortcut(key, normalized).is_some() {
+        return true;
+    }
+    (normalized.command || normalized.ctrl)
+        && !normalized.alt
+        && !normalized.shift
+        && matches!(key, Key::A | Key::C | Key::X | Key::V)
+}
+
 pub(super) fn apply(action: Action, text: &mut String, sel: Selection) -> Selection {
     let chars = sel.as_sorted_char_range();
     let start = byte(text, chars.start);

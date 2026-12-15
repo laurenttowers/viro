@@ -2,7 +2,8 @@
 use super::*;
 use std::{
     io::{self, Write},
-    sync::atomic::{AtomicBool, Ordering},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 #[derive(Clone, Copy)]
@@ -34,13 +35,16 @@ fn stream(
     rows: &[usize],
     columns: &[String],
     cancel: &AtomicBool,
+    gate: Option<&update::Cancel>,
 ) -> io::Result<()> {
+    let is_cancelled =
+        || cancel.load(Ordering::Acquire) || gate.is_some_and(update::Cancel::cancelled);
     match format {
         Format::Csv => csv_line(&mut out, columns.iter().cloned())?,
         Format::Json => out.write_all(b"[")?,
     }
     for (j, &id) in rows.iter().enumerate() {
-        if cancel.load(Ordering::Relaxed) {
+        if is_cancelled() {
             return Err(io::ErrorKind::Interrupted.into());
         }
         let n = &graph.nodes[id];
@@ -67,6 +71,124 @@ fn stream(
     }
     out.flush()
 }
+
+/// Atomically publishes `staged` to `target` without replacing an existing file.
+fn publish_new(staged: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+        let src: Vec<u16> = staged
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let dst: Vec<u16> = target
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both pointers are valid NUL-terminated UTF-16 paths; flags=0 forbids overwrite.
+        let ok = unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), 0) };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::hard_link(staged, target)?;
+        let _ = std::fs::remove_file(staged);
+        Ok(())
+    }
+}
+
+fn create_stage(dir: &Path) -> io::Result<(PathBuf, std::fs::File)> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!(".viro-export-{}.{}.tmp", std::process::id(), n));
+        match std::fs::File::create_new(&tmp) {
+            Ok(file) => return Ok((tmp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+struct ExportSpec<'a> {
+    format: Format,
+    graph: &'a Graph,
+    rows: &'a [usize],
+    columns: &'a [String],
+}
+
+fn stage_and_publish(
+    dir: &Path,
+    spec: &ExportSpec<'_>,
+    cancel: &AtomicBool,
+    gate: &update::Cancel,
+    publish: impl FnOnce(&Path) -> io::Result<String>,
+) -> io::Result<String> {
+    let (tmp, file) = create_stage(dir)?;
+    let write_res = stream(
+        io::BufWriter::new(&file),
+        spec.format,
+        spec.graph,
+        spec.rows,
+        spec.columns,
+        cancel,
+        Some(gate),
+    )
+    .and_then(|()| file.sync_all());
+    drop(file);
+    let result = match write_res {
+        Ok(()) => {
+            if cancel.load(Ordering::Acquire) || !gate.commit() {
+                Err(io::ErrorKind::Interrupted.into())
+            } else {
+                publish(&tmp)
+            }
+        }
+        Err(e) => Err(e),
+    };
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+fn export_to_dir(
+    dir: &Path,
+    spec: &ExportSpec<'_>,
+    ext: &str,
+    cancel: &AtomicBool,
+    gate: &update::Cancel,
+) -> io::Result<String> {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|_| io::Error::other("system clock before unix epoch"))?
+        .as_nanos();
+    stage_and_publish(dir, spec, cancel, gate, |tmp| {
+        for attempt in 0u32..16 {
+            let name = if attempt == 0 {
+                format!("viro-records-{stamp}.{ext}")
+            } else {
+                format!("viro-records-{stamp}-{attempt}.{ext}")
+            };
+            let target = dir.join(&name);
+            match publish_new(tmp, &target) {
+                Ok(()) => return Ok(name),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e),
+            }
+        }
+        Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "export destination already exists",
+        ))
+    })
+}
 impl App {
     pub(in crate::ui) fn poll_records_export(&mut self, ctx: &Context) {
         if let Some(result) = self
@@ -79,7 +201,7 @@ impl App {
             match result {
                 Some(name) => self
                     .platform
-                    .notify(&format!("Saved {name} · Settings → Vault"), false),
+                    .notify(&format!("Saved {name} · Settings → Space"), false),
                 None => self
                     .platform
                     .notify("Record export failed. Check storage access.", true),
@@ -88,50 +210,54 @@ impl App {
     }
     pub(super) fn export_menu(&mut self, ui: &mut Ui) {
         if self.platform.exporting.is_some() {
-            if ui.button("Cancel export").clicked() {
+            ui.spinner();
+            if ui_button(ui, "Cancel export", ButtonVariant::Danger).clicked() {
                 self.platform.exporting = None;
                 self.platform.warning("Export canceled");
             }
             return;
         }
-        ui.menu_button("Export", |ui| {
-            ui.label("Visible fields and filtered rows · local app storage");
-            for (ext, format) in [("csv", Format::Csv), ("json", Format::Json)] {
-                if ui.button(ext.to_uppercase()).clicked() {
-                    let graph = Arc::clone(&self.g);
-                    let rows = self.library.rows.clone();
-                    let columns: Vec<_> = self.ws.db.columns.iter().map(|p| p.0.clone()).collect();
-                    let root = self.root.clone();
-                    self.platform.exporting = Some(search::Job::new(move |cancel| {
-                        let dir = cache::directory(&root).ok()?;
-                        let stamp = std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .ok()?
-                            .as_nanos();
-                        let name = format!("viro-records-{stamp}.{ext}");
-                        let path = dir.join(&name);
-                        let file = std::fs::File::create_new(&path).ok()?;
-                        let result = stream(
-                            io::BufWriter::new(&file),
-                            format,
-                            &graph,
-                            &rows,
-                            &columns,
-                            cancel,
-                        )
-                        .and_then(|()| file.sync_all());
-                        drop(file);
-                        if result.is_err() || cancel.load(Ordering::Relaxed) {
-                            // Only the newly created output belongs to this operation.
-                            let _ = std::fs::remove_file(path);
-                            return None;
-                        }
-                        Some(name)
-                    }));
-                    ui.close();
+        ui_menu_button(
+            ui,
+            Some(Icon::External),
+            "Export",
+            ButtonVariant::Secondary,
+            |ui| {
+                self.refresh_records();
+                ui_menu_section(ui, "EXPORT VISIBLE ROWS");
+                for (ext, format) in [("csv", Format::Csv), ("json", Format::Json)] {
+                    if ui_menu_item(
+                        ui,
+                        Some(Icon::External),
+                        &format!("Export as {}", ext.to_uppercase()),
+                        "",
+                        false,
+                        !self.library.rows.is_empty(),
+                    )
+                    .on_hover_text("Visible fields and filtered rows · local app storage")
+                    .clicked()
+                    {
+                        let graph = Arc::clone(&self.g);
+                        let rows = self.library.rows.clone();
+                        let columns: Vec<_> =
+                            self.ws.db.columns.iter().map(|p| p.0.clone()).collect();
+                        let root = self.root.clone();
+                        self.platform.exporting = Some(search::Job::new(move |cancel| {
+                            let dir = cache::directory(&root).ok()?;
+                            let gate = update::Cancel::default();
+                            let spec = ExportSpec {
+                                format,
+                                graph: &graph,
+                                rows: &rows,
+                                columns: &columns,
+                            };
+                            export_to_dir(&dir, &spec, ext, cancel, &gate).ok()
+                        }));
+                        ui.close();
+                    }
                 }
-            }
-        });
+            },
+        );
     }
 }
 #[cfg(test)]
@@ -170,6 +296,7 @@ mod tests {
             &[1],
             &["Title".into()],
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert_eq!(bytes, br#"[{"Title":"Second"}]"#);
@@ -181,6 +308,7 @@ mod tests {
             &[1],
             &["Title".into(), "Path".into()],
             &AtomicBool::new(false),
+            None,
         )
         .unwrap();
         assert_eq!(bytes, br#"[{"Title":"Second","Path":"Second.md"}]"#);
@@ -190,8 +318,87 @@ mod tests {
             &g,
             &[1],
             &["Title".into()],
-            &AtomicBool::new(true)
+            &AtomicBool::new(true),
+            None,
         )
         .is_err());
+    }
+
+    #[test]
+    fn staged_export_publishes_atomically_never_overwrites_and_cleans_up_on_cancel() {
+        let dir = crate::fixture::Fixture::new();
+        let files = [("Alpha.md", "hello"), ("Beta.md", "world")]
+            .into_iter()
+            .map(|(p, body)| {
+                (
+                    p.into(),
+                    crate::parse::File {
+                        stamp: (std::time::UNIX_EPOCH, 0),
+                        data: Some(crate::parse::scan(body)),
+                    },
+                )
+            })
+            .collect();
+        let g = Graph::build(&files);
+        let cols = vec!["Title".into(), "Path".into()];
+
+        // Cancelled via gate before commit leaves zero files (no partial final or temp).
+        let cancelled_gate = update::Cancel::default();
+        assert!(cancelled_gate.cancel());
+        let all_spec = ExportSpec {
+            format: Format::Json,
+            graph: &g,
+            rows: &[0, 1],
+            columns: &cols,
+        };
+        assert!(export_to_dir(
+            &dir.0,
+            &all_spec,
+            "json",
+            &AtomicBool::new(false),
+            &cancelled_gate,
+        )
+        .is_err());
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 0);
+
+        // Successful staged export publishes complete output and leaves no temp files.
+        let gate = update::Cancel::default();
+        let one_spec = ExportSpec {
+            format: Format::Json,
+            graph: &g,
+            rows: &[0],
+            columns: &cols,
+        };
+        let name =
+            export_to_dir(&dir.0, &one_spec, "json", &AtomicBool::new(false), &gate).unwrap();
+        assert!(gate.committed());
+        assert!(!gate.cancel());
+        assert_eq!(
+            std::fs::read(dir.0.join(&name)).unwrap(),
+            br#"[{"Title":"Alpha","Path":"Alpha.md"}]"#
+        );
+        assert_eq!(std::fs::read_dir(&dir.0).unwrap().count(), 1);
+
+        // Publishing onto an existing target fails without overwriting and cleans up temp.
+        let existing = dir.0.join("existing.json");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let err = stage_and_publish(
+            &dir.0,
+            &one_spec,
+            &AtomicBool::new(false),
+            &update::Cancel::default(),
+            |tmp| {
+                publish_new(tmp, &existing)?;
+                Ok("existing.json".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+        let entries: Vec<_> = std::fs::read_dir(&dir.0)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!entries.iter().any(|n| n.ends_with(".tmp")), "{entries:?}");
     }
 }

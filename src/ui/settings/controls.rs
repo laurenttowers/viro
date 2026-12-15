@@ -22,7 +22,6 @@ pub(super) enum Setting {
     Hide,
     NavWidth,
     DetailWidth,
-    Status,
     Arrows,
     Delay,
     Mute,
@@ -39,7 +38,7 @@ const ALL: &[(Setting, usize, &str, &str)] = &[
         Motion,
         APPEARANCE,
         "Reduce motion",
-        "Disable animated transitions and graph flights",
+        "Disable animated transitions and network flights",
     ),
     (
         Spacing,
@@ -150,15 +149,9 @@ const ALL: &[(Setting, usize, &str, &str)] = &[
         "Resize the right details panel",
     ),
     (
-        Status,
-        NAVIGATION,
-        "Hide index status",
-        "Hide the live watcher indicator",
-    ),
-    (
         Arrows,
         GRAPH,
-        "Graph arrows",
+        "Network arrows",
         "Show link direction on edges",
     ),
     (
@@ -197,7 +190,6 @@ impl App {
             Hide => self.ws.hide_counts,
             NavWidth => self.ws.nav_width != 252.,
             DetailWidth => self.ws.inspector_width != 316.,
-            Status => self.ws.navigation.hide_status,
             Arrows => self.ws.graph.style.arrows,
             Delay => self.ws.delay.unwrap_or(0.15) != 0.15,
             Mute => self.ws.dnd,
@@ -225,7 +217,6 @@ impl App {
             Hide => self.ws.hide_counts = false,
             NavWidth => self.ws.nav_width = 252.,
             DetailWidth => self.ws.inspector_width = 316.,
-            Status => self.ws.navigation.hide_status = false,
             Arrows => self.ws.graph.style.arrows = false,
             Delay => self.ws.delay = None,
             Mute => self.ws.dnd = false,
@@ -262,195 +253,226 @@ impl App {
         ui: &mut Ui,
         category: Option<usize>,
         query: &str,
+        return_focus: Option<Id>,
     ) -> bool {
-        let mut found = false;
-        for &(k, c, title, help) in ALL {
-            let show = if let Some(category) = category {
-                category == c
-            } else {
-                let terms = format!("{} {title} {help} {k:?}", CATEGORIES[c].0).to_lowercase();
-                query.split_whitespace().all(|q| terms.contains(q))
-            };
-            if !show {
-                continue;
-            }
-            found = true;
-            ui.push_id(k, |ui| {
-                let changed = self.changed_setting(k);
-                ui.horizontal_wrapped(|ui| {
-                    if category.is_none()
-                        && ui
-                            .small_button(CATEGORIES[c].0)
-                            .on_hover_text("Open category")
-                            .clicked()
-                    {
-                        self.category = c;
-                        self.platform.filter.clear();
-                    }
-                    let text = RichText::new(title).color(tokens().text);
-                    let label = if category.is_some() && ui.available_width() > 410. {
-                        ui.allocate_ui_with_layout(
-                            vec2(184., CONTROL),
-                            Layout::left_to_right(Align::Center),
-                            |ui| {
-                                ui.set_min_width(184.);
-                                ui.add(Label::new(text).wrap())
-                            },
-                        )
-                        .inner
-                    } else {
-                        ui.label(text)
-                    }
-                    .on_hover_text(help);
-                    match k {
-                        Scale => {
-                            ui.add(Slider::new(self.ws.scale.get_or_insert(1.), 0.75..=2.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Motion => {
-                            ui.checkbox(&mut self.ws.reduced_motion, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Spacing => {
-                            ui.add(Slider::new(&mut self.ws.appearance.spacing, -2..=6))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        UiSize => {
-                            ui.add(Slider::new(&mut self.ws.appearance.font_size, -2..=6))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Speed => {
-                            ui.add(Slider::new(&mut self.ws.appearance.speed, -5..=8))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Startup => {
-                            ui.checkbox(&mut self.ws.start_home, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Size => {
-                            ui.add(Slider::new(&mut self.prefs.size, 10.0..=36.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Height => {
-                            ui.add(Slider::new(&mut self.prefs.line, 1.0..=2.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Paragraph => {
-                            ui.add(Slider::new(&mut self.prefs.gap, 0.0..=40.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Tracking => {
-                            ui.add(Slider::new(&mut self.prefs.tracking, -0.5..=2.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Weight => {
-                            ui.selectable_value(&mut self.prefs.weight, 0, "Original");
-                            ui.selectable_value(&mut self.prefs.weight, 1, "Semibold");
-                            ui.selectable_value(&mut self.prefs.weight, 2, "Bold");
-                        }
-                        Heading => {
-                            ui.add(Slider::new(&mut self.prefs.heading_scale, 0.8..=1.5))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Full => {
-                            ui.checkbox(&mut self.prefs.full, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Width => {
-                            ui.add(Slider::new(&mut self.prefs.width, 400.0..=1600.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Numbers => {
-                            ui.checkbox(&mut self.prefs.numbers, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Wrap => {
-                            ui.checkbox(&mut self.prefs.wrap, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Compact => {
-                            ui.checkbox(&mut self.ws.dense, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Hide => {
-                            ui.checkbox(&mut self.ws.hide_counts, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        NavWidth => {
-                            ui.add(Slider::new(&mut self.ws.nav_width, 226.0..=440.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        DetailWidth => {
-                            ui.add(Slider::new(&mut self.ws.inspector_width, 268.0..=520.))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Status => {
-                            ui.checkbox(&mut self.ws.navigation.hide_status, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Arrows => {
-                            ui.checkbox(&mut self.ws.graph.style.arrows, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Delay => {
-                            ui.add(Slider::new(self.ws.delay.get_or_insert(0.15), 0.0..=1.5))
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                        Mute => {
-                            ui.checkbox(&mut self.ws.dnd, "Enabled")
-                                .labelled_by(label.id)
-                                .on_hover_text(help);
-                        }
-                    }
-                    if changed
-                        && ui
-                            .small_button("Reset")
-                            .on_hover_text("Modified · restore this default")
-                            .clicked()
-                    {
-                        self.reset_setting(k)
-                    }
-                });
-                if category.is_none() {
-                    ui.weak(help);
+        let modified = category.is_none() && changed_only(query);
+        let hold_id = ui.id().with("settings-slider-at-default");
+        let held = ui
+            .data_mut(|d| d.remove_temp::<Option<Setting>>(hold_id))
+            .flatten();
+        let rows: Vec<_> = ALL
+            .iter()
+            .copied()
+            .filter(|&(k, c, title, help)| {
+                if let Some(category) = category {
+                    return category == c;
                 }
-            });
-            if k == Scale && (ui.ctx().zoom_factor() - self.ws.scale.unwrap_or(1.)).abs() > 0.001 {
-                ui.ctx().set_zoom_factor(self.ws.scale.unwrap_or(1.));
-            }
-            if k == Delay {
-                ui.ctx()
-                    .style_mut(|s| s.interaction.tooltip_delay = self.ws.delay.unwrap_or(0.15));
-            }
+                if modified && held != Some(k) && !self.changed_setting(k) {
+                    return false;
+                }
+                let terms = format!("{} {title} {help} {k:?}", CATEGORIES[c].0).to_lowercase();
+                query
+                    .split_whitespace()
+                    .all(|q| q.eq_ignore_ascii_case("@modified") || terms.contains(q))
+            })
+            .collect();
+        if rows.is_empty() {
+            return false;
         }
-        found
+        let count_label;
+        let heading = match category {
+            Some(APPEARANCE) => "Interface",
+            Some(READER) => "Reading preferences",
+            Some(NAVIGATION) => "Panel layout",
+            Some(GRAPH) => "Connections",
+            Some(SEARCH) => "Search preferences",
+            None if modified => {
+                count_label = format!("Changed controls ({})", rows.len());
+                count_label.as_str()
+            }
+            _ => "Matching settings",
+        };
+        ui_section_card(
+            ui,
+            heading,
+            None,
+            |_| {},
+            |ui| {
+                for (i, (k, c, title, help)) in rows.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.separator();
+                    }
+                    ui.push_id(k, |ui| {
+                        if category.is_none()
+                            && ui_chip_button(ui, CATEGORIES[c].0, false).clicked()
+                        {
+                            self.category = c;
+                            self.platform.filter.clear();
+                        }
+                        let mut reset = false;
+                        ui_setting_row(
+                            ui,
+                            title,
+                            help,
+                            self.changed_setting(k),
+                            &mut reset,
+                            |ui| {
+                                match k {
+                                    Weight => {
+                                        let options =
+                                            [(0, "Original"), (1, "Semibold"), (2, "Bold")];
+                                        if ui.available_width() < 255. {
+                                            ui_select(
+                                                ui,
+                                                "weight",
+                                                options[self.prefs.weight as usize].1,
+                                                ui.available_width().min(200.),
+                                                &mut self.prefs.weight,
+                                                &options,
+                                            );
+                                        } else {
+                                            ui_segmented(
+                                                ui,
+                                                "weight",
+                                                &mut self.prefs.weight,
+                                                &options,
+                                            );
+                                        }
+                                        return;
+                                    }
+                                    Scale => ui_slider_f32(
+                                        ui,
+                                        self.ws.scale.get_or_insert(1.),
+                                        0.75..=2.,
+                                        "×",
+                                    ),
+                                    Motion => ui_toggle(ui, &mut self.ws.reduced_motion, ""),
+                                    Spacing => ui_slider_i8(
+                                        ui,
+                                        &mut self.ws.appearance.spacing,
+                                        -2..=6,
+                                        " px",
+                                    ),
+                                    UiSize => ui_slider_i8(
+                                        ui,
+                                        &mut self.ws.appearance.font_size,
+                                        -2..=6,
+                                        " pt",
+                                    ),
+                                    Speed => {
+                                        ui_slider_i8(ui, &mut self.ws.appearance.speed, -5..=8, "")
+                                    }
+                                    Startup => ui_toggle(ui, &mut self.ws.start_home, ""),
+                                    Size => {
+                                        ui_slider_f32(ui, &mut self.prefs.size, 10.0..=36., " pt")
+                                    }
+                                    Height => {
+                                        ui_slider_f32(ui, &mut self.prefs.line, 1.0..=2., "×")
+                                    }
+                                    Paragraph => {
+                                        ui_slider_f32(ui, &mut self.prefs.gap, 0.0..=40., " px")
+                                    }
+                                    Tracking => ui_slider_f32(
+                                        ui,
+                                        &mut self.prefs.tracking,
+                                        -0.5..=2.,
+                                        " px",
+                                    ),
+                                    Heading => ui_slider_f32(
+                                        ui,
+                                        &mut self.prefs.heading_scale,
+                                        0.8..=1.5,
+                                        "×",
+                                    ),
+                                    Full => ui_toggle(ui, &mut self.prefs.full, ""),
+                                    Width => ui_slider_f32(
+                                        ui,
+                                        &mut self.prefs.width,
+                                        400.0..=1600.,
+                                        " px",
+                                    ),
+                                    Numbers => ui_toggle(ui, &mut self.prefs.numbers, ""),
+                                    Wrap => ui_toggle(ui, &mut self.prefs.wrap, ""),
+                                    Compact => ui_toggle(ui, &mut self.ws.dense, ""),
+                                    Hide => ui_toggle(ui, &mut self.ws.hide_counts, ""),
+                                    NavWidth => ui_slider_f32(
+                                        ui,
+                                        &mut self.ws.nav_width,
+                                        226.0..=440.,
+                                        " px",
+                                    ),
+                                    DetailWidth => ui_slider_f32(
+                                        ui,
+                                        &mut self.ws.inspector_width,
+                                        268.0..=520.,
+                                        " px",
+                                    ),
+                                    Arrows => ui_toggle(ui, &mut self.ws.graph.style.arrows, ""),
+                                    Delay => ui_slider_f32(
+                                        ui,
+                                        self.ws.delay.get_or_insert(0.15),
+                                        0.0..=1.5,
+                                        " s",
+                                    ),
+                                    Mute => ui_toggle(ui, &mut self.ws.dnd, ""),
+                                }
+                                .on_hover_text(title);
+                            },
+                        );
+                        if reset {
+                            self.reset_setting(k);
+                        }
+                    });
+                    if modified && !self.changed_setting(k) {
+                        // Crossing the default while dragging must not remove the slider.
+                        if ui.input(|i| i.pointer.any_down()) {
+                            ui.data_mut(|d| d.insert_temp(hold_id, Some(k)));
+                        } else {
+                            if let Some(id) = return_focus {
+                                ui.memory_mut(|m| m.request_focus(id));
+                            }
+                            ui.ctx().request_repaint();
+                        }
+                    }
+                    if k == Scale
+                        && (ui.ctx().zoom_factor() - self.ws.scale.unwrap_or(1.)).abs() > 0.001
+                    {
+                        ui.ctx().set_zoom_factor(self.ws.scale.unwrap_or(1.));
+                    }
+                    if k == Delay {
+                        ui.ctx().style_mut(|s| {
+                            s.interaction.tooltip_delay = self.ws.delay.unwrap_or(0.15)
+                        });
+                    }
+                }
+            },
+        );
+        true
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn settings_categories_render_in_compact_and_desktop_shells() {
+        let ctx = Context::default();
+        let mut app = App::new(Default::default(), &ctx);
+        for width in [390., 1200.] {
+            for (category, (title, _, _)) in CATEGORIES.iter().enumerate() {
+                app.category = category;
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 1200.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| app.settings(ui));
+                    },
+                );
+                assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text()==*title && t.galley.job.sections[0].format.font_id.size>=18.)), "{title} at {width}");
+            }
+        }
+    }
     #[test]
     fn individual_search_and_reset_retain_private_content() {
         let ctx = Context::default();
@@ -460,8 +482,8 @@ mod tests {
         app.prefs.line = 1.9;
         let _ = ctx.run(Default::default(), |ctx| {
             CentralPanel::default().show(ctx, |ui| {
-                assert!(app.individual_settings(ui, None, "spacing paragraph"));
-                assert!(!app.individual_settings(ui, None, "not-a-setting"));
+                assert!(app.individual_settings(ui, None, "spacing paragraph", None));
+                assert!(!app.individual_settings(ui, None, "not-a-setting", None));
             });
         });
         app.prefs.weight = 2;
@@ -475,5 +497,52 @@ mod tests {
         app.reset_preferences(&ctx);
         assert!(app.ws.layouts.contains_key("Original"));
         assert_eq!(app.ws.annotations["First.md"], "do not reset");
+    }
+    #[test]
+    fn changed_only_is_a_whole_token_and_preserves_other_terms() {
+        let mut q = String::from("Reader height");
+        toggle_changed_only(&mut q);
+        assert_eq!(q, "@modified Reader height");
+        q.push_str("  @MODIFIED");
+        toggle_changed_only(&mut q);
+        assert_eq!(q, "Reader height");
+        assert!(!changed_only("x@modified @modified:yes"));
+        assert!(changed_only("reader\t@MODIFIED height"));
+    }
+
+    #[test]
+    fn changed_only_results_update_after_reset_at_both_widths() {
+        for width in [390., 1200.] {
+            let ctx = Context::default();
+            let mut app = App::new(Default::default(), &ctx);
+            app.prefs.line = 1.9;
+            app.ws.dnd = true;
+            app.platform.filter = "reader @MODIFIED height".into();
+            let render = |app: &mut App| {
+                ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(width, 900.))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        CentralPanel::default().show(ctx, |ui| app.settings(ui));
+                    },
+                )
+            };
+            let contains = |out: &FullOutput, text: &str| {
+                out.shapes
+                    .iter()
+                    .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.text().contains(text)))
+            };
+            let out = render(&mut app);
+            assert!(contains(&out, "Changed controls (1)"));
+            assert!(contains(&out, "Line height"));
+            assert!(!contains(&out, "Do not disturb"));
+            app.reset_setting(Height);
+            assert!(contains(&render(&mut app), "No changed controls match"));
+            assert!(app.ws.dnd);
+            app.platform.filter = "@modified".into();
+            assert!(contains(&render(&mut app), "Do not disturb"));
+        }
     }
 }

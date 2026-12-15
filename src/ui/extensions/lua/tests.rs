@@ -358,6 +358,16 @@ fn registry_and_release_validation() {
         "1.10.0"
     );
     assert!(registry::newest(r#"{"1.0.0":"1.0.0"}"#).is_err());
+    // Pinned registry entries install exactly their release, if compatible.
+    let raw = r#"{"2.0.0":"0.1.0","1.9.0":"0.1.0","3.0.0":"99.0.0"}"#;
+    let v = |s| Version::parse(s).unwrap();
+    assert_eq!(
+        registry::choose(raw, Some(&v("1.9.0"))).unwrap(),
+        v("1.9.0")
+    );
+    assert_eq!(registry::choose(raw, None).unwrap(), v("2.0.0"));
+    assert!(registry::choose(raw, Some(&v("3.0.0"))).is_err());
+    assert!(registry::choose(raw, Some(&v("1.8.0"))).is_err());
 }
 fn approve(app: &mut App, dir: &Path, id: &str) {
     app.ws
@@ -754,7 +764,7 @@ fn vault_collision_warns_and_cannot_inherit_global_grant() {
     engine.discover(&roots, &settings, false, &vault.snapshot());
     assert_eq!(
         engine.errors,
-        ["Vault plugin quick-focus shadows global plugin"]
+        ["Space plugin quick-focus shadows global plugin"]
     );
     let p = &engine.plugins["quick-focus"];
     assert!(p.shadow && p.vm.is_none());
@@ -763,34 +773,143 @@ fn vault_collision_warns_and_cannot_inherit_global_grant() {
     assert!(engine.plugins["quick-focus"].vm.is_some());
 }
 #[test]
-fn discovery_prunes_only_owned_staging_and_old_backups() {
+fn discovery_never_mutates_and_installer_prunes_only_validated_backups() {
     let t = Temp::new();
     let root = t.0.join("plugins");
     fs::create_dir(&root).unwrap();
-    for name in [
+    let unowned = [
         ".install-42",
         ".install-personal",
         ".backup-demo-1",
         ".backup-demo-20",
         ".backup-demo-3",
         ".backup-other-1",
-    ] {
+    ];
+    for name in unowned {
         fs::create_dir(root.join(name)).unwrap()
     }
-    let until = Instant::now() + Duration::from_secs(2);
-    while root.join(".install-42").exists() && Instant::now() < until {
-        registry::cleanup(&root);
-        std::thread::yield_now()
+    let settings = Extensions::default();
+    let mut engine = Engine::default();
+    // Safe Mode and normal discovery are strictly non-mutating.
+    engine.discover(std::slice::from_ref(&root), &settings, true, &t.snapshot());
+    engine.discover(std::slice::from_ref(&root), &settings, false, &t.snapshot());
+    for name in unowned {
+        assert!(
+            root.join(name).exists(),
+            "{name} should not be pruned by discovery"
+        );
     }
-    assert!(!root.join(".install-42").exists() && !root.join(".backup-demo-1").exists());
-    for name in [
-        ".install-personal",
-        ".backup-demo-20",
-        ".backup-demo-3",
-        ".backup-other-1",
-    ] {
-        assert!(root.join(name).exists())
+
+    // Only validated completed backups recorded under the installer lease are pruned past 2.
+    let lease = registry::InstallerLease::take(&root).unwrap();
+    registry::retain_backups(&lease).unwrap();
+    for name in unowned {
+        assert!(
+            root.join(name).exists(),
+            "{name} is unowned and must remain"
+        );
     }
+}
+
+#[test]
+fn revoking_plugin_suppresses_onunload_and_forgets_inactive_grants() {
+    let t = Temp::new();
+    let dir = t.example("quick-focus");
+    fs::write(
+        dir.join("main.lua"),
+        "function onload(v) api=v end function onunload() api.storage.set('revoked_unload',true) end",
+    )
+    .unwrap();
+    let mut settings = Extensions::default();
+    settings.grants.insert(
+        "0:quick-focus".into(),
+        Package::load(&dir, "quick-focus").unwrap().grant(),
+    );
+    let mut engine = Engine::default();
+    let roots = [dir.parent().unwrap().to_owned()];
+    engine.discover(&roots, &settings, false, &t.snapshot());
+    assert!(engine.plugins["quick-focus"].vm.is_some());
+
+    // Revoking stops the VM and suppresses onunload.
+    assert!(engine.revoke_plugin("quick-focus", &mut settings));
+    assert!(!settings.grants.contains_key("0:quick-focus"));
+    assert!(engine.plugins["quick-focus"].vm.is_none());
+    assert!(!Package::load(&dir, "quick-focus")
+        .unwrap()
+        .data
+        .storage
+        .contains_key("revoked_unload"));
+
+    // Forgetting a stored grant works even when the plugin is inactive (e.g. Safe Mode or code changed).
+    settings.grants.insert(
+        "0:quick-focus".into(),
+        Package::load(&dir, "quick-focus").unwrap().grant(),
+    );
+    engine.discover(&roots, &settings, true, &t.snapshot());
+    assert!(engine.plugins["quick-focus"].vm.is_none());
+    assert!(engine.revoke_plugin("quick-focus", &mut settings));
+    assert!(!settings.grants.contains_key("0:quick-focus"));
+}
+
+#[test]
+fn pinned_plugins_reject_unpinned_assets_and_silent_downgrades() {
+    use sha2::{Digest, Sha256};
+    let hash = |s: &str| format!("{:x}", Sha256::digest(s.as_bytes()));
+    let pins = Some(BTreeMap::from([
+        ("manifest.json".into(), hash(RAW)),
+        ("main.lua".into(), hash("script")),
+    ]));
+    // Unpinned styles.json fetched alongside pinned manifest/script must be rejected.
+    assert!(registry::verify(&pins, RAW, "script", Some("{}")).is_err());
+
+    let mut installed = registry::Entry {
+        id: "vault-pulse".into(),
+        name: "Vault Pulse".into(),
+        author: "test".into(),
+        description: String::new(),
+        repo: "owner/repo".into(),
+        branch: Some("main".into()),
+        sha256: pins.clone(),
+        version: Some(Version::parse("1.0.0").unwrap()),
+        digest: String::new(),
+        haystack: String::new(),
+    };
+    assert!(installed.valid());
+    let mut missing_version = installed.clone();
+    missing_version.version = None;
+    assert!(!missing_version.valid());
+
+    // Refreshed entry that drops pins or changes branch must be rejected.
+    let mut dropped_pins = installed.clone();
+    dropped_pins.sha256 = None;
+    dropped_pins.version = Some(Version::parse("2.0.0").unwrap());
+    assert!(registry::check_candidate(&installed, Some(&dropped_pins)).is_err());
+    assert!(registry::plan_install(
+        &installed,
+        Some((&installed, &Version::parse("1.0.0").unwrap(), "base-digest")),
+        Some(&dropped_pins),
+        PathBuf::from("plugins"),
+    )
+    .is_err());
+
+    let mut changed_branch = installed.clone();
+    changed_branch.branch = Some("evil".into());
+    assert!(registry::check_candidate(&installed, Some(&changed_branch)).is_err());
+
+    // A properly pinned upgrade on the same origin and branch succeeds.
+    installed.version = Some(Version::parse("1.0.0").unwrap());
+    let mut pinned_upgrade = installed.clone();
+    pinned_upgrade.version = Some(Version::parse("2.0.0").unwrap());
+    let plan = registry::plan_install(
+        &installed,
+        Some((&installed, &Version::parse("1.0.0").unwrap(), "base-digest")),
+        Some(&pinned_upgrade),
+        PathBuf::from("plugins"),
+    )
+    .unwrap();
+    assert!(plan.require_pins);
+    assert_eq!(plan.pinned_version, Some(Version::parse("2.0.0").unwrap()));
+    assert_eq!(plan.expected_base_digest.as_deref(), Some("base-digest"));
 }
 #[test]
 fn watcher_ignores_storage_noise_and_hidden_staging() {
@@ -855,4 +974,308 @@ fn legacy_registry_placeholder_is_retired() {
     let s:Extensions=serde_json::from_value(json!({"registry":"https://raw.githubusercontent.com/viro-app/viro-releases/main/community-plugins.json","grants":{"0:demo":["ui.notify"]}})).unwrap();
     assert_eq!(s.registry, "");
     assert!(s.grants["0:demo"].digest.is_empty());
+}
+
+#[test]
+fn host_callbacks_enforce_shared_frame_deadline_and_call_budget() {
+    let t = Temp::new();
+    let vm = t
+        .run(
+            r#"
+            v.commands.register({
+                id = "work",
+                label = "Work",
+                run = function()
+                    v.vault.stats()
+                    v.vault.list_notes()
+                    v.graph.tags()
+                end
+            })
+            v.commands.register({
+                id = "tick",
+                label = "Tick",
+                run = function()
+                    v.vault.stats()
+                end
+            })
+            "#,
+            &["ui.command", "vault.read", "graph.read"],
+        )
+        .unwrap();
+    let work = vm.host.borrow().commands["work"].run.clone();
+    let tick_fn = vm.host.borrow().commands["tick"].run.clone();
+
+    // An already-expired frame deadline stops host callbacks immediately.
+    vm.begin_frame(Instant::now() - Duration::from_millis(1));
+    let err = vm.call::<()>(work, ()).unwrap_err();
+    assert!(err.to_string().contains("budget"), "{err}");
+    assert!(vm.overrun.get());
+
+    // Multiple calls within one frame share one host call budget.
+    vm.begin_frame(Instant::now() + Duration::from_secs(5));
+    for _ in 0..256 {
+        vm.call::<()>(tick_fn.clone(), ()).unwrap();
+    }
+    assert!(vm.exhausted());
+    let err = vm.call::<()>(tick_fn, ()).unwrap_err();
+    assert!(err.to_string().contains("host call limit"), "{err}");
+}
+
+#[test]
+fn pending_state_stays_dirty_until_ack_and_retries_after_failure() {
+    let t = Temp::new();
+    let dir = t.example("vault-pulse");
+    let mut pkg = Package::load(&dir, "vault-pulse").unwrap();
+    let mut pending = Pending::default();
+
+    // Block data.json with a directory so the atomic replace fails immediately.
+    fs::create_dir(dir.join("data.json")).unwrap();
+    pkg.data.storage.insert("count".into(), json!(7));
+    pending.mark_storage("count".into(), json!(7));
+    assert!(pending.is_dirty());
+    assert_eq!(pending.latest_revision(), 1);
+    assert_eq!(pending.persisted_revision(), 0);
+
+    let err = pending.flush(&mut pkg, None).unwrap_err();
+    assert!(!err.to_string().is_empty());
+    // Failure must keep dirty state and schedule backoff instead of dropping writes.
+    assert!(pending.is_dirty());
+    assert_eq!(pending.persisted_revision(), 0);
+    assert!(pending.retry_after().is_some());
+
+    // Remove the obstruction and verify sync flush commits and clears dirty state.
+    fs::remove_dir(dir.join("data.json")).unwrap();
+    pending.flush(&mut pkg, None).unwrap();
+    assert!(!pending.is_dirty());
+    assert_eq!(pending.persisted_revision(), pending.latest_revision());
+    assert_eq!(
+        Package::load(&dir, "vault-pulse").unwrap().data.storage["count"],
+        json!(7)
+    );
+
+    // Sending to the background writer must keep dirty=true until ack is received.
+    let ctx = Context::default();
+    pkg.data.storage.insert("count".into(), json!(8));
+    pending.mark_storage("count".into(), json!(8));
+    pending.dirty_since = Some(Instant::now() - Duration::from_secs(1));
+    pending.flush(&mut pkg, Some(&ctx)).unwrap();
+    assert!(pending.is_dirty());
+    assert_eq!(pending.persisted_revision(), 1);
+    pending.flush(&mut pkg, None).unwrap();
+    assert!(!pending.is_dirty());
+    assert_eq!(pending.persisted_revision(), 2);
+}
+
+#[test]
+fn concurrent_windows_merge_plugin_state_under_os_lock() {
+    let t = Temp::new();
+    let dir = t.example("vault-pulse");
+    let mut win_a = Package::load(&dir, "vault-pulse").unwrap();
+    let mut win_b = Package::load(&dir, "vault-pulse").unwrap();
+    let mut pending_a = Pending::default();
+    let mut pending_b = Pending::default();
+
+    win_a.data.storage.insert("from_a".into(), json!("alpha"));
+    win_a.data.settings.insert("max_items".into(), json!(25));
+    pending_a.mark_storage("from_a".into(), json!("alpha"));
+    pending_a.mark_setting("max_items".into(), json!(25));
+    pending_a.flush(&mut win_a, None).unwrap();
+    assert_eq!(win_a.data.revision, 1);
+
+    // Window B started from revision 0 and writes a disjoint key; neither write is lost.
+    win_b.data.storage.insert("from_b".into(), json!("beta"));
+    pending_b.mark_storage("from_b".into(), json!("beta"));
+    pending_b.flush(&mut win_b, None).unwrap();
+    assert_eq!(win_b.data.revision, 2);
+    assert_eq!(win_b.data.storage["from_a"], json!("alpha"));
+    assert_eq!(win_b.data.storage["from_b"], json!("beta"));
+
+    let on_disk = Package::load(&dir, "vault-pulse").unwrap().data;
+    assert_eq!(on_disk.revision, 2);
+    assert_eq!(on_disk.storage["from_a"], json!("alpha"));
+    assert_eq!(on_disk.storage["from_b"], json!("beta"));
+    assert_eq!(on_disk.settings["max_items"], json!(25));
+    // Lock file must live outside the plugin install folder.
+    let entries: Vec<_> = fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(!entries.iter().any(|n| n.ends_with(".lock")), "{entries:?}");
+}
+
+#[test]
+fn read_only_window_disables_durable_grants_and_allows_session_stop_only() {
+    let t = Temp::new();
+    let ctx = Context::default();
+    let mut app = App::new(t.0.clone(), &ctx);
+    assert!(!app.can_persist_grants());
+    let dir = t.example("quick-focus");
+    approve(&mut app, &dir, "quick-focus");
+    ready(&mut app, &ctx);
+    assert!(app.lua.plugins["quick-focus"].vm.is_some());
+
+    let output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.plugins_ui(ui));
+        },
+    );
+    assert!(output.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("Read-only window"))
+    }));
+    assert!(output
+        .shapes
+        .iter()
+        .any(|s| { matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Stop for session") }));
+
+    // Session stop halts the plugin in this window without mutating stored grants.
+    assert!(app.lua.stop_for_session("quick-focus"));
+    assert!(app.lua.plugins["quick-focus"].vm.is_none());
+    assert!(app.ws.extensions.grants.contains_key("0:quick-focus"));
+    app.lua.initialized = false;
+    ready(&mut app, &ctx);
+    assert!(app.lua.plugins["quick-focus"].vm.is_none());
+
+    // A writable window has durable grant persistence enabled and no read-only banner.
+    let (lock, _) = cache::acquire(t.0.join("session.json")).unwrap();
+    app.writer = Some(lock);
+    assert!(app.can_persist_grants());
+    let writable_output = ctx.run(
+        RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000., 800.))),
+            ..Default::default()
+        },
+        |ctx| {
+            CentralPanel::default().show(ctx, |ui| app.plugins_ui(ui));
+        },
+    );
+    assert!(!writable_output.shapes.iter().any(|s| {
+        matches!(&s.shape, Shape::Text(t) if t.galley.text().contains("Read-only window"))
+    }));
+}
+
+#[test]
+fn watcher_rehashes_same_size_same_mtime_edits_and_overflow_rescans() {
+    use notify::{
+        event::{Flag, ModifyKind},
+        Event, EventKind,
+    };
+    let t = Temp::new();
+    let ctx = Context::default();
+    let mut app = App::new(t.0.clone(), &ctx);
+    let dir = t.example("quick-focus");
+    let script_path = dir.join("main.lua");
+    let orig = "function onload(v) local tag='AAAA' end";
+    let same_len_1 = "function onload(v) local tag='BBBB' end";
+    let same_len_2 = "function onload(v) local tag='CCCC' end";
+    assert_eq!(orig.len(), same_len_1.len());
+    assert_eq!(orig.len(), same_len_2.len());
+    fs::write(&script_path, orig).unwrap();
+    let orig_mtime = fs::metadata(&script_path).unwrap().modified().unwrap();
+
+    approve(&mut app, &dir, "quick-focus");
+    ready(&mut app, &ctx);
+    assert!(app.lua.plugins["quick-focus"].vm.is_some());
+    let orig_digest = app.lua.plugins["quick-focus"].package.digest.clone();
+
+    // Edit to the exact same byte length and restore the exact same mtime.
+    fs::write(&script_path, same_len_1).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&script_path)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    assert_eq!(
+        app.lua.plugins["quick-focus"].stamp,
+        metadata(&dir, "main.lua")
+    );
+
+    let roots = app.lua.roots.clone();
+    let ev = Event::new(EventKind::Modify(ModifyKind::Data(
+        notify::event::DataChange::Content,
+    )))
+    .add_path(script_path.clone());
+    assert!(record_watch_event(
+        &roots,
+        &app.lua.watch_state,
+        &app.lua.dirty,
+        Ok(ev)
+    ));
+    app.lua.scan(&roots, &app.ws.extensions, false);
+    let p = &app.lua.plugins["quick-focus"];
+    assert!(p.vm.is_none());
+    assert_ne!(p.package.digest, orig_digest);
+    assert_eq!(p.package.script, same_len_1);
+
+    // Re-approve, edit again with same size + mtime, and trigger a watcher overflow rescan.
+    approve(&mut app, &dir, "quick-focus");
+    ready(&mut app, &ctx);
+    assert!(app.lua.plugins["quick-focus"].vm.is_some());
+    fs::write(&script_path, same_len_2).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&script_path)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+    let overflow = Event::new(EventKind::Any).set_flag(Flag::Rescan);
+    assert!(record_watch_event(
+        &roots,
+        &app.lua.watch_state,
+        &app.lua.dirty,
+        Ok(overflow)
+    ));
+    app.lua.scan(&roots, &app.ws.extensions, false);
+    let p = &app.lua.plugins["quick-focus"];
+    assert!(p.vm.is_none());
+    assert_eq!(p.package.script, same_len_2);
+}
+
+#[test]
+fn registry_url_draft_is_transient_and_query_urls_stay_session_only() {
+    let t = Temp::new();
+    let ctx = Context::default();
+    let mut app = App::new(t.0.clone(), &ctx);
+    let (lock, _) = cache::acquire(t.0.join("session.json")).unwrap();
+    app.writer = Some(lock);
+
+    // Typing into the draft must never mutate the persisted workspace registry URL.
+    *app.registry_draft_mut() = "https://example.org/partial".into();
+    assert_eq!(app.ws.extensions.registry, "");
+
+    // Invalid, non-HTTPS, credentialed, or private URLs are rejected and not saved.
+    for bad in [
+        "http://example.org/registry.json",
+        "https://user:pass@example.org/registry.json",
+        "https://127.0.0.1/registry.json",
+        "https://localhost/registry.json",
+        "not a url",
+    ] {
+        *app.registry_draft_mut() = bad.into();
+        assert!(app.confirm_registry_draft(true).is_none(), "{bad}");
+        assert_eq!(app.ws.extensions.registry, "", "{bad}");
+    }
+
+    // Signed/query URLs may be fetched for this session only and are never saved.
+    let signed = "https://example.org/community-plugins.json?sig=secret-token";
+    *app.registry_draft_mut() = signed.into();
+    assert_eq!(app.confirm_registry_draft(true).as_deref(), Some(signed));
+    assert_eq!(app.ws.extensions.registry, "");
+
+    // Valid public credential-free HTTPS URLs without query/fragment persist on confirm.
+    let clean = "https://example.org/community-plugins.json";
+    *app.registry_draft_mut() = clean.into();
+    assert_eq!(app.confirm_registry_draft(true).as_deref(), Some(clean));
+    assert_eq!(app.ws.extensions.registry, clean);
+
+    // In a read-only window, confirming uses the URL for this session without saving.
+    app.writer = None;
+    let other = "https://example.net/plugins.json";
+    *app.registry_draft_mut() = other.into();
+    assert_eq!(app.confirm_registry_draft(true).as_deref(), Some(other));
+    assert_eq!(app.ws.extensions.registry, clean);
 }
