@@ -421,5 +421,15 @@ fn tag(t: &str) -> String {
 #[cfg(test)]
 mod tests;
 fn hidden(e: &walkdir::DirEntry) -> bool {
-    e.metadata().is_ok_and(|m| is_hidden_metadata(&m))
+    e.metadata().is_ok_and(|m| is_hidden_walk_metadata(&m))
+}
+// walkdir 3 returns its own Metadata type, so the hidden-attribute check is repeated for it.
+#[cfg(windows)]
+fn is_hidden_walk_metadata(meta: &walkdir::Metadata) -> bool {
+    use walkdir::os::windows::MetadataExt;
+    meta.file_attributes() & 2 != 0
+}
+#[cfg(not(windows))]
+fn is_hidden_walk_metadata(_: &walkdir::Metadata) -> bool {
+    false
 }
