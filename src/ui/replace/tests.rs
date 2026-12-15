@@ -266,6 +266,88 @@ fn preview_warns_through_encoded_destinations_without_making_them_editable() {
 }
 
 #[test]
+fn preview_excludes_entity_fragments_without_decoding_paths_twice() {
+    let ctx = Context::default();
+    let note = concat!(
+        "é <a href='doc.md&#35;apple'>label</a>\n",
+        "<a href='doc.md&#x23;apple'>label</a>\n",
+        "[label](doc.md&#35;apple) [label](doc.md&#X023;apple)\n\n",
+        "[ref]: doc.md&#35;apple\n\n[label][ref]\n\n",
+        "[hex]: doc.md&#x23;apple\n\n[label][hex]\n",
+        "[label](doc.md&num;apple) <img src='doc.md&num;apple'>\n",
+        "[label](doc%23apple) <img src='doc%23apple'>\n",
+        "[label](doc&amp;num;apple) <img src='doc&amp;num;apple'>\n",
+        "[label](doc&#46;apple#apple) [label](doc\\#apple)\n",
+        "<a href='doc\\#apple'>apple</a> <https://example.org/&#46;apple>\n",
+    );
+    let (_f, mut app) = setup(&ctx, &[("A.md", note)]);
+    open(&mut app, &ctx, query("apple", "pear"));
+    let review = app.replace.review.as_ref().unwrap();
+    let hits = &review.preview.as_ref().unwrap().files[0].hits;
+    assert_eq!(hits.len(), 18);
+    let warned = hits
+        .iter()
+        .filter(|h| h.link)
+        .map(|h| h.span.start)
+        .collect::<Vec<_>>();
+    let expected = [
+        "doc%23apple",
+        "doc&amp;num;apple",
+        "doc&#46;apple",
+        "doc\\#apple)",
+    ]
+    .into_iter()
+    .flat_map(|pattern| note.match_indices(pattern))
+    .map(|(start, text)| start + text.find("apple").unwrap())
+    .collect::<Vec<_>>();
+    assert_eq!(warned, expected);
+    for (literal, expected) in [("doc.md", true), ("&#35;", false), ("&#x23;", false)] {
+        let preview = scan(&app, &query(literal, "pear")).unwrap();
+        assert!(preview.count > 0);
+        assert!(preview.files[0].hits.iter().all(|h| h.link == expected));
+    }
+}
+
+#[test]
+fn preview_skips_quote_markers_on_destination_continuation_lines() {
+    let ctx = Context::default();
+    let note = concat!(
+        "> [label](\n>   https://example.org/apple\n> )\n\n",
+        "> [ref]:\n>   https://example.org/apple\n\n[apple][ref]\n\n",
+        "> - > [apple](\r\n>   >   <é&#46;apple#apple>\r\n>   >   \"apple\")\r\n\r\n",
+        "> [label](>apple)\n",
+    );
+    let (_f, mut app) = setup(&ctx, &[("A.md", note)]);
+    open(&mut app, &ctx, query("apple", "pear"));
+    let review = app.replace.review.as_ref().unwrap();
+    let hits = &review.preview.as_ref().unwrap().files[0].hits;
+    assert_eq!(
+        hits.iter().map(|h| (h.line, h.link)).collect::<Vec<_>>(),
+        [
+            (2, true),
+            (6, true),
+            (8, false),
+            (10, false),
+            (11, true),
+            (11, false),
+            (12, false),
+            (14, true),
+        ]
+    );
+    let preview = scan(&app, &query(">", "x")).unwrap();
+    let marked = preview.files[0]
+        .hits
+        .iter()
+        .filter(|h| h.link)
+        .collect::<Vec<_>>();
+    assert_eq!(marked.len(), 1);
+    assert_eq!(
+        marked[0].span.start,
+        preview.files[0].base.text.rfind(">apple").unwrap()
+    );
+}
+
+#[test]
 fn folder_boundaries_and_caps_do_not_return_partial_batches() {
     let ctx = Context::default();
     let (_f, app) = setup(

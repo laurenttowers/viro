@@ -27,18 +27,46 @@ pub fn link_target_spans(source: &str) -> impl Iterator<Item = Range<usize>> {
     spans.into_iter()
 }
 
-/// Measure the original bytes before entity decoding or URL unescaping.
-fn warn_target(spans: &mut Vec<Range<usize>>, start: usize, dest: &str) {
-    let end = dest
-        .match_indices('#')
-        .find(|(i, _)| {
-            let numeric_entity = dest[..*i].ends_with('&')
-                && ENTITY
-                    .find_at(dest, i - 1)
-                    .is_some_and(|m| m.start() == i - 1);
-            !numeric_entity && !escaped_at(dest, *i)
-        })
-        .map_or(dest.len(), |(i, _)| i);
+#[derive(Clone, Copy, PartialEq)]
+enum Destination {
+    Markdown,
+    Html,
+    Autolink,
+}
+
+/// Identify separators in a single pass over the original bytes. Percent
+/// escapes are path data, and an expanded entity never starts a new entity.
+fn fragment_start(dest: &str, kind: Destination) -> Option<usize> {
+    if kind == Destination::Autolink {
+        return dest.find('#');
+    }
+    static TOKEN: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"&num;|&#(?:[0-9]+|[xX][0-9a-fA-F]+);?|#").expect("fragment token")
+    });
+    TOKEN.find_iter(dest).find_map(|m| {
+        let token = m.as_str();
+        let escaped = kind == Destination::Markdown && escaped_at(dest, m.start());
+        let Some(number) = token.strip_prefix("&#") else {
+            return (!escaped).then_some(m.start());
+        };
+        let number = number.trim_end_matches(';');
+        let (digits, radix, limit) = match number.strip_prefix(['x', 'X']) {
+            Some(hex) => (hex, 16, 6),
+            None => (number, 10, 7),
+        };
+        // CommonMark requires a semicolon and limits numeric references.
+        // Otherwise the '#' after '&' is a literal fragment separator.
+        if kind == Destination::Markdown
+            && (escaped || !token.ends_with(';') || digits.len() > limit)
+        {
+            return Some(m.start() + 1);
+        }
+        (u32::from_str_radix(digits, radix) == Ok(35)).then_some(m.start())
+    })
+}
+
+fn warn_target(spans: &mut Vec<Range<usize>>, start: usize, dest: &str, kind: Destination) {
+    let end = fragment_start(dest, kind).unwrap_or(dest.len());
     if end != 0 {
         spans.push(start..start + end);
     }
@@ -46,8 +74,17 @@ fn warn_target(spans: &mut Vec<Range<usize>>, start: usize, dest: &str) {
 
 /// The parser already bounded the link or definition. Only isolate its
 /// destination from optional angle brackets, whitespace and the title.
-fn warn_markdown(spans: &mut Vec<Range<usize>>, end: usize, tail: &str) {
-    let tail = tail.trim_start_matches([' ', '\t', '\n', '\r']);
+fn warn_markdown(spans: &mut Vec<Range<usize>>, end: usize, tail: &str, quote_depth: usize) {
+    let mut tail = tail.trim_start_matches([' ', '\t']);
+    if tail.starts_with(['\n', '\r']) {
+        tail = tail.trim_start_matches([' ', '\t', '\n', '\r']);
+        for _ in 0..quote_depth {
+            let Some(rest) = tail.strip_prefix('>') else {
+                break;
+            };
+            tail = rest.trim_start_matches([' ', '\t']);
+        }
+    }
     let (rest, len) = if let Some(rest) = tail.strip_prefix('<') {
         let close = rest.match_indices('>').find(|(i, _)| !escaped_at(rest, *i));
         (rest, close.map_or(rest.len(), |(i, _)| i))
@@ -57,7 +94,7 @@ fn warn_markdown(spans: &mut Vec<Range<usize>>, end: usize, tail: &str) {
             tail.find([' ', '\t', '\n', '\r']).unwrap_or(tail.len()),
         )
     };
-    warn_target(spans, end - rest.len(), &rest[..len]);
+    warn_target(spans, end - rest.len(), &rest[..len], Destination::Markdown);
 }
 
 /// Return unspliceable destinations separately so a move can fail closed.
@@ -109,15 +146,16 @@ fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>)
         }
     };
     let mut masked = std::borrow::Cow::Borrowed(source);
+    let mut definitions = Vec::new();
     for (_, def) in parser.reference_definitions().iter() {
         let text = &source[def.span.clone()];
         let tail = text
             .match_indices("]:")
             .find(|(i, _)| !escaped_at(text, *i))
             .map(|(i, _)| &text[i + 2..]);
-        if let Some(spans) = &mut warnings {
+        if warnings.is_some() {
             if let Some(tail) = tail {
-                warn_markdown(spans, def.span.end, tail);
+                definitions.push((def.span.end, tail));
             }
         } else {
             let start = tail.and_then(|tail| {
@@ -134,9 +172,23 @@ fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>)
     // cannot absorb subsequent prose. Keep every original byte offset.
     let mut html = Vec::new();
     let mut previous_end = 0;
+    let mut quote_depth = 0;
+    let mut quote_boundaries = Vec::new();
     for (event, range) in parser.into_offset_iter() {
         let end = range.end;
         match (event, warnings.as_deref_mut()) {
+            (Event::Start(Tag::BlockQuote(_)), Some(_)) => {
+                quote_depth += 1;
+                if !definitions.is_empty() {
+                    quote_boundaries.push((range.start, quote_depth));
+                }
+            }
+            (Event::End(TagEnd::BlockQuote(_)), Some(_)) => {
+                quote_depth -= 1;
+                if !definitions.is_empty() {
+                    quote_boundaries.push((end, quote_depth));
+                }
+            }
             // Individual Html events omit container prefixes and CR bytes.
             // Use the whole block range so comments can span those gaps.
             (Event::Start(Tag::HtmlBlock) | Event::InlineHtml(_), _) => html.push(range),
@@ -148,7 +200,7 @@ fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>)
                 Some(spans),
             ) => {
                 let start = range.start + 1;
-                warn_target(spans, start, &source[start..end - 1]);
+                warn_target(spans, start, &source[start..end - 1], Destination::Autolink);
             }
             (Event::End(TagEnd::Link | TagEnd::Image), Some(spans))
                 if source[..end].ends_with(')') =>
@@ -162,7 +214,7 @@ fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>)
                 };
                 if let Some(i) = source[label..end - 1].find("](") {
                     let close = label + i;
-                    warn_markdown(spans, end - 1, &source[close + 2..end - 1]);
+                    warn_markdown(spans, end - 1, &source[close + 2..end - 1], quote_depth);
                     // Hide both delimiters so the fallback scan skips the title
                     // and doesn't search the rest of the line for a closing ](.
                     let open = range.start + usize::from(source[range].starts_with('!'));
@@ -175,12 +227,26 @@ fn scan_source_links(source: &str, mut warnings: Option<&mut Vec<Range<usize>>>)
         }
         previous_end = end;
     }
+    // Definitions have source spans but no inline events. Look up their
+    // enclosing block quotes using the same parser boundaries as links.
+    if let Some(spans) = &mut warnings {
+        for (end, tail) in definitions {
+            let i = quote_boundaries.partition_point(|&(pos, _)| pos <= end - tail.len());
+            let depth = quote_boundaries[..i].last().map_or(0, |&(_, depth)| depth);
+            warn_markdown(spans, end, tail, depth);
+        }
+    }
     let mut ambiguous = Vec::new();
     let hidden = scan_html(&masked, html, |offset, dest, parsed| {
         if let Some(spans) = &mut warnings {
             if parsed {
                 let value = dest.trim();
-                warn_target(spans, offset + dest.len() - dest.trim_start().len(), value);
+                warn_target(
+                    spans,
+                    offset + dest.len() - dest.trim_start().len(),
+                    value,
+                    Destination::Html,
+                );
             }
             return;
         }
