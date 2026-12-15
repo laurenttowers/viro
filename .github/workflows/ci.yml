@@ -73,11 +73,16 @@ jobs:
       - name: Audit Cargo.lock advisories (pinned cargo-audit with expiring waivers)
         run: |
           set -euo pipefail
-          cargo install --locked cargo-audit --version 0.21.2
+          cargo install --locked cargo-audit --version 0.23.0
           # Expiring-waiver policy: every temporary waiver must list an explicit
           # RUSTSEC ID, ISO-8601 expiry date (YYYY-MM-DD), and justification.
           # Expired waivers fail CI immediately so exceptions never go permanent.
-          WAIVERS_JSON='[]'
+          WAIVERS_JSON='[
+            {"id": "RUSTSEC-2026-0192", "expires": "2027-03-15", "reason": "ttf-parser is unmaintained, no fix available. Pulled in by eframe/epaint font rendering (ab_glyph); goes away when eframe moves off it."},
+            {"id": "RUSTSEC-2026-0370", "expires": "2027-03-15", "reason": "zvariant is unmaintained, no fix available. Linux-only accesskit_unix dependency, not compiled into the Windows build."},
+            {"id": "RUSTSEC-2026-0371", "expires": "2027-03-15", "reason": "zbus_names is unmaintained, no fix available. Linux-only accesskit_unix dependency, not compiled into the Windows build."},
+            {"id": "RUSTSEC-2026-0372", "expires": "2027-03-15", "reason": "zvariant_derive is unmaintained, no fix available. Linux-only accesskit_unix dependency, not compiled into the Windows build."}
+          ]'
           python3 - "$WAIVERS_JSON" <<'PY'
           import datetime, json, subprocess, sys
 
