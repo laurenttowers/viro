@@ -614,10 +614,11 @@ impl App {
     /// Keep unsaved text available even after Copy. The clipboard backend
     /// does not report whether the write succeeded.
     pub(in crate::ui) fn property_recovery(&mut self, ctx: &Context) {
+        // A draft can first enter recovery after a focus transition.
+        let input = ctx.input(|i| self.property_text.recovery_input(i));
         if self.property_text.unsaved.is_empty() {
             return;
         }
-        let input = ctx.input(|i| self.property_text.recovery_input(i));
         let mut hint = false;
         let mut recovery_clicked = |button: Response| {
             if !button.clicked() {
@@ -1614,6 +1615,35 @@ mod property_tests {
                 s.assert_exit_blocked();
             }
         }
+    }
+
+    #[test]
+    fn recovery_first_draft_after_refocus_rejects_a_held_key() {
+        let mut s = Shell::new();
+        s.app.show_graph(false);
+        s.app.ws.inspector = 4;
+        s.app.frame.pos = vec![Vec2::ZERO];
+        s.app.frame.pinned = vec![false];
+        s.app.sync();
+        s.start("todo");
+        s.type_text("X");
+        let typed = s.edit().unwrap().buffer.clone();
+        s.set_draft("blocked");
+        s.key(Key::Enter);
+        assert!(s.edit().unwrap().conflict);
+
+        s.frame(vec![key_event(Key::Space)], true);
+        s.frame(vec![release(Key::Space), Event::WindowFocused(false)], true);
+        s.frame(vec![Event::WindowFocused(true)], true);
+        assert!(s.app.property_text.unsaved.is_empty());
+        s.click_away();
+        s.assert_recovery(&typed);
+        s.focus_label("Discard", 0);
+        s.frame(vec![repeat(Key::Space)], true);
+        s.assert_recovery(&typed);
+        s.frame(vec![release(Key::Space)], true);
+        s.key(Key::Space);
+        assert!(s.app.property_text.unsaved.is_empty());
     }
 
     #[test]
