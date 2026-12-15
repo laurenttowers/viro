@@ -1,0 +1,18 @@
+{
+  "api_version": 3,
+  "id": "quick-focus",
+  "name": "Quick Focus",
+  "version": "1.0.0",
+  "min_viro_version": "0.1.0",
+  "author": "Viro examples",
+  "category": "Productivity",
+  "description": "Count focus sessions across restarts from the toolbar.",
+  "permissions": [
+    "ui.command",
+    "ui.slot",
+    "ui.notify",
+    "storage.private",
+    "ui.theme"
+  ],
+  "settings": []
+}

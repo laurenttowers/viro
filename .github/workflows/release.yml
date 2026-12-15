@@ -1,0 +1,274 @@
+name: Release
+
+# Push a tag such as v0.2.0 (matching Cargo.toml) on a commit that is on main.
+# Installed copies of Viro update themselves from the latest release's
+# viro.exe, viro-mcp.exe, SHA256SUMS.txt and SHA256SUMS.txt.sig, so keep
+# those asset names. See docs/RELEASING.md for the one-time setup.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Runs build scripts and proc-macros from every dependency, so it gets a
+  # read-only token, no cache and no secrets.
+  build:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      # Installs the toolchain pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
+      - name: Check the tag is on main and matches Cargo.toml
+        shell: pwsh
+        run: |
+          git merge-base --is-ancestor $env:GITHUB_SHA origin/main
+          if ($LASTEXITCODE -ne 0) { throw "Tag $env:GITHUB_REF_NAME is not on main" }
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages |
+            Where-Object name -eq 'viro' | Select-Object -ExpandProperty version
+          if ("v$version" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version $version"
+          }
+          if ($env:GITHUB_REF_NAME -notmatch '^v\d+\.\d+\.\d+$' -or $version -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Stable release tag ($env:GITHUB_REF_NAME) and Cargo.toml version ($version) must be stable SemVer (vMAJOR.MINOR.PATCH without prerelease or build metadata)"
+          }
+          $plan = Get-Content .github/release-key-rotation.json -Raw | ConvertFrom-Json
+          if ($null -ne $plan.bridge) {
+            if ($plan.bridge.tag -ne $env:GITHUB_REF_NAME) {
+              throw "Key rotation bridge tag '$($plan.bridge.tag)' does not match release tag '$env:GITHUB_REF_NAME'"
+            }
+            $updateSrc = Get-Content src/ui/update.rs -Raw
+            if ($updateSrc -notmatch 'const RELEASE_KEY: &str = "([0-9a-f]{64})";') {
+              throw "Could not find RELEASE_KEY in src/ui/update.rs"
+            }
+            $embedded = $Matches[1]
+            if ($plan.bridge.embedded_key -ne $embedded) {
+              throw "Key rotation bridge embedded_key does not match RELEASE_KEY in src/ui/update.rs"
+            }
+            if ($plan.bridge.signer_key -notmatch '^[0-9a-f]{64}$' -or $plan.bridge.signer_key -eq $embedded) {
+              throw "Key rotation bridge signer_key must be a distinct 64-hex Ed25519 public key"
+            }
+          }
+      - name: Verify reviewed vendored Luau revision and Cargo.lock advisories
+        shell: pwsh
+        run: |
+          python - <<'PY'
+          import sys, tomllib
+
+          REVIEWED = {
+              "luau0-src": (
+                  "0.18.3+luau709",
+                  "e73f7d752fe2ef0a41f132b83d0be154c6ae0ed84967b4df80a16901866be075",
+              ),
+              "mlua": (
+                  "0.11.6",
+                  "ccd36acfa49ce6ee56d1307a061dd302c564eee757e6e4cd67eb4f7204846fab",
+              ),
+          }
+
+          lock = tomllib.load(open("Cargo.lock", "rb"))
+          pkgs = {p["name"]: p for p in lock.get("package", []) if p["name"] in REVIEWED}
+          for name, (exp_ver, exp_sum) in REVIEWED.items():
+              pkg = pkgs.get(name)
+              if not pkg or pkg.get("version") != exp_ver or pkg.get("checksum") != exp_sum:
+                  sys.exit(f"Unreviewed {name} revision in Cargo.lock; update pin after Luau security review")
+          PY
+          if ($LASTEXITCODE -ne 0) { throw "Vendored Luau revision review gate failed" }
+          cargo install --locked cargo-audit --version 0.21.2
+          if ($LASTEXITCODE -ne 0) { throw "Failed to install pinned cargo-audit" }
+          # Expiring-waiver policy: no permanent waivers; expired waivers fail release builds.
+          $waivers = @()
+          $auditArgs = @("audit", "--deny", "warnings")
+          $today = (Get-Date).ToUniversalTime().Date
+          foreach ($w in $waivers) {
+            $exp = [DateTime]::ParseExact($w.expires, "yyyy-MM-dd", $null)
+            if ($today -gt $exp) { throw "Advisory waiver $($w.id) expired on $($w.expires)" }
+            $auditArgs += @("--ignore", $w.id)
+          }
+          & cargo @auditArgs
+          if ($LASTEXITCODE -ne 0) { throw "cargo-audit advisory gate failed" }
+      - run: cargo test --locked
+      - name: Build release binaries
+        env:
+          VIRO_BUILD_MANIFEST_PATH: ${{ github.workspace }}/dist/build-inputs.json
+        run: cargo build --release --locked
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/viro.exe, target/release/viro-mcp.exe dist/
+
+          # Normalize ZIP archive timestamps, ordering, and metadata for reproducible packaging.
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $commitEpoch = [int64](git show -s --format=%ct $env:GITHUB_SHA)
+          $minZipEpoch = [DateTimeOffset]::new(1980, 1, 1, 0, 0, 0, [TimeSpan]::Zero).ToUnixTimeSeconds()
+          $sourceDateEpoch = [Math]::Max($commitEpoch, $minZipEpoch)
+          $fixedTime = [DateTimeOffset]::FromUnixTimeSeconds($sourceDateEpoch)
+          $zipPath = "$PWD/dist/viro-$env:GITHUB_REF_NAME-windows-x64.zip"
+          if (Test-Path $zipPath) { Remove-Item $zipPath }
+          $zipStream = [IO.File]::Open($zipPath, [IO.FileMode]::CreateNew)
+          try {
+            $archive = [IO.Compression.ZipArchive]::new($zipStream, [IO.Compression.ZipArchiveMode]::Create, $false)
+            try {
+              $entries = @(
+                @{ Name = "LICENSE"; Path = "$PWD/LICENSE" },
+                @{ Name = "README.md"; Path = "$PWD/README.md" },
+                @{ Name = "viro-mcp.exe"; Path = "$PWD/dist/viro-mcp.exe" },
+                @{ Name = "viro.exe"; Path = "$PWD/dist/viro.exe" }
+              )
+              foreach ($item in $entries) {
+                $entry = $archive.CreateEntry($item.Name, [IO.Compression.CompressionLevel]::Optimal)
+                $entry.LastWriteTime = $fixedTime
+                $entry.ExternalAttributes = 0
+                $inStream = [IO.File]::OpenRead($item.Path)
+                try {
+                  $outStream = $entry.Open()
+                  try { $inStream.CopyTo($outStream) } finally { $outStream.Dispose() }
+                } finally {
+                  $inStream.Dispose()
+                }
+              }
+            } finally {
+              $archive.Dispose()
+            }
+          } finally {
+            $zipStream.Dispose()
+          }
+
+          # Record pinned Windows build inputs in a signed release build manifest.
+          $buildInputs = if (Test-Path dist/build-inputs.json) {
+            Get-Content dist/build-inputs.json -Raw | ConvertFrom-Json
+          } else { $null }
+          $manifest = [ordered]@{
+            tag                  = $env:GITHUB_REF_NAME
+            commit               = $env:GITHUB_SHA
+            source_date_epoch    = $sourceDateEpoch
+            rustc                = (rustc -vV) -join "`n"
+            cargo                = (cargo --version).Trim()
+            target               = if ($buildInputs) { $buildInputs.target } else { "x86_64-pc-windows-msvc" }
+            windows_sdk          = if ($buildInputs) { $buildInputs.windows_sdk } else { "unknown" }
+            rc_exe               = if ($buildInputs) { $buildInputs.rc_exe } else { "unknown" }
+            runner_os            = $env:RUNNER_OS
+            runner_image_os      = $env:ImageOS
+            runner_image_version = $env:ImageVersion
+          }
+          if (Test-Path dist/build-inputs.json) { Remove-Item dist/build-inputs.json }
+          [IO.File]::WriteAllText(
+            "$PWD/dist/BUILD-MANIFEST.json",
+            (($manifest | ConvertTo-Json -Depth 4) -replace "`r`n", "`n") + "`n",
+            [Text.UTF8Encoding]::new($false)
+          )
+
+          $files = Get-ChildItem dist -File | Where-Object Name -ne 'SHA256SUMS.txt' | Sort-Object Name
+          $sums = $files | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name
+          }
+          [IO.File]::WriteAllText(
+            "$PWD/dist/SHA256SUMS.txt",
+            (($sums -join "`n") + "`n"),
+            [Text.UTF8Encoding]::new($false)
+          )
+          Get-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  # Signs and publishes on a fresh runner that never ran dependency code.
+  # The `release` environment holds the signing key; give it required
+  # reviewers so every release is approved by hand.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            src/ui/update.rs
+            .github/release-key-rotation.json
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist
+      - name: Sign SHA256SUMS.txt
+        env:
+          VIRO_RELEASE_KEY: ${{ secrets.VIRO_RELEASE_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Refusing to sign or publish non-stable/prerelease tag: $GITHUB_REF_NAME"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$VIRO_RELEASE_KEY" > "$key"
+          # Resolve the expected signing key from RELEASE_KEY and any reviewed
+          # exact-tag key-rotation bridge plan.
+          public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
+          expected_signer=$(python3 - "$GITHUB_REF_NAME" <<'PY'
+import json, re, sys
+
+tag = sys.argv[1]
+update_src = open("src/ui/update.rs", encoding="utf-8").read()
+match = re.search(r'const RELEASE_KEY: &str = "([0-9a-f]{64})";', update_src)
+if not match:
+    sys.exit("Could not find RELEASE_KEY in src/ui/update.rs")
+embedded_key = match.group(1)
+
+plan = json.load(open(".github/release-key-rotation.json", encoding="utf-8"))
+bridge = plan.get("bridge")
+if bridge is None:
+    print(embedded_key)
+else:
+    if bridge.get("tag") != tag:
+        sys.exit(f"Key rotation bridge tag {bridge.get('tag')!r} does not match {tag!r}")
+    if bridge.get("embedded_key") != embedded_key:
+        sys.exit("Key rotation bridge embedded_key does not match RELEASE_KEY in src/ui/update.rs")
+    signer = bridge.get("signer_key", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", signer) or signer == embedded_key:
+        sys.exit("Key rotation bridge signer_key must be a distinct 64-hex Ed25519 public key")
+    print(signer)
+PY
+)
+          if [ "$public" != "$expected_signer" ]; then
+            echo "VIRO_RELEASE_KEY public key ($public) does not match expected signer ($expected_signer) for $GITHUB_REF_NAME"
+            exit 1
+          fi
+          # The signature covers the version, so an old build cannot be
+          # republished under a newer tag.
+          { printf 'viro-release\n%s\n' "${GITHUB_REF_NAME#v}"; cat dist/SHA256SUMS.txt; } > "$RUNNER_TEMP/message"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in "$RUNNER_TEMP/message" -out "$RUNNER_TEMP/sig"
+          od -An -tx1 "$RUNNER_TEMP/sig" | tr -d ' \n' > dist/SHA256SUMS.txt.sig
+          echo >> dist/SHA256SUMS.txt.sig
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/public.pem"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/public.pem" -rawin \
+            -in "$RUNNER_TEMP/message" -sigfile "$RUNNER_TEMP/sig"
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/*
+      # A draft is invisible to the updater until every asset is uploaded.
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release create "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" \
+            --title "Viro $GITHUB_REF_NAME" --generate-notes --verify-tag --draft
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false --latest

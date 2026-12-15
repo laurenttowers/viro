@@ -1,0 +1,124 @@
+{
+  "api_version": 2,
+  "id": "studio.review",
+  "name": "Review desk",
+  "version": "1.0.0",
+  "author": "Studio",
+  "category": "Discovery",
+  "description": "Find review tasks and explore this library through live statistics.",
+  "permissions": [
+    "storage.private",
+    "statistics.read",
+    "active-note.read",
+    "navigation.open",
+    "search.run",
+    "keys.bind",
+    "jobs.aggregate",
+    "ui.command",
+    "ui.dashboard",
+    "ui.sidebar",
+    "ui.toolbar",
+    "ui.status",
+    "ui.context",
+    "ui.reader",
+    "ui.graph",
+    "ui.panel",
+    "ui.workspace",
+    "ui.metadata",
+    "search.alias",
+    "ui.analytics",
+    "export.summary"
+  ],
+  "contributes": [
+    {
+      "id": "review",
+      "label": "Review tasks",
+      "slot": "command",
+      "data": "notes",
+      "key": "Ctrl+Alt+J",
+      "query": "task-todo:review"
+    },
+    {
+      "id": "progress",
+      "label": "Indexed notes",
+      "slot": "dashboard",
+      "data": "notes",
+      "open": "library"
+    },
+    {
+      "id": "health",
+      "label": "Unresolved",
+      "slot": "sidebar",
+      "data": "unresolved",
+      "open": "home"
+    },
+    {
+      "id": "map",
+      "label": "Graph links",
+      "slot": "toolbar",
+      "data": "links",
+      "open": "graph"
+    },
+    {
+      "id": "count",
+      "label": "Notes",
+      "slot": "status",
+      "data": "notes"
+    },
+    {
+      "id": "context",
+      "label": "Active connections",
+      "slot": "context",
+      "data": "degree"
+    },
+    {
+      "id": "reader",
+      "label": "Words on page",
+      "slot": "reader",
+      "data": "words"
+    },
+    {
+      "id": "graph",
+      "label": "All links",
+      "slot": "graph",
+      "data": "links"
+    },
+    {
+      "id": "panel",
+      "label": "Library size",
+      "slot": "panel",
+      "data": "notes"
+    },
+    {
+      "id": "workspace",
+      "label": "Reading desk",
+      "slot": "workspace",
+      "data": "notes"
+    },
+    {
+      "id": "tags",
+      "label": "Tags",
+      "slot": "metadata",
+      "data": "tags"
+    },
+    {
+      "id": "pending",
+      "label": "Review tasks",
+      "slot": "search",
+      "data": "notes",
+      "query": "task-todo:review"
+    },
+    {
+      "id": "total",
+      "label": "Words across notes",
+      "slot": "analytics",
+      "data": "total_words"
+    },
+    {
+      "id": "save",
+      "label": "Link count",
+      "slot": "export",
+      "data": "links"
+    }
+  ]
+}

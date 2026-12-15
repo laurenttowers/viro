@@ -1,0 +1,35 @@
+{
+  "api_version": 3,
+  "id": "vault-pulse",
+  "name": "Vault Pulse",
+  "version": "1.0.0",
+  "min_viro_version": "0.1.0",
+  "author": "Viro examples",
+  "category": "Productivity",
+  "description": "Inspect live vault counts and jump to notes without links.",
+  "permissions": [
+    "ui.command",
+    "ui.view",
+    "ui.slot",
+    "vault.read",
+    "graph.read",
+    "navigation.open"
+  ],
+  "settings": [
+    {
+      "id": "show_orphans",
+      "label": "Show isolated notes",
+      "type": "toggle",
+      "default": true
+    },
+    {
+      "id": "max_items",
+      "label": "Isolated notes",
+      "type": "slider",
+      "default": 10,
+      "min": 1,
+      "max": 30,
+      "step": 1
+    }
+  ]
+}
