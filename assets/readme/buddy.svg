@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 220" width="640" height="220" role="img" aria-labelledby="t">
+  <title id="t">A small crystal buddy waving next to the words: made with love in Rust</title>
+  <defs>
+    <path id="spark" d="M0 -10 C1.2 -2 2 -1.2 10 0 C2 1.2 1.2 2 0 10 C-1.2 2 -2 1.2 -10 0 C-2 -1.2 -1.2 -2 0 -10Z"/>
+    <linearGradient id="gem" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#d9cbff"/>
+      <stop offset="0.55" stop-color="#9b7bff"/>
+      <stop offset="1" stop-color="#6346b4"/>
+    </linearGradient>
+    <style>
+      .bob { animation: bob 3.4s ease-in-out infinite; }
+      .wave { animation: wave 1.8s ease-in-out infinite; transform-origin: 196px 120px; }
+      .tw { animation: tw 2.8s ease-in-out infinite; transform-box: fill-box; transform-origin: center; }
+      .d1 { animation-delay: .9s; } .d2 { animation-delay: 1.8s; }
+      .blink { animation: blink 5s infinite; transform-box: fill-box; transform-origin: center; }
+      @keyframes bob { 0%,100% { transform: translateY(0) } 50% { transform: translateY(-7px) } }
+      @keyframes wave { 0%,100% { transform: rotate(0deg) } 50% { transform: rotate(-22deg) } }
+      @keyframes tw { 0%,100% { opacity: .3; transform: scale(.7) } 50% { opacity: 1; transform: scale(1.1) } }
+      @keyframes blink { 0%,94%,100% { transform: scaleY(1) } 97% { transform: scaleY(.1) } }
+      @media (prefers-reduced-motion: reduce) { .bob, .wave, .tw, .blink { animation: none } }
+      .s { font-family: Inter, "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif; }
+    </style>
+  </defs>
+  <ellipse cx="130" cy="196" rx="54" ry="8" fill="#6346b4" fill-opacity="0.22"/>
+  <g class="bob">
+    <!-- arm -->
+    <g class="wave">
+      <path d="M190 122 Q214 104 222 82" stroke="#9b7bff" stroke-width="9" stroke-linecap="round" fill="none"/>
+      <circle cx="223" cy="78" r="8" fill="#d9cbff"/>
+    </g>
+    <path d="M70 120 Q52 132 56 150" stroke="#9b7bff" stroke-width="9" stroke-linecap="round" fill="none"/>
+    <!-- body: a soft faceted gem -->
+    <path d="M130 40 L196 92 L170 178 Q130 192 90 178 L64 92 Z" fill="url(#gem)" stroke="#f4f4f5" stroke-opacity="0.65" stroke-width="3" stroke-linejoin="round"/>
+    <path d="M130 40 L148 92 L130 182 L112 92 Z" fill="#f4f4f5" fill-opacity="0.16"/>
+    <path d="M64 92 L196 92" stroke="#f4f4f5" stroke-opacity="0.35" stroke-width="2"/>
+    <!-- face -->
+    <ellipse class="blink" cx="110" cy="122" rx="7" ry="9" fill="#09090b"/>
+    <ellipse class="blink" cx="150" cy="122" rx="7" ry="9" fill="#09090b"/>
+    <circle cx="112" cy="118" r="2.4" fill="#ffffff"/>
+    <circle cx="152" cy="118" r="2.4" fill="#ffffff"/>
+    <ellipse cx="96" cy="140" rx="9" ry="5" fill="#ff9ecb" fill-opacity="0.75"/>
+    <ellipse cx="164" cy="140" rx="9" ry="5" fill="#ff9ecb" fill-opacity="0.75"/>
+    <path d="M122 140 Q130 148 138 140" stroke="#09090b" stroke-width="3" stroke-linecap="round" fill="none"/>
+  </g>
+  <use href="#spark" class="tw" fill="#c2a8ff" transform="translate(42 60) scale(1.1)"/>
+  <use href="#spark" class="tw d1" fill="#c2a8ff" transform="translate(250 34) scale(0.8)"/>
+  <use href="#spark" class="tw d2" fill="#c2a8ff" transform="translate(262 192) scale(0.6)"/>
+  <!-- words -->
+  <text class="s" x="290" y="108" font-size="34" font-weight="700" fill="#9b7bff">made with</text>
+  <path transform="translate(474 80) scale(1.35)" d="M12 21 C5 15 1 11 1 7 C1 4 3.5 2 6.5 2 C8.6 2 10.6 3.2 12 5 C13.4 3.2 15.4 2 17.5 2 C20.5 2 23 4 23 7 C23 11 19 15 12 21Z" fill="#ff7eb6"/>
+  <text class="s" x="290" y="150" font-size="34" font-weight="700" fill="#9b7bff">in Rust, on Windows</text>
+</svg>
