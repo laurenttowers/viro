@@ -97,6 +97,10 @@ pub(super) struct Library {
     potential: Vec<usize>,
     titles: HashMap<String, usize>,
     properties: Vec<Vec<(String, String)>>,
+    /// Each Kanban card's top-level lane property, as the writer sees it.
+    lane_fields: HashMap<usize, frontmatter::LaneField>,
+    /// Lanes that are an exact decoded scalar, so they are safe destinations.
+    lane_targets: std::collections::BTreeSet<String>,
 }
 pub(super) fn date(seconds: u64) -> String {
     if seconds == 0 {

@@ -32,6 +32,11 @@ impl Feed {
     pub fn take(&self) -> Option<Update> {
         self.latest.lock().unwrap().take()
     }
+    /// Delivers an index update as the watcher would.
+    #[cfg(test)]
+    pub fn publish(&self, update: Update) {
+        *self.latest.lock().unwrap() = Some(update);
+    }
     pub fn written(&self, path: PathBuf) -> bool {
         self.edits.as_ref().is_some_and(|tx| {
             tx.try_send(Ok(notify::Event::new(EventKind::Other).add_path(path)))

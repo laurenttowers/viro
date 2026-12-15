@@ -130,6 +130,10 @@ impl Platform {
             },
         );
     }
+    #[cfg(test)]
+    pub fn toast_text(&self) -> Option<&str> {
+        self.toast.as_ref().map(|(msg, _)| msg.as_str())
+    }
     pub fn warning(&mut self, msg: &str) {
         self.publish(msg, Severity::Warning)
     }

@@ -34,15 +34,21 @@ impl Snapshot {
             // preserve the original break by position for edited lines.
             let lines: Vec<_> = original.split_inclusive('\n').collect();
             let edited: Vec<_> = text.split_inclusive('\n').collect();
+            let same = |(a, b): &(&&str, &&str)| {
+                a.strip_suffix("\r\n")
+                    .map_or(**a == **b, |s| Some(s) == b.strip_suffix('\n'))
+            };
+            let prefix = lines.iter().zip(edited.iter()).take_while(same).count();
             let suffix = lines
                 .iter()
                 .rev()
                 .zip(edited.iter().rev())
-                .take_while(|(a, b)| {
-                    a.strip_suffix("\r\n")
-                        .map_or(**a == **b, |s| Some(s) == b.strip_suffix('\n'))
-                })
+                .take(lines.len().min(edited.len()) - prefix)
+                .take_while(same)
                 .count();
+            // With as many lines as before, the changed lines were edited in
+            // place, so each keeps the ending of the line it replaced.
+            let in_place = lines.len() == edited.len();
             let first = lines[0].ends_with("\r\n");
             // Multiple edits can move a line within the middle of the file.
             // Use the content as an anchor when it has an unambiguous ending.
@@ -71,17 +77,27 @@ impl Snapshot {
                     raw.push_str(line);
                     continue;
                 };
-                let old = if i >= edited.len() - suffix {
+                let tail = i >= edited.len() - suffix;
+                let old = if tail {
                     lines.len() - (edited.len() - i)
                 } else {
                     i
                 };
-                let crlf = endings.get(body).copied().flatten().unwrap_or_else(|| {
+                let by_position = || {
                     lines
                         .get(old)
                         .filter(|s| s.ends_with('\n'))
                         .map_or(first, |s| s.ends_with("\r\n"))
-                });
+                };
+                let crlf = if i < prefix || tail || in_place {
+                    by_position()
+                } else {
+                    endings
+                        .get(body)
+                        .copied()
+                        .flatten()
+                        .unwrap_or_else(by_position)
+                };
                 raw.push_str(body);
                 raw.push_str(if crlf { "\r\n" } else { "\n" });
             }
@@ -1483,6 +1499,27 @@ mod tests {
             "\u{feff}---\r\na: b\n---\r\nextra\n<!-- keep  -->\n# Old\r\nbody!"
         );
     }
+    /// A frontmatter edit made on the normalized draft must save exactly the
+    /// bytes of one splice made directly on the raw file.
+    #[test]
+    fn scalar_edit_saves_as_a_single_raw_splice() {
+        use crate::ui::frontmatter::replace_scalar;
+        for raw in [
+            "\u{feff}---\r\nstatus: todo\r\n---\r\nstatus: done\nbody",
+            "---\r\nstatus: todo\n---\r\nstatus: done\r\nstatus: done\nbody\n",
+            "---\nstatus: todo\r\nnote: status: done\n---\nstatus: done\r\n",
+            "\u{feff}---\r\nstatus: todo\r\n---",
+            "---\r\nstatus:\t todo\t\r\n---\r\n\tstatus: done\n",
+            "---\r\nstatus: todo\r\n---\r\nstatus: done\n\nstatus: done\r\n\r\n",
+            "---\nstatus:   \t  \r\n---\nstatus: done\n",
+        ] {
+            let base = Snapshot::decode(raw.into());
+            let draft = replace_scalar(&base.text, "status", "done").unwrap();
+            let expected = replace_scalar(raw, "status", "done").unwrap();
+            assert_eq!(base.edited(&draft).raw, expected, "{raw:?}");
+        }
+    }
+
     #[test]
     fn competing_writer_and_external_change_leave_draft_recoverable() {
         let (fixture, store) = setup();

@@ -28,7 +28,7 @@ pub(super) fn plugin_hits(g: &Graph, q: &str) -> Result<Vec<serde_json::Value>, 
 pub(super) fn valid_expression(q: &str) -> bool {
     query::terms(q).is_ok()
 }
-pub(super) use discovery::{aliases, properties, Discovery};
+pub(super) use discovery::{aliases, properties, property_rows, Discovery};
 #[cfg(test)]
 use query::rank;
 use query::{rank_summary, terms, Hit};

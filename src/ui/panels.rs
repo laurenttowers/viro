@@ -18,6 +18,20 @@ const LINKS: [(usize, Icon, &str, usize); 9] = [
 /// Every sidebar section a workspace can restore.
 pub(super) const SECTIONS: [usize; 9] = [0, 1, 2, 3, 4, 5, 6, 11, 12];
 const COUNT: usize = LINKS.len();
+/// The navigation column's place in a frame, as `App::side_layout` sizes it.
+struct SideLayout {
+    width: f32,
+    split: bool,
+    compact: bool,
+    expanded: bool,
+    /// How far the column has opened, 0 to 1.
+    t: f32,
+    nav_w: f32,
+}
+/// Width left for a docked inspector beside the navigation and the page.
+fn inspector_room(width: f32, nav_w: f32, split: bool) -> f32 {
+    width - nav_w - if split { 804. } else { 490. }
+}
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub(super) struct Navigation {
@@ -226,6 +240,69 @@ impl App {
             },
         );
     }
+    /// The navigation column's layout this frame. `panels` and the checks
+    /// that must know where the inspector goes before it is drawn share it;
+    /// `probe` names the throwaway Ui that reads the shared width animation.
+    fn side_layout(&self, ctx: &Context, probe: &'static str) -> SideLayout {
+        let width = ctx.content_rect().width();
+        let split = self.ws.dock.has_columns();
+        let compact = width < if split { 1060. } else { 820. };
+        let expanded = self.sidebar && (!compact || self.ws.section != 1 && self.nav_popup);
+        let seconds = if self.ws.reduced_motion || compact || !tokens().motion_transitions {
+            0.
+        } else {
+            PANEL_TIME
+        };
+        // The side panel needs its animated width before it creates its own Ui.
+        let animation = Ui::new(
+            ctx.clone(),
+            Id::new(probe),
+            UiBuilder::new().max_rect(Rect::ZERO),
+        );
+        let t = ink_value(
+            &animation,
+            Id::new("sidebar-open"),
+            f32::from(expanded),
+            seconds,
+        );
+        let nav_w = lerp(RAIL..=self.ws.nav_width.min((width - 360.).max(226.)), t);
+        SideLayout {
+            width,
+            split,
+            compact,
+            expanded,
+            t,
+            nav_w,
+        }
+    }
+    /// Whether `panels` draws the inspector this frame, decided by its own
+    /// layout rules before it runs: zen, search, selection, placement and
+    /// whether the current width still docks it.
+    pub(super) fn inspector_visible(&self, ctx: &Context) -> bool {
+        let indexing = self.worker.is_none()
+            && (!self.error.is_empty()
+                || self.platform.rebuilding
+                || !self.storage_error.is_empty());
+        let searching = self.ws.section == 1 && (self.worker.is_some() || !self.g.nodes.is_empty());
+        if indexing
+            || self.zen
+            || searching
+            || self.selected.is_none()
+            || !self.ws.right
+            || self.details_at > ctx.input(|i| i.time)
+        {
+            return false;
+        }
+        match self.ws.navigation.placement {
+            Placement::Bottom | Placement::Detached | Placement::Floating => true,
+            _ => {
+                self.inspector_popup || {
+                    let l = self.side_layout(ctx, "sidebar-motion-probe");
+                    inspector_room(l.width, l.nav_w, l.split) >= 268.
+                }
+            }
+        }
+    }
     pub(super) fn panels(&mut self, ctx: &Context) -> bool {
         if self.worker.is_none()
             && (!self.error.is_empty()
@@ -324,28 +401,14 @@ impl App {
         if self.zen {
             return false;
         }
-        let width = ctx.content_rect().width();
-        let split = self.ws.dock.has_columns();
-        let compact = width < if split { 1060. } else { 820. };
-        let expanded = self.sidebar && (!compact || self.ws.section != 1 && self.nav_popup);
-        let seconds = if self.ws.reduced_motion || compact || !tokens().motion_transitions {
-            0.
-        } else {
-            PANEL_TIME
-        };
-        // The side panel needs its animated width before it creates its own Ui.
-        let animation = Ui::new(
-            ctx.clone(),
-            Id::new("sidebar-motion"),
-            UiBuilder::new().max_rect(Rect::ZERO),
-        );
-        let t = ink_value(
-            &animation,
-            Id::new("sidebar-open"),
-            f32::from(expanded),
-            seconds,
-        );
-        let nav_w = lerp(RAIL..=self.ws.nav_width.min((width - 360.).max(226.)), t);
+        let SideLayout {
+            width,
+            split,
+            compact,
+            expanded,
+            t,
+            nav_w,
+        } = self.side_layout(ctx, "sidebar-motion");
         let margin = Margin {
             left: GAP,
             right: 0,
@@ -385,7 +448,7 @@ impl App {
             });
             return true;
         }
-        let max = width - nav_w - if split { 804. } else { 490. };
+        let max = inspector_room(width, nav_w, split);
         self.inspector_docks = max >= 268.;
         if let Some(i) = self.selected.filter(|_| self.ws.right) {
             let delay = self.details_at - ctx.input(|i| i.time);

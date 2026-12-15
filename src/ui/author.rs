@@ -313,7 +313,16 @@ enum DiscardOutcome {
     ReviewAgain,
 }
 
+/// Distinguishes working copies, so a cache keyed by (id, revision) never
+/// confuses a reopened note with the copy it replaced.
+static NEXT_COPY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// A finished save of a copy: the revision written and the snapshot now on
+/// disk, or why the save failed.
+type SaveReply = (u64, Result<Arc<Snapshot>, String>);
+
 struct Copy {
+    id: u64,
     base: Arc<Snapshot>,
     text: String,
     revision: u64,
@@ -331,10 +340,13 @@ struct Copy {
     ratio: f32,
     review: Option<DiskReview>,
     dirty: bool,
+    /// Save replies not yet matched with board moves.
+    replies: Vec<SaveReply>,
 }
 impl Copy {
     fn new(base: Snapshot) -> Self {
         Self {
+            id: NEXT_COPY.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             text: base.text.clone(),
             base: Arc::new(base),
             revision: 0,
@@ -352,6 +364,7 @@ impl Copy {
             ratio: 0.5,
             review: None,
             dirty: false,
+            replies: Vec::new(),
         }
     }
     fn begin_review(&mut self, store: &Store, path: &str) {
@@ -479,14 +492,18 @@ impl Copy {
                             self.error.clear();
                             self.journal_error.clear();
                             self.review = None;
+                            self.replies.push((reply.revision, Ok(self.base.clone())));
                             saved = true;
                         }
-                        Err(e) if saving && e.kind() == io::ErrorKind::PermissionDenied => {
-                            self.error =
+                        Err(e) if saving => {
+                            self.error = if e.kind() == io::ErrorKind::PermissionDenied {
                                 "Write access denied. Save a copy or restore access and retry."
-                                    .into();
+                                    .into()
+                            } else {
+                                e.to_string()
+                            };
+                            self.replies.push((reply.revision, Err(self.error.clone())));
                         }
-                        Err(e) if saving => self.error = e.to_string(),
                         Err(e) => self.journal_error = e.to_string(),
                     }
                 }
@@ -494,6 +511,7 @@ impl Copy {
                     let dropped = self.pending.pop_front().unwrap();
                     let msg = "Storage worker stopped. Retry saving.".to_owned();
                     if dropped.kind.saves() {
+                        self.replies.push((dropped.revision, Err(msg.clone())));
                         self.error = msg;
                     } else {
                         self.journal_error = msg;
@@ -585,6 +603,89 @@ pub(super) struct Desk {
     warning: String,
     blocked: String,
     close_again: bool,
+    /// Board moves awaiting their save, then the last few saved ones for undo.
+    moves: VecDeque<BoardMove>,
+    /// Messages for the user produced while ticking: (text, is_error).
+    reports: Vec<(String, bool)>,
+}
+
+/// How many saved board moves stay undoable.
+const BOARD_UNDO: usize = 8;
+
+/// A Kanban move made through a note's draft, tracked until its save is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct BoardMove {
+    pub path: String,
+    pub title: String,
+    /// The lane property and the lane shown to the user.
+    pub key: String,
+    pub lane: String,
+    /// Draft text before and after the move. Undo restores `before` only
+    /// while the note still holds exactly `after`.
+    pub before: String,
+    pub after: String,
+    /// This entry reverts an earlier move and is not undoable itself.
+    pub undo: bool,
+    /// The working copy and draft revision the move was made in. Only a save
+    /// of that copy at this revision or later can confirm it.
+    copy: u64,
+    revision: u64,
+    /// The lane field the move wrote, and the last draft revision checked
+    /// to still hold it.
+    field: frontmatter::LaneField,
+    checked: u64,
+    saved: bool,
+}
+
+impl BoardMove {
+    pub(super) fn new(
+        path: &str,
+        title: &str,
+        key: &str,
+        lane: &str,
+        before: String,
+        after: String,
+    ) -> Self {
+        Self {
+            path: path.to_owned(),
+            title: title.to_owned(),
+            key: key.to_owned(),
+            lane: lane.to_owned(),
+            before,
+            after,
+            undo: false,
+            copy: 0,
+            revision: 0,
+            field: frontmatter::LaneField::Absent,
+            checked: 0,
+            saved: false,
+        }
+    }
+    fn done(&self) -> String {
+        if self.undo {
+            format!("Moved {} back.", self.title)
+        } else {
+            format!("Moved {} to {}.", self.title, self.lane)
+        }
+    }
+    fn failed(&self, why: &str) -> String {
+        if self.undo {
+            format!("{} wasn't moved back. {why}", self.title)
+        } else {
+            format!("{} wasn't moved to {}. {why}", self.title, self.lane)
+        }
+    }
+}
+
+/// What a frontmatter edit did to a note's draft.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EditOutcome {
+    /// The draft already held this text.
+    Unchanged,
+    /// The draft changed and waits with the note's other unsaved edits.
+    Draft,
+    /// The draft changed and a save was requested.
+    Saving,
 }
 impl Desk {
     #[cfg(test)]
@@ -789,6 +890,7 @@ impl Desk {
             }
             doc.schedule(ctx, &store, lane, path);
         }
+        self.track_moves();
         // Clean, closed documents no longer need an undo stack or a layout.
         self.docs.retain(|path, d| {
             d.dirty
@@ -820,6 +922,8 @@ impl Desk {
                 doc.schedule(ctx, &store, lane, path);
             }
         }
+        // Replies taken here still settle their board moves.
+        self.track_moves();
         if self
             .docs
             .values()
@@ -1726,6 +1830,239 @@ impl App {
         }
     }
 }
+impl Desk {
+    /// The working draft for `path`, when one is open.
+    pub(super) fn draft_text(&self, path: &str) -> Option<&str> {
+        self.docs.get(path).map(|d| d.text.as_str())
+    }
+    /// Changes whenever the working draft for `path` changes or is replaced.
+    pub(super) fn draft_version(&self, path: &str) -> Option<(u64, u64)> {
+        self.docs.get(path).map(|d| (d.id, d.revision))
+    }
+    /// Matches tracked board moves with the save replies of their own copy
+    /// and reports each outcome once. A move is done only when a save at its
+    /// revision or later wrote its value and the draft still holds it; it is
+    /// undoable only while that save and the draft hold exactly its text.
+    fn track_moves(&mut self) {
+        self.supersede_moves();
+        let mut replies: std::collections::HashMap<String, Vec<SaveReply>> = Default::default();
+        for (path, d) in &mut self.docs {
+            if !d.replies.is_empty() {
+                replies.insert(path.clone(), std::mem::take(&mut d.replies));
+            }
+        }
+        let (docs, reports) = (&self.docs, &mut self.reports);
+        self.moves.retain_mut(|m| {
+            if m.saved {
+                return true;
+            }
+            let Some(d) = docs.get(&m.path).filter(|d| d.id == m.copy) else {
+                let why = "Its draft was closed or reloaded before saving.";
+                reports.push((m.failed(why), true));
+                return false;
+            };
+            let reply = replies
+                .get(&m.path)
+                .and_then(|r| r.iter().find(|(revision, _)| *revision >= m.revision));
+            match reply {
+                Some((_, Err(e))) => {
+                    reports.push((m.failed(e), true));
+                    false
+                }
+                Some((_, Ok(saved))) => {
+                    let lane = |text: &str| frontmatter::inspect(text).lane_field(&m.key);
+                    if lane(&saved.text) != m.field || lane(&d.text) != m.field {
+                        // A later edit of the field superseded the move.
+                        return false;
+                    }
+                    reports.push((m.done(), false));
+                    m.saved = true;
+                    !m.undo && saved.text == m.after && d.text == m.after
+                }
+                // Nothing is left to save it: the draft matches the disk again.
+                None => d.dirty || d.has_pending(),
+            }
+        });
+        while self.moves.iter().filter(|m| m.saved).count() > BOARD_UNDO {
+            if let Some(i) = self.moves.iter().position(|m| m.saved) {
+                self.moves.remove(i);
+            }
+        }
+    }
+    /// Drops waiting board moves whose field a later revision of their draft
+    /// changed: a newer edit superseded them, so no later save, even one
+    /// that happens to hold the same value again, may confirm them.
+    fn supersede_moves(&mut self) {
+        let docs = &self.docs;
+        self.moves.retain_mut(|m| {
+            let Some(d) = docs
+                .get(&m.path)
+                .filter(|d| !m.saved && d.id == m.copy && d.revision != m.checked)
+            else {
+                return true;
+            };
+            m.checked = d.revision;
+            frontmatter::inspect(&d.text).lane_field(&m.key) == m.field
+        });
+    }
+    /// Follows a move made in the current draft of its note to its save.
+    pub(super) fn track_move(&mut self, mut m: BoardMove) {
+        if let Some(d) = self.docs.get(&m.path) {
+            m.copy = d.id;
+            m.revision = d.revision;
+            m.checked = d.revision;
+            m.field = frontmatter::inspect(&m.after).lane_field(&m.key);
+            // One save confirms at most one move of a field: a newer move of
+            // the same field in the same draft replaces any still waiting.
+            self.moves
+                .retain(|o| o.saved || o.copy != m.copy || o.key != m.key);
+            self.moves.push_back(m);
+        }
+    }
+    /// The most recent saved board move that can still be undone.
+    pub(super) fn last_move(&self) -> Option<&BoardMove> {
+        self.moves.iter().rev().find(|m| m.saved && !m.undo)
+    }
+    fn take_last_move(&mut self) -> Option<BoardMove> {
+        let i = self.moves.iter().rposition(|m| m.saved && !m.undo)?;
+        self.moves.remove(i)
+    }
+    /// Lets autosave run as if the last edit were long ago.
+    #[cfg(test)]
+    pub(super) fn backdate(&mut self, path: &str) {
+        if let Some(d) = self.docs.get_mut(path) {
+            d.last_edit = d
+                .last_edit
+                .checked_sub(Duration::from_secs(9))
+                .unwrap_or(d.last_edit);
+        }
+    }
+    /// Whether the draft of `path` still has unsaved or unwritten work.
+    #[cfg(test)]
+    pub(super) fn busy(&self, path: &str) -> bool {
+        self.docs
+            .get(path)
+            .is_some_and(|d| d.dirty || d.requested || d.has_pending())
+    }
+    #[cfg(test)]
+    pub(super) fn take_reports(&mut self) -> Vec<(String, bool)> {
+        std::mem::take(&mut self.reports)
+    }
+    #[cfg(test)]
+    pub(super) fn create_text(&self) -> Option<&str> {
+        self.create.as_ref().map(|c| c.text.as_str())
+    }
+}
+impl App {
+    /// Opens the New note dialog with prepared text. Nothing is written
+    /// until the user confirms the dialog.
+    pub(super) fn new_note_with_text(&mut self, name: &str, text: String) {
+        self.new_note(name);
+        if let Some(form) = &mut self.author.create {
+            form.text = text;
+        }
+    }
+    /// Applies a frontmatter edit to the note's draft as one undoable step, so
+    /// checkpoints, autosave and conflict checks work as for typing. With
+    /// `save_if_clean`, a draft that had no other unsaved edits is saved now,
+    /// and a draft with a known save problem is refused.
+    pub(super) fn edit_frontmatter(
+        &mut self,
+        path: &str,
+        save_if_clean: bool,
+        edit: impl FnOnce(&str) -> Result<String, &'static str>,
+    ) -> Result<EditOutcome, String> {
+        if self.author.store.is_none() {
+            return Err("This window is read-only.".into());
+        }
+        if let Some(reason) = self.author.blocked_reason(path) {
+            return Err(reason);
+        }
+        if !self.author.docs.contains_key(path) {
+            self.begin(path, Mode::Read);
+            if let Some(doc) = self.author.docs.get_mut(path) {
+                doc.focus = false;
+            }
+        }
+        let Some(doc) = self.author.docs.get_mut(path) else {
+            return Err(format!("Could not open {path}."));
+        };
+        if doc.editor.composing() {
+            return Err("Finish typing in the editor first.".into());
+        }
+        if save_if_clean && !doc.error.is_empty() {
+            return Err(format!("Resolve its save problem first. {}", doc.error));
+        }
+        let next = edit(&doc.text).map_err(str::to_owned)?;
+        let was_clean = !doc.dirty && doc.error.is_empty();
+        if !doc.editor.replace_text(&mut doc.text, next) {
+            return Ok(EditOutcome::Unchanged);
+        }
+        doc.changed();
+        doc.focus = false;
+        let outcome = if save_if_clean && was_clean {
+            doc.requested = true;
+            EditOutcome::Saving
+        } else {
+            EditOutcome::Draft
+        };
+        // A waiting move of a field this edit changed no longer applies.
+        self.author.supersede_moves();
+        Ok(outcome)
+    }
+    /// Reports and clears what ticking the desk produced.
+    pub(super) fn tick_author(&mut self, ctx: &Context) {
+        self.author
+            .tick(ctx, &mut self.feed, &self.root, &self.ws.tabs);
+        for (message, error) in std::mem::take(&mut self.author.reports) {
+            if error {
+                self.platform.warning(&message);
+            } else {
+                self.platform.notify(&message, false);
+            }
+        }
+    }
+    /// Reverts the last saved board move, only while the note still holds
+    /// exactly what that move saved.
+    pub(super) fn undo_board_move(&mut self) {
+        let Some(m) = self.author.take_last_move() else {
+            return;
+        };
+        let (before, after) = (m.before.clone(), m.after.clone());
+        let result = self.edit_frontmatter(&m.path, true, |src| {
+            if src == after {
+                Ok(before)
+            } else {
+                Err("The note changed after the move, so it was left as it is.")
+            }
+        });
+        match result {
+            Ok(outcome @ (EditOutcome::Saving | EditOutcome::Draft)) => {
+                self.platform.notify(
+                    &if outcome == EditOutcome::Saving {
+                        format!("Moving {} back…", m.title)
+                    } else {
+                        format!("Moved {} back in its unsaved draft.", m.title)
+                    },
+                    false,
+                );
+                self.author.track_move(BoardMove {
+                    before: m.after,
+                    after: m.before,
+                    undo: true,
+                    saved: false,
+                    ..m
+                });
+            }
+            Ok(EditOutcome::Unchanged) => self
+                .platform
+                .notify(&format!("{} is already back.", m.title), false),
+            Err(e) => self
+                .platform
+                .warning(&format!("Can't undo moving {}. {e}", m.title)),
+        }
+    }
+}
 impl App {
     pub(super) fn start_split(&mut self) {
         self.edit_current(true);
@@ -2450,5 +2787,78 @@ mod tests {
         });
         assert!(app.reader.find_open);
         assert_eq!(app.author.docs["Note.md"].text, "Edited draft completely\n");
+    }
+
+    #[test]
+    fn frontmatter_edit_uses_draft_undo_and_saves_original_line_endings() {
+        let (dir, store) = store();
+        let root = dir.0.join("space");
+        let path = "Card.md";
+        let raw = "\u{feff}---\r\n# keep\r\nstatus: todo\r\nlist:\r\n  - a\r\n---\r\nbody\r\n";
+        store.create(path, raw).unwrap();
+        let ctx = Context::default();
+        let mut app = App::new(root.clone(), &ctx);
+        app.author = Desk {
+            store: Some(store.clone()),
+            ..Default::default()
+        };
+        let set = |v: &'static str| {
+            move |src: &str| crate::ui::frontmatter::replace_scalar(src, "status", v)
+        };
+
+        // Complex YAML stays untouched and opens no dirty draft.
+        let err = app
+            .edit_frontmatter(path, false, |src| {
+                crate::ui::frontmatter::replace_scalar(src, "list", "x")
+            })
+            .unwrap_err();
+        assert!(err.contains("source"), "{err}");
+        assert!(!app.author.dirty(path));
+
+        // A property edit is one undoable draft step; disk is untouched.
+        assert_eq!(
+            app.edit_frontmatter(path, false, set("done")),
+            Ok(EditOutcome::Draft)
+        );
+        let edited = "---\n# keep\nstatus: done\nlist:\n  - a\n---\nbody\n";
+        let doc = app.author.docs.get_mut(path).unwrap();
+        assert_eq!(doc.text, edited);
+        assert!(doc.dirty && !doc.requested && !doc.focus);
+        assert_eq!(fs::read_to_string(root.join(path)).unwrap(), raw);
+        assert!(doc.editor.undo(&mut doc.text));
+        assert_eq!(doc.text, store.load(path).unwrap().text);
+        doc.changed();
+        assert!(!doc.dirty);
+
+        // From a clean draft, a save request goes through the normal write lane.
+        assert_eq!(
+            app.edit_frontmatter(path, true, set("done")),
+            Ok(EditOutcome::Saving)
+        );
+        let lane = WriteLane::new(WRITE_LANE_CAPACITY);
+        let doc = app.author.docs.get_mut(path).unwrap();
+        assert!(doc.requested);
+        doc.schedule(&ctx, &store, &lane, path);
+        finish(doc, &ctx);
+        assert!(!doc.dirty);
+        assert_eq!(
+            fs::read_to_string(root.join(path)).unwrap(),
+            raw.replace("status: todo", "status: done")
+        );
+
+        // Later edits on a draft with other unsaved changes are not saved at
+        // once; they wait for that draft's normal save.
+        doc.text.push_str("more\n");
+        doc.changed();
+        assert_eq!(
+            app.edit_frontmatter(path, true, set("later")),
+            Ok(EditOutcome::Draft)
+        );
+        assert!(!app.author.docs[path].requested);
+
+        // Read-only windows refuse without creating a draft.
+        app.author = Desk::default();
+        assert!(app.edit_frontmatter(path, false, set("x")).is_err());
+        assert!(app.author.draft_text(path).is_none());
     }
 }
