@@ -1,0 +1,14 @@
+{
+  "id": "viro.welcome",
+  "name": "Custom Welcome Widget",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Display a personal message on Home.",
+  "category": "Dashboard",
+  "permissions": [
+    "ui.dashboard",
+    "storage.private"
+  ],
+  "contributes": "welcome"
+}

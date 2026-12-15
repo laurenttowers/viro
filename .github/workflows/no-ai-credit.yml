@@ -1,0 +1,38 @@
+name: No AI credit
+
+# Viro's history credits only human contributors. This fails when a pushed or
+# proposed commit names Claude, Anthropic, Codex or OpenAI as author,
+# committer or co-author.
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  no-ai-credit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check commit authors and co-authors
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        run: |
+          if [ "$EVENT" = "pull_request" ]; then
+            range="$PR_BASE..$PR_HEAD"
+          elif [ -z "$BEFORE" ] || [ "$BEFORE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # New branch or rewritten history: check every commit not on main.
+            range="$AFTER"
+            if git rev-parse -q --verify origin/main >/dev/null; then range="origin/main..$AFTER"; fi
+          else
+            range="$BEFORE..$AFTER"
+          fi
+          sh .github/scripts/no-ai-credit.sh "$range"

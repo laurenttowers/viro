@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "active": 1,
+  "other": 0,
+  "ratio": 0.39,
+  "tabs": [
+    {"group":0,"page":{"view":"Note","path":"First.md","offset":58},"pin":true},
+    {"group":1,"page":{"view":"Note","path":"Second.md"},"back":[{"view":"Home"}]}
+  ],
+  "dashboard":{"title":"Research"},
+  "appearance":{"spacing":2},
+  "annotations":{"First.md":"do not reset"},
+  "layouts":{"Original":{"left":false}}
+}

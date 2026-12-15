@@ -1,0 +1,19 @@
+#!/bin/sh
+# Rejects commits that name an AI tool (Claude, Anthropic, Codex, OpenAI) as
+# author, committer or co-author. Turn it on once per clone with:
+#   git config core.hooksPath .githooks
+pattern='claude|anthropic|codex|openai'
+msg_file="$1"
+hits=$( {
+  git var GIT_AUTHOR_IDENT
+  git var GIT_COMMITTER_IDENT
+  grep -i '^co-authored-by:' "$msg_file"
+  grep -iE 'generated (with|by) .*(claude|codex)' "$msg_file"
+} 2>/dev/null | grep -iE "$pattern")
+if [ -n "$hits" ]; then
+  echo "commit-msg: this commit credits an AI tool, which Viro does not allow:" >&2
+  printf '%s\n' "$hits" | sed 's/^/    /' >&2
+  echo "Remove the Co-authored-by line or set your own git user.name and user.email." >&2
+  exit 1
+fi
+exit 0

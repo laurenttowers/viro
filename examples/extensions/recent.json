@@ -1,0 +1,14 @@
+{
+  "id": "viro.recent",
+  "name": "Recent Activity",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Resume recently opened notes from Home.",
+  "category": "Dashboard",
+  "permissions": [
+    "history.read",
+    "ui.dashboard"
+  ],
+  "contributes": "recent"
+}

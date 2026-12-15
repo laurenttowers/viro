@@ -1,0 +1,15 @@
+{
+  "id": "viro.words",
+  "name": "Word Count and Reading Time",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Show word count and estimated minutes in the note header.",
+  "category": "Reader",
+  "permissions": [
+    "active-note.read",
+    "ui.reader",
+    "storage.private"
+  ],
+  "contributes": "words"
+}

@@ -1,0 +1,174 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 392" width="1280" height="392" role="img" aria-labelledby="t">
+<title id="t">The ten built-in Viro themes: Viro Midnight, Graphite, Moonlight, Forest, Ember, Paper, Amethyst, Monochrome, OLED, High Contrast</title>
+<style>.s{font-family:Inter,"Segoe UI",system-ui,-apple-system,"Helvetica Neue",Arial,sans-serif}</style>
+<g transform="translate(28 20)">
+<rect width="232" height="168" rx="18" fill="#09090b" stroke="#222229" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#0e0e11" stroke="#222229"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#19191f" stroke="#222229"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#f4f4f5">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#8e8e9b" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#b69afa"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#b69afa" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#f4f4f5">Viro Midnight</text>
+<circle cx="208" cy="145" r="5" fill="#b69afa"/>
+<circle cx="192" cy="145" r="5" fill="#8e8e9b"/>
+<circle cx="176" cy="145" r="5" fill="#f4f4f5"/>
+</g>
+<g transform="translate(276 20)">
+<rect width="232" height="168" rx="18" fill="#171819" stroke="#40454a" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#1e2022" stroke="#40454a"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#a6b1b9" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#a6b1b9" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#a6b1b9" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#25282b" stroke="#40454a"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#f0f2f4">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#a6b1b9" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#a6b1b9" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#c8dcf5"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#c8dcf5" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#f0f2f4">Graphite</text>
+<circle cx="208" cy="145" r="5" fill="#c8dcf5"/>
+<circle cx="192" cy="145" r="5" fill="#a6b1b9"/>
+<circle cx="176" cy="145" r="5" fill="#f0f2f4"/>
+</g>
+<g transform="translate(524 20)">
+<rect width="232" height="168" rx="18" fill="#080f20" stroke="#304566" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#101a30" stroke="#304566"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#a2b5d2" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#a2b5d2" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#a2b5d2" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#182640" stroke="#304566"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#ebf6ff">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#a2b5d2" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#a2b5d2" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#83ddff"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#83ddff" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#ebf6ff">Moonlight</text>
+<circle cx="208" cy="145" r="5" fill="#83ddff"/>
+<circle cx="192" cy="145" r="5" fill="#a2b5d2"/>
+<circle cx="176" cy="145" r="5" fill="#ebf6ff"/>
+</g>
+<g transform="translate(772 20)">
+<rect width="232" height="168" rx="18" fill="#0c1512" stroke="#324e40" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#101e19" stroke="#324e40"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#a1b9a6" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#a1b9a6" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#a1b9a6" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#192b24" stroke="#324e40"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#eff9ed">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#a1b9a6" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#a1b9a6" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#a6deaa"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#a6deaa" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#eff9ed">Forest</text>
+<circle cx="208" cy="145" r="5" fill="#a6deaa"/>
+<circle cx="192" cy="145" r="5" fill="#a1b9a6"/>
+<circle cx="176" cy="145" r="5" fill="#eff9ed"/>
+</g>
+<g transform="translate(1020 20)">
+<rect width="232" height="168" rx="18" fill="#171313" stroke="#4d3931" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#201b19" stroke="#4d3931"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#c1a99d" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#c1a99d" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#c1a99d" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#2e2420" stroke="#4d3931"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#fff4e9">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#c1a99d" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#c1a99d" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#ffae75"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#ffae75" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#fff4e9">Ember</text>
+<circle cx="208" cy="145" r="5" fill="#ffae75"/>
+<circle cx="192" cy="145" r="5" fill="#c1a99d"/>
+<circle cx="176" cy="145" r="5" fill="#fff4e9"/>
+</g>
+<g transform="translate(28 208)">
+<rect width="232" height="168" rx="18" fill="#f7f6f2" stroke="#c9c8c5" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#ecebe7" stroke="#c9c8c5"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#65636a" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#65636a" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#65636a" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#fffefa" stroke="#c9c8c5"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#171619">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#65636a" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#65636a" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#6346b4"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#6346b4" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#171619">Paper</text>
+<circle cx="208" cy="145" r="5" fill="#6346b4"/>
+<circle cx="192" cy="145" r="5" fill="#65636a"/>
+<circle cx="176" cy="145" r="5" fill="#171619"/>
+</g>
+<g transform="translate(276 208)">
+<rect width="232" height="168" rx="18" fill="#130d1d" stroke="#47365e" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#1c142b" stroke="#47365e"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#b7a5cb" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#b7a5cb" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#b7a5cb" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#291e3a" stroke="#47365e"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#f7eefe">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#b7a5cb" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#b7a5cb" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#d6a6ff"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#d6a6ff" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#f7eefe">Amethyst</text>
+<circle cx="208" cy="145" r="5" fill="#d6a6ff"/>
+<circle cx="192" cy="145" r="5" fill="#b7a5cb"/>
+<circle cx="176" cy="145" r="5" fill="#f7eefe"/>
+</g>
+<g transform="translate(524 208)">
+<rect width="232" height="168" rx="18" fill="#111111" stroke="#424242" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#181818" stroke="#424242"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#bababa" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#bababa" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#bababa" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#222222" stroke="#424242"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#fdfdfd">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#bababa" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#bababa" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#ffffff"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#ffffff" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#fdfdfd">Monochrome</text>
+<circle cx="208" cy="145" r="5" fill="#ffffff"/>
+<circle cx="192" cy="145" r="5" fill="#bababa"/>
+<circle cx="176" cy="145" r="5" fill="#fdfdfd"/>
+</g>
+<g transform="translate(772 208)">
+<rect width="232" height="168" rx="18" fill="#000000" stroke="#27272b" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#000000" stroke="#27272b"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#aaaaaf" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#aaaaaf" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#aaaaaf" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#090909" stroke="#27272b"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#f5f5f5">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#aaaaaf" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#aaaaaf" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#c4a5ff"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#c4a5ff" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#f5f5f5">OLED</text>
+<circle cx="208" cy="145" r="5" fill="#c4a5ff"/>
+<circle cx="192" cy="145" r="5" fill="#aaaaaf"/>
+<circle cx="176" cy="145" r="5" fill="#f5f5f5"/>
+</g>
+<g transform="translate(1020 208)">
+<rect width="232" height="168" rx="18" fill="#000000" stroke="#ffffff" stroke-width="2"/>
+<rect x="12" y="12" width="52" height="112" rx="10" fill="#000000" stroke="#ffffff"/>
+<rect x="20" y="24" width="36" height="6" rx="3" fill="#ffffff" fill-opacity="0.7"/>
+<rect x="20" y="40" width="28" height="6" rx="3" fill="#ffffff" fill-opacity="0.7"/>
+<rect x="20" y="56" width="20" height="6" rx="3" fill="#ffffff" fill-opacity="0.7"/>
+<rect x="74" y="12" width="146" height="112" rx="10" fill="#000000" stroke="#ffffff"/>
+<text class="s" x="88" y="52" font-size="30" font-weight="700" fill="#ffffff">Aa</text>
+<rect x="88" y="66" width="102" height="6" rx="3" fill="#ffffff" fill-opacity="0.8"/>
+<rect x="88" y="80" width="72" height="6" rx="3" fill="#ffffff" fill-opacity="0.5"/>
+<circle cx="202" cy="38" r="9" fill="#ffed40"/>
+<rect x="88" y="94" width="56" height="12" rx="6" fill="#ffed40" fill-opacity="0.9"/>
+<text class="s" x="16" y="151" font-size="17" font-weight="600" fill="#ffffff">High Contrast</text>
+<circle cx="208" cy="145" r="5" fill="#ffed40"/>
+<circle cx="192" cy="145" r="5" fill="#ffffff"/>
+<circle cx="176" cy="145" r="5" fill="#ffffff"/>
+</g>
+</svg>

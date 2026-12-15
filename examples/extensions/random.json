@@ -1,0 +1,14 @@
+{
+  "id": "viro.random",
+  "name": "Random Note",
+  "version": "1.0.0",
+  "author": "Viro",
+  "api_version": 1,
+  "description": "Open a randomly selected Markdown note.",
+  "category": "Discovery",
+  "permissions": [
+    "notes.pick",
+    "ui.command"
+  ],
+  "contributes": "random"
+}

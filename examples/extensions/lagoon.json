@@ -1,0 +1,56 @@
+{
+  "api_version": 2,
+  "id": "studio.lagoon",
+  "version": "1.0.0",
+  "author": "Studio",
+  "name": "Lagoon",
+  "category": "Appearance",
+  "description": "A sea-green palette, compact navigation symbols and a link counter.",
+  "permissions": [
+    "ui.theme",
+    "ui.icons",
+    "statistics.read",
+    "ui.dashboard",
+    "storage.private"
+  ],
+  "contributes": [
+    {
+      "id": "connections",
+      "label": "Links",
+      "slot": "dashboard",
+      "data": "links"
+    }
+  ],
+  "theme": {
+    "schema_version": 1,
+    "name": "Lagoon",
+    "author": "Studio",
+    "colors": {
+      "background": "#081516",
+      "sidebar": "#0F2123",
+      "surface": "#152C2F",
+      "text": "#E5F6F5",
+      "muted": "#AAC9C8",
+      "accent": "#54DCC3",
+      "border": "#294549"
+    },
+    "layout": {
+      "corner_radius": 9,
+      "density": "compact"
+    }
+  },
+  "icons": [
+    "book",
+    "search",
+    "folder",
+    "pin",
+    "clock",
+    "tag",
+    "graph",
+    "database",
+    "layers",
+    "activity",
+    "check",
+    "code"
+  ]
+}

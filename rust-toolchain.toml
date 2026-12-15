@@ -1,0 +1,6 @@
+# Release builds use exactly this toolchain and target, so a tag can be rebuilt from source.
+[toolchain]
+channel = "1.100.0"
+components = ["clippy", "rustfmt"]
+targets = ["x86_64-pc-windows-msvc"]
+profile = "minimal"
