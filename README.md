@@ -56,12 +56,10 @@ cargo build --release --locked
 .\target\release\viro.exe --check                  # print index counts, no UI
 ```
 
-| Flag | What it does |
-| --- | --- |
-| <code>--vault&nbsp;PATH</code> | Open this folder. Without it, Viro opens the startup vault from **Settings → Vault**, else the most recently opened vault, else the working directory. |
-| <code>--profile&nbsp;NAME</code> | Use a separate named workspace for this vault (1–40 letters, digits, `-` or `_`). |
-| `--safe-mode` | Disable all local extension providers and Luau plugins for this session. |
-| `--check` | Index the vault and print note, link, attachment and unresolved counts without opening the UI or saving workspace data. |
+- `--vault PATH` opens this folder. Without it, Viro opens the startup vault from **Settings → Vault**, else the most recently opened vault, else the working directory.
+- `--profile NAME` uses a separate named workspace for this vault (1–40 letters, digits, `-` or `_`).
+- `--safe-mode` disables all local extension providers and Luau plugins for this session.
+- `--check` indexes the vault and prints note, link, attachment and unresolved counts without opening the UI or saving workspace data.
 
 ## 📝 A quick tour
 
