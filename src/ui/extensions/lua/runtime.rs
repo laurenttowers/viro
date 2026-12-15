@@ -30,6 +30,22 @@ pub(super) struct Snapshot {
     pub active: Option<usize>,
 }
 const HOST_CALL_LIMIT: u32 = 256;
+const CALL_BUDGET: Duration = Duration::from_millis(15);
+
+#[cfg(not(test))]
+fn call_budget() -> Duration {
+    CALL_BUDGET
+}
+// Tests that only check plugin behaviour run on busy CI runners in debug builds, where 15 ms
+// of wall-clock time is not enough. They raise the budget for one call; budget tests keep it.
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CALL_BUDGET: Cell<Duration> = const { Cell::new(CALL_BUDGET) };
+}
+#[cfg(test)]
+fn call_budget() -> Duration {
+    TEST_CALL_BUDGET.with(Cell::get)
+}
 
 fn check_deadline(deadline: &Cell<Instant>) -> mlua::Result<()> {
     if Instant::now() >= deadline.get() {
@@ -432,7 +448,7 @@ impl Vm {
             self.host.try_borrow_mut().map_err(E::external)?.calls = 0;
         }
         let now = Instant::now();
-        let limit = now + Duration::from_millis(15);
+        let limit = now + call_budget();
         let effective = self.frame.get().map_or(limit, |end| end.min(limit));
         self.deadline.set(effective);
         if Instant::now() >= effective {
