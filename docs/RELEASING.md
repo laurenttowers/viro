@@ -101,7 +101,9 @@ The first opted-in inference materializes 20,944,382 bytes under `%LOCALAPPDATA%
 
 ## Windows setup builds from main
 
-The [Windows setup workflow](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml) runs on each push to main and on manual dispatch. Each successful run uploads the unsigned V6 setup wizard and SHA256SUMS.txt under a commit-specific artifact name. The workflow has read-only repository permissions. It leaves the published preview, download website and signed updater channel unchanged.
+The [Windows setup workflow](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml) runs on every push to main and on manual dispatch. The read-only build job uploads the unsigned V6 setup wizard and SHA256SUMS.txt as a commit-specific artifact. Only main in the upstream repository may publish. A separate Ubuntu runner verifies the checksum, stages the executable on GitHub, checks the server digest and replaces the rolling release asset. Publishing is serialized and superseded commits are skipped. To retry after a failure, rerun the workflow on current main.
+
+Both website buttons use [the stable download URL](https://github.com/laurenttowers/viro/releases/download/0.0.0-main/Viro-Setup-x64.exe). The [rolling release](https://github.com/laurenttowers/viro/releases/tag/0.0.0-main) identifies the actual source commit and checksum. Its tag anchors the URL and does not move with the source. Use the commit linked in the notes to reproduce the build. Keep the release marker in the notes. A prerelease version keeps these builds out of the in-app stable updater. Once a signed release takes Latest, future wizard builds use GitHub prerelease status to preserve that channel.
 
 To build the same installer from the repository root on Windows 11 x64, use PowerShell 7 and the normal Rust and Windows SDK prerequisites.
 

@@ -10,7 +10,9 @@ Read, write, or do both side by side. Search your notes, follow backlinks, or se
 
 ## Windows setup
 
-Every push to `main` rebuilds the [Windows setup wizard](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml). Open a successful run and download its **Viro-Setup-x64** artifact. Extract the ZIP and run `Viro-Setup-x64.exe`. These unsigned builds include the desktop app, MCP helper and CPU runtime. Windows may show an unknown publisher warning. The [published preview](https://github.com/laurenttowers/viro/releases) is updated separately.
+[Download Viro for Windows 11 x64](https://github.com/laurenttowers/viro/releases/download/0.0.0-main/Viro-Setup-x64.exe) · [Build details and SHA-256](https://github.com/laurenttowers/viro/releases/tag/0.0.0-main)
+
+The [setup workflow](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml) rebuilds the wizard on every push to `main`. The installer includes the desktop app, MCP helper and CPU runtime. It is unsigned, so Windows may show an unknown publisher warning.
 
 [Local semantic search](docs/RETRIEVAL.md) is optional. Skip setup to keep using keyword search offline, or choose individual spaces in Settings → Search.
 
