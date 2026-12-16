@@ -23,7 +23,7 @@ The driver copies the release executables, tokenizer and weights into a new temp
 4. After editing one note, the desktop watcher replaces the snapshot. MCP finds the new identifier and reuses the exact desktop snapshot.
 5. A long new note forces a cold MCP indexing pass. A second edit during that pass invalidates the request. The server withholds its outdated result. The desktop waits for the competing writer, picks up the edit and publishes a snapshot containing the new passage digest. The next MCP request reads it without another write.
 
-The desktop indexing worker retries a contended vault lock every 150 ms while checking cancellation and permission. Foreground requests use nonblocking acquisition and can fall back to keywords. This test uses the XS v2 cache key format. Update its digest check with any incompatible cache migration.
+The desktop indexing worker retries a contended vault lock every 150 ms while checking cancellation and permission. Foreground requests use nonblocking acquisition and can fall back to keywords. This test uses the XS v3 cache key format. Update its digest check with any incompatible cache migration.
 
 ## Observations on 2026-12-16
 

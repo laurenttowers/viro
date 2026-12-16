@@ -62,11 +62,11 @@ const XS: ModelProfile = ModelProfile {
     quantization: "int8",
     pooling: "cls",
     normalization: "l2",
-    version: 2,
+    version: 3,
 };
 
 impl ModelProfile {
-    // Preserve the existing XS v2 compatibility digest. Bump version if the
+    // XS v3 uses tokenizers 1.x. Bump the version if the
     // tokenization, prefixes, dimensions or special token IDs change.
     fn cache_seed(&self) -> Sha256 {
         Sha256::new()
@@ -401,11 +401,7 @@ impl Engine {
     fn load() -> R<Self> {
         let stamp = stamps()?;
         let [tok, model] = package(&model()?)?;
-        let mut tokenizer = Tokenizer::from_bytes(tok).map_err(err)?;
-        tokenizer
-            .with_truncation(None)
-            .map_err(err)?
-            .with_padding(None);
+        let tokenizer = tokenizers::from_bytes(tok).map_err(err)?;
         let (dll, _guard) = runtime::locate()?;
         let env = ort::init_from(dll).map_err(err)?.build().map_err(err)?;
         let session = Session::builder(&env)
@@ -424,18 +420,22 @@ impl Engine {
         if text.trim().is_empty() || text.len() > 4 * 1024 * 1024 || text.contains('\0') {
             return Err("Invalid embedding input".into());
         }
-        let ids = self.tokenizer.encode(text, false).map_err(err)?;
-        let prefix = self
-            .tokenizer
-            .encode(
-                if query {
-                    XS.query_prefix
-                } else {
-                    XS.document_prefix
-                },
-                false,
-            )
-            .map_err(err)?;
+        let options = tokenizers::EncodeOptions::no_specials()
+            .without_padding()
+            .without_truncation();
+        let encode = |text: &str| -> R<Vec<u32>> {
+            let encoded = self.tokenizer.encode(text, &options).wait().map_err(err)?;
+            let [only] = encoded.as_slice() else {
+                return Err("Unexpected tokenizer batch".into());
+            };
+            Ok(only.ids().to_vec())
+        };
+        let ids = encode(text)?;
+        let prefix = encode(if query {
+            XS.query_prefix
+        } else {
+            XS.document_prefix
+        })?;
         let width = XS
             .limit
             .checked_sub(2 + prefix.len())
@@ -449,13 +449,7 @@ impl Engine {
             }
             let end = (start + width).min(ids.len());
             let mut input = vec![XS.cls];
-            input.extend(
-                prefix
-                    .get_ids()
-                    .iter()
-                    .chain(&ids.get_ids()[start..end])
-                    .map(|&v| v as i64),
-            );
+            input.extend(prefix.iter().chain(&ids[start..end]).map(|&v| v as i64));
             input.push(XS.sep);
             let n = input.len();
             let tensor = |v: Vec<i64>| Tensor::from_array(([1, n], v)).map_err(err);
@@ -652,7 +646,7 @@ mod tests {
     fn xs_compatibility() {
         let original = Sha256::new()
             .chain_update(XS.revision)
-            .chain_update("xs-int8-cls-l2-512-overlap32-v2");
+            .chain_update("xs-int8-cls-l2-512-overlap32-v3");
         assert_eq!(XS.cache_seed().finalize(), original.finalize());
     }
     #[test]

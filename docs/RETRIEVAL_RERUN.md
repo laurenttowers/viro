@@ -1,6 +1,6 @@
 # Retrieval rerun · 16 December 2026
 
-Compared two Windows x64 release builds on the same Intel Core i7-1265U laptop with 31.4 GiB RAM. Each launched standalone MCP over stdio against a temporary vault. Both used the existing pinned XS INT8 model. The baseline used Windows ONNX Runtime 1.17 and the package embedded 1.32.0. This comparison measures both changes together.
+These measurements predate the tokenizers 1.0 migration and v3 cache keys. We compared two Windows x64 release builds on the same Intel Core i7-1265U laptop with 31.4 GiB RAM. Each launched standalone MCP over stdio against a temporary vault. Both used the existing pinned XS INT8 model. The baseline used Windows ONNX Runtime 1.17 and the package embedded 1.32.0. This comparison measures both changes together.
 
 ## Reproduce
 

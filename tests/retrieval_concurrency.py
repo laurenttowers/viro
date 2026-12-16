@@ -165,7 +165,7 @@ def run(base, binaries, bundled):
         print("MCP withheld response after overlapping edit", flush=True)
         # Wait until both the server and the desktop have published. The desktop
         # snapshot must contain the input hash of the edited passage.
-        seed = b"xs-int8-cls-l2-512-overlap32-v2"
+        seed = b"xs-int8-cls-l2-512-overlap32-v3"
         digest = hashlib.sha256((state / "selected").read_bytes() + seed +
                                 b"Placement\nFurniture\n## Furniture\nChoose a cover with ReplaceSeatCover.\n").digest()
         wait_for(ui, lambda: free(lock) and digest in snapshot.read_bytes(),

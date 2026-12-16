@@ -299,7 +299,7 @@ impl State {
         ui.label("Snowflake Arctic Embed XS · INT8 finds passages that use different words for the same idea. Your notes stay on this device.");
         ui.weak(format!("Shared model · {mb:.2} MB on disk · {}. Choose spaces separately in Settings → Search. Each indexed space uses background CPU and about 1.5 KB per vector plus metadata.",
             if self.status.verified {"already installed".to_owned()} else {format!("{mb:.2} MB download")}));
-        if model::RUNTIME_BYTES > 0 {
+        if model::RUNTIME_BYTES != 0 {
             ui.weak(format!(
                 "Bundled CPU runtime · {:.2} MB additional disk on first use · no runtime download.",
                 model::RUNTIME_BYTES as f64 / 1_000_000.

@@ -77,7 +77,26 @@ jobs:
           # Expiring-waiver policy: every temporary waiver must list an explicit
           # RUSTSEC ID, ISO-8601 expiry date (YYYY-MM-DD), and justification.
           # Expired waivers fail CI immediately so exceptions never go permanent.
+          # tk-encode uses FastPtrHash<NoHash, u64>. Review the dependency
+          # chain again before carrying this maintenance exception forward.
+          python3 - <<'PY'
+          import tomllib
+          with open("Cargo.lock", "rb") as f:
+              packages = tomllib.load(f)["package"]
+          for name, version, parent in [
+              ("fxhash", "0.2.1", "ptr_hash"),
+              ("ptr_hash", "2.1.5", "tk-encode"),
+              ("tk-encode", "0.1.0", None),
+          ]:
+              if [p["version"] for p in packages if p["name"] == name] != [version]:
+                  raise SystemExit("Review or remove RUSTSEC-2025-0057 exception after dependency change")
+              if parent:
+                  users = {p["name"] for p in packages if any(d.split()[0] == name for d in p.get("dependencies", []))}
+                  if users != {parent}:
+                      raise SystemExit("Review new consumers of " + name)
+          PY
           WAIVERS_JSON='[
+            {"id": "RUSTSEC-2025-0057", "expires": "2027-03-15", "reason": "fxhash is unmaintained. Only ptr_hash pulls it in, and tk-encode explicitly uses NoHash. Remove when upstream drops fxhash."},
             {"id": "RUSTSEC-2026-0192", "expires": "2027-03-15", "reason": "ttf-parser is unmaintained, no fix available. Pulled in by eframe/epaint font rendering (ab_glyph); goes away when eframe moves off it."},
             {"id": "RUSTSEC-2026-0370", "expires": "2027-03-15", "reason": "zvariant is unmaintained, no fix available. Linux-only accesskit_unix dependency, not compiled into the Windows build."},
             {"id": "RUSTSEC-2026-0371", "expires": "2027-03-15", "reason": "zbus_names is unmaintained, no fix available. Linux-only accesskit_unix dependency, not compiled into the Windows build."},
