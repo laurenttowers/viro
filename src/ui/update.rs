@@ -1,7 +1,7 @@
 //! Self-update from the GitHub Releases of laurenttowers/viro.
 //!
 //! Checks are off until the user turns them on; then a check reads the latest
-//! release once a day (or on request). Installing downloads `SHA256SUMS.txt`
+//! release on a schedule or on request. Installing downloads `SHA256SUMS.txt`
 //! and its Ed25519 signature `SHA256SUMS.txt.sig`, verifies the signature
 //! against the key built into this binary (which also binds the release
 //! version), then downloads `viro.exe` (and `viro-mcp.exe` when one sits
@@ -26,6 +26,7 @@ use std::{
 };
 use url::Url;
 
+const MAIN_KEY: &str = "bbdc3468e7c2541df50a136b5184b635309110d5d3efa0aea4717bb9cc0b84c6";
 const REPO: &str = "laurenttowers/viro";
 const DAY: u64 = 24 * 60 * 60;
 /// Retry a failed automatic check after an hour rather than a day.
@@ -48,6 +49,8 @@ pub(crate) static RESTART: Mutex<Option<(PathBuf, Vec<OsString>)>> = Mutex::new(
 struct Settings {
     /// Off until the user agrees: Viro makes no network request on its own.
     auto: bool,
+    // Legacy users consented to checks only.
+    background: Option<bool>,
     /// Whether the user has answered the first-run question.
     asked: bool,
     checked: u64,
@@ -162,7 +165,11 @@ fn now() -> u64 {
         .as_secs()
 }
 fn current() -> Version {
-    Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver")
+    let mut v = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version is semver");
+    if let Some(build) = option_env!("VIRO_MAIN_BUILD") {
+        v.build = semver::BuildMetadata::new(build).expect("invalid CI build number");
+    }
+    v
 }
 /// A Cargo build under `target/` is updated with git and cargo, not replaced.
 fn cargo_build() -> bool {
@@ -196,6 +203,26 @@ fn update_settings_at(path: &Path, edit: impl FnOnce(&mut Settings)) -> std::io:
     cache::replace(&path, |w| w.write_all(&bytes))?;
     Ok(current)
 }
+impl Settings {
+    fn interval(&self) -> u64 {
+        if self.background == Some(true) {
+            RETRY
+        } else {
+            DAY
+        }
+    }
+    fn permits(&self, version: &Version) -> bool {
+        self.asked
+            && self.auto
+            && self.background == Some(true)
+            && self.skip.as_deref() != Some(&version.to_string())
+    }
+}
+fn still_allowed(version: &Version) -> bool {
+    cache::updates()
+        .and_then(|p| read_settings(&p).ok())
+        .is_some_and(|s| s.permits(version))
+}
 /// Re-reads durable update consent before starting an automatic check.
 /// Fails closed on any read or parse error so an opt-out is never bypassed.
 fn should_auto_check_at(path: &Path, now: u64, in_memory: &mut Settings) -> bool {
@@ -203,7 +230,9 @@ fn should_auto_check_at(path: &Path, now: u64, in_memory: &mut Settings) -> bool
         return false;
     };
     *in_memory = stored;
-    in_memory.auto && in_memory.asked && now.saturating_sub(in_memory.checked) >= DAY
+    in_memory.auto
+        && in_memory.asked
+        && now.saturating_sub(in_memory.checked) >= in_memory.interval()
 }
 impl Updater {
     pub fn start(ctx: &Context) -> Self {
@@ -253,8 +282,7 @@ impl Updater {
         }
         self.relaunch = args;
     }
-    /// Starts an automatic check when one is due: daily after a success,
-    /// hourly after a failure. Long sessions get checked too.
+    /// Schedule the next check without polling while idle.
     fn check_if_due(&mut self, ctx: &Context) {
         let now = now();
         if self.settings.auto
@@ -262,9 +290,17 @@ impl Updater {
             && !cargo_build()
             && !self.busy()
             && self.job.is_none()
-            && now.saturating_sub(self.settings.checked) >= DAY
-            && now.saturating_sub(self.attempted) >= RETRY
+            && !matches!(self.state, State::Ready(..))
         {
+            let due = self
+                .settings
+                .checked
+                .saturating_add(self.settings.interval())
+                .max(self.attempted.saturating_add(RETRY));
+            if now < due {
+                ctx.request_repaint_after(Duration::from_secs((due - now).min(DAY)));
+                return;
+            }
             self.attempted = now;
             let Some(path) = cache::updates() else {
                 return;
@@ -318,7 +354,7 @@ impl Updater {
             Reply::Checked(latest(cancel).map_err(|e| e.to_string()))
         });
     }
-    fn install(&mut self, ctx: &Context) {
+    fn install(&mut self, ctx: &Context, automatic: bool) {
         let State::Available(release) = std::mem::take(&mut self.state) else {
             return;
         };
@@ -326,11 +362,11 @@ impl Updater {
         let cancel = Arc::<Cancel>::default();
         self.state = State::Installing(version.clone(), cancel.clone());
         self.shown = true;
-        self.restart_when_ready = true;
+        self.restart_when_ready = !automatic;
         self.spawn(ctx, cancel, move |cancel| {
             Reply::Installed(
                 version,
-                install(&release, cancel).map_err(|e| e.to_string()),
+                install(&release, cancel, automatic).map_err(|e| e.to_string()),
             )
         });
     }
@@ -350,7 +386,12 @@ impl Updater {
                 self.update_settings(|s| s.checked = s.checked.max(checked_at));
                 let skipped = self.settings.skip.as_deref() == Some(&release.version.to_string());
                 self.shown = !cargo_build() && (self.manual || !skipped);
+                let background =
+                    !self.manual && !cargo_build() && !skipped && still_allowed(&release.version);
                 self.state = State::Available(release);
+                if background {
+                    self.install(ctx, true);
+                }
             }
             Reply::Checked(Ok(None)) => {
                 let checked_at = now();
@@ -362,6 +403,7 @@ impl Updater {
                 self.state = State::Failed(e)
             }
             Reply::Installed(v, Ok(exe)) => {
+                self.shown = true;
                 if std::mem::take(&mut self.restart_when_ready) {
                     self.close_again = false;
                     self.restart(ctx, &exe);
@@ -381,11 +423,12 @@ impl Updater {
         // Closing goes through `close_requested`, so the workspace is saved first.
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
-    fn answer(&mut self, ctx: &Context, auto: bool) {
+    fn answer(&mut self, ctx: &Context, auto: bool, background: bool) {
         self.prompt = false;
         self.update_settings(|s| {
             s.asked = true;
             s.auto = auto;
+            s.background = Some(auto && background);
         });
         self.check_if_due(ctx);
     }
@@ -394,21 +437,26 @@ impl Updater {
     pub fn bar(&mut self, ctx: &Context) {
         self.poll(ctx);
         self.check_if_due(ctx);
-        if self.prompt && !self.settings.asked {
+        if self.prompt
+            && (!self.settings.asked || (self.settings.auto && self.settings.background.is_none()))
+        {
             TopBottomPanel::bottom("self-update")
                 .frame(bottom_bar_frame())
                 .show(ctx, |ui| {
                     bottom_bar_fill(ui);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("Check for Viro updates once a day?");
+                        ui.label("Install signed Viro updates automatically?");
                         ui.weak(format!(
-                            "Viro asks GitHub for the latest release of {REPO}. No space data is sent."
+                            "Hourly checks on GitHub for {REPO}. Updates take effect next launch. No notes are sent."
                         ));
                         if ui_button(ui, "Turn on", ButtonVariant::Primary).clicked() {
-                            self.answer(ctx, true);
+                            self.answer(ctx, true, true);
                         }
-                        if ui_button(ui, "Not now", ButtonVariant::Ghost).clicked() {
-                            self.answer(ctx, false);
+                        if ui_button(ui, "Check only", ButtonVariant::Secondary).clicked() {
+                            self.answer(ctx, true, false);
+                        }
+                        if ui_button(ui, "Off", ButtonVariant::Ghost).clicked() {
+                            self.answer(ctx, false, false);
                         }
                     });
                 });
@@ -429,9 +477,9 @@ impl Updater {
                     State::Available(r) => {
                         let v = r.version.to_string();
                         ui.colored_label(tokens().accent, format!("Viro {v} is available."));
-                        ui.label(format!("You have {}.", env!("CARGO_PKG_VERSION")));
+                        ui.label(format!("You have {}.", current()));
                         if ui_button(ui, "Update and restart", ButtonVariant::Primary).clicked() {
-                            self.install(ctx);
+                            self.install(ctx, false);
                         }
                         if ui_button(ui, "Skip this version", ButtonVariant::Ghost).clicked() {
                             let skip = v;
@@ -497,33 +545,57 @@ impl Updater {
                     &mut false,
                     |ui| {
                         if ui_toggle(ui, &mut self.settings.auto, "")
-            .on_hover_text(format!(
-                "Once a day, Viro asks GitHub for the latest release of {REPO}. No space data is sent."
-            ))
-            .changed()
-        {
-            let auto = self.settings.auto;
-            self.prompt = false;
-            self.update_settings(|s| {
-                s.asked = true;
-                s.auto = auto;
-            });
-            self.check_if_due(&ctx);
-        }
+                            .on_hover_text(format!(
+                                "Viro checks GitHub for {REPO} daily, or hourly with automatic installation. No notes are sent."
+                            ))
+                            .changed()
+                        {
+                            let auto = self.settings.auto;
+                            self.prompt = false;
+                            self.update_settings(|s| {
+                                s.asked = true;
+                                s.auto = auto;
+                                if !auto || s.background.is_none() {
+                                    s.background = Some(false);
+                                }
+                            });
+                            self.check_if_due(&ctx);
+                        }
                     },
                 );
                 let cargo = cargo_build();
+                if !cargo && self.settings.auto {
+                    let mut enabled = self.settings.background == Some(true);
+                    ui_setting_row(
+                        ui,
+                        "Install signed updates automatically",
+                        "Hourly while Viro is open. Changes apply on your next launch.",
+                        false,
+                        &mut false,
+                        |ui| {
+                            if ui_toggle(ui, &mut enabled, "").changed() {
+                                self.update_settings(|s| {
+                                    s.background = Some(enabled && s.auto);
+                                    if enabled {
+                                        s.checked = 0;
+                                    }
+                                });
+                                self.check_if_due(&ctx);
+                            }
+                        },
+                    );
+                }
                 ui.horizontal_wrapped(|ui| {
                     match &self.state {
                         State::Idle => {
-                            ui.label(format!("Viro {}", env!("CARGO_PKG_VERSION")));
+                            ui.label(format!("Viro {}", current()));
                         }
                         State::Checking => {
                             ui.spinner();
                             ui.label("Checking for updates…");
                         }
                         State::Current => {
-                            ui.label(format!("Viro {} is up to date.", env!("CARGO_PKG_VERSION")));
+                            ui.label(format!("Viro {} is up to date.", current()));
                         }
                         State::Available(r) => {
                             ui.colored_label(
@@ -551,7 +623,7 @@ impl Updater {
                                 if ui_button(ui, "Update and restart", ButtonVariant::Primary)
                                     .clicked()
                                 {
-                                    self.install(&ctx);
+                                    self.install(&ctx, false);
                                 }
                             }
                             State::Ready(_, exe) => {
@@ -665,7 +737,7 @@ fn newer(raw: &[u8], have: &Version) -> Res<Option<Release>> {
     let version = Version::parse(latest.tag_name.trim_start_matches('v'))?;
     // Reject prerelease SemVer versions on the stable channel even if the
     // GitHub `prerelease` JSON flag was mistakenly set to false.
-    if !version.pre.is_empty() {
+    if !version.pre.is_empty() || !version.build.is_empty() {
         return Ok(None);
     }
     Ok((version > *have).then_some(Release {
@@ -673,6 +745,50 @@ fn newer(raw: &[u8], have: &Version) -> Res<Option<Release>> {
         assets: latest.assets,
     }))
 }
+fn main_release(raw: &[u8], have: &Version) -> Res<Option<Release>> {
+    #[derive(Deserialize)]
+    struct Channel {
+        body: String,
+        assets: Vec<Asset>,
+    }
+    let channel: Channel = serde_json::from_slice(raw)?;
+    let Some(version) = channel
+        .body
+        .lines()
+        .find_map(|line| line.strip_prefix("<!-- viro-update:")?.strip_suffix(" -->"))
+    else {
+        return Ok(None);
+    };
+    let v = Version::parse(version)?;
+    if !v.pre.is_empty()
+        || v.build.as_str().split('.').count() != 2
+        || !v
+            .build
+            .as_str()
+            .split('.')
+            .all(|x| x.parse::<u64>().is_ok())
+    {
+        return Err("Invalid main update version".into());
+    }
+    if v <= *have {
+        return Ok(None);
+    }
+    let prefix = format!("main-{}-", version.replace('+', "-"));
+    let mut assets = Vec::new();
+    for name in [MAIN, MCP, SUMS, SIG] {
+        let expected = format!("{prefix}{name}");
+        let mut asset = channel
+            .assets
+            .iter()
+            .find(|a| a.name == expected)
+            .ok_or("Incomplete main update")?
+            .clone();
+        asset.name = name.to_owned();
+        assets.push(asset);
+    }
+    Ok(Some(Release { version: v, assets }))
+}
+
 fn latest(cancel: &Cancel) -> Res<Option<Release>> {
     let raw = get(
         &agent(),
@@ -680,7 +796,20 @@ fn latest(cancel: &Cancel) -> Res<Option<Release>> {
         &format!("https://api.github.com/repos/{REPO}/releases/latest"),
         TEXT_LIMIT,
     )?;
-    newer(&raw, &current())
+    let have = current();
+    let stable = newer(&raw, &have)?;
+    let channel = get(
+        &agent(),
+        cancel,
+        &format!("https://api.github.com/repos/{REPO}/releases/tags/0.0.0-main"),
+        TEXT_LIMIT,
+    )
+    .and_then(|data| main_release(&data, &have));
+    match (stable, channel) {
+        (Some(stable), Ok(Some(main))) if main.version > stable.version => Ok(Some(main)),
+        (Some(stable), _) => Ok(Some(stable)),
+        (None, result) => result,
+    }
 }
 fn sums(raw: &str) -> HashMap<String, String> {
     raw.lines()
@@ -1067,13 +1196,26 @@ impl InstallLock {
         Ok(Self { _file: file })
     }
 }
-fn install(release: &Release, cancel: &Cancel) -> Res<PathBuf> {
+fn install(release: &Release, cancel: &Cancel, automatic: bool) -> Res<PathBuf> {
     install_with(
         release,
         cancel,
         &std::env::current_exe()?,
-        RELEASE_KEY,
-        |url, limit| get(&agent(), cancel, url, limit),
+        if release.version.build.is_empty() {
+            RELEASE_KEY
+        } else {
+            MAIN_KEY
+        },
+        |url, limit| {
+            if automatic && !still_allowed(&release.version) {
+                return Err("Background installation disabled".into());
+            }
+            let bytes = get(&agent(), cancel, url, limit)?;
+            if automatic && !still_allowed(&release.version) {
+                return Err("Background installation disabled".into());
+            }
+            Ok(bytes)
+        },
     )
 }
 fn install_with(
@@ -1189,6 +1331,84 @@ fn only_newer_stable_releases_are_offered() {
 }
 
 #[test]
+fn main_updates_are_complete_and_ordered_numerically() {
+    let have = Version::parse("0.1.1+9.1").unwrap();
+    let assets = [MAIN, MCP, SUMS, SIG].map(|name|serde_json::json!({
+        "name":format!("main-0.1.1-10.1-{name}"),"browser_download_url":"https://github.com/","size":1
+    }));
+    let channel = |version: &str, n: usize| {
+        serde_json::to_vec(&serde_json::json!({
+            "body": format!("<!-- viro-update:{version} -->"), "assets":&assets[..n]
+        }))
+        .unwrap()
+    };
+    let raw = channel("0.1.1+10.1", 4);
+    let release = main_release(&raw, &have).unwrap().unwrap();
+    assert!(release.asset(MCP).is_ok());
+    assert!(main_release(&raw, &release.version).unwrap().is_none());
+    assert!(main_release(&raw, &Version::parse("0.1.2").unwrap())
+        .unwrap()
+        .is_none());
+    assert!(main_release(&channel("0.1.1+10.1", 3), &have).is_err());
+    assert!(main_release(&channel("0.1.1+bad.1", 4), &have).is_err());
+}
+
+#[test]
+fn checking_is_separate_from_background_consent() {
+    let mut settings: Settings = serde_json::from_str(r#"{"auto":true,"asked":true}"#).unwrap();
+    let v = current();
+    assert_eq!(settings.interval(), DAY);
+    assert!(!settings.permits(&v));
+    settings.background = Some(true);
+    assert_eq!(settings.interval(), RETRY);
+    assert!(settings.permits(&v));
+    settings.skip = Some(v.to_string());
+    assert!(!settings.permits(&v));
+    settings.skip = None;
+    settings.auto = false;
+    assert!(!settings.permits(&v));
+}
+
+#[test]
+#[ignore = "downloads the public signed Windows releases into a disposable directory"]
+fn live_signed_updates() -> Res<()> {
+    let cancel = Cancel::default();
+    let http = agent();
+    let have = Version::parse("0.1.0")?;
+    for (endpoint, key) in [("tags/0.0.0-main", MAIN_KEY), ("latest", RELEASE_KEY)] {
+        let raw = get(
+            &http,
+            &cancel,
+            &format!("https://api.github.com/repos/{REPO}/releases/{endpoint}"),
+            TEXT_LIMIT,
+        )?;
+        let release = if key == MAIN_KEY {
+            main_release(&raw, &have)?
+        } else {
+            newer(&raw, &have)?
+        }
+        .ok_or("missing update")?;
+        let dir = crate::fixture::Fixture::new();
+        let exe = dir.0.join(MAIN);
+        for file in [MAIN, MCP] {
+            std::fs::write(dir.0.join(file), b"old")?;
+        }
+        install_with(&release, &cancel, &exe, key, |url, limit| {
+            get(&http, &cancel, url, limit)
+        })?;
+        for file in [MAIN, MCP] {
+            let hash = sha256_file(&dir.0.join(file))?;
+            assert_eq!(
+                release.asset(file)?.digest.as_deref(),
+                Some(format!("sha256:{hash}").as_str())
+            );
+        }
+        println!("Verified and installed {}", release.version);
+    }
+    Ok(())
+}
+
+#[test]
 fn durable_opt_out_survives_other_window_updates_and_fails_closed() {
     let dir = crate::fixture::Fixture::new();
     let path = dir.0.join("updates.json");
@@ -1223,6 +1443,7 @@ fn durable_opt_out_survives_other_window_updates_and_fails_closed() {
     std::fs::write(&path, b"{not valid json").unwrap();
     let mut stale = Settings {
         auto: true,
+        background: None,
         asked: true,
         checked: 0,
         skip: None,

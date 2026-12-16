@@ -14,6 +14,8 @@ Read, write, or do both side by side. Search your notes, follow backlinks, or se
 
 The [setup workflow](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml) rebuilds the wizard on every push to `main`. The installer includes the desktop app, MCP helper and CPU runtime. It is unsigned, so Windows may show an unknown publisher warning.
 
+**Already installed?** In Viro 0.1.0, open Settings → Space → Updates, choose **Check now**, then **Update and restart** once. Choose **Turn on** when Viro asks about automatic installation. Viro checks GitHub hourly while open and installs signed builds from `main` for your next launch. You can keep daily checks only or turn them off. No notes are sent. The wizard is only needed for a new installation.
+
 [Local semantic search](docs/RETRIEVAL.md) is optional. Skip setup to keep using keyword search offline, or choose individual spaces in Settings → Search.
 
 ## Build and run

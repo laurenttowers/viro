@@ -1,6 +1,6 @@
 # Releasing Viro
 
-Installed copies of Viro install a release only if `SHA256SUMS.txt.sig` is a valid Ed25519 signature, by the key in `RELEASE_KEY` (`src/ui/update.rs`), over:
+Installed copies of Viro install a release only if `SHA256SUMS.txt.sig` is a valid Ed25519 signature, by the key in `RELEASE_KEY` for stable versions or `MAIN_KEY` for numbered main builds (`src/ui/update.rs`), over:
 
 ```text
 viro-release
@@ -10,7 +10,15 @@ viro-release
 
 A hash file from the same release only proves the download is intact. The signature proves the release was made by whoever holds the private key, and binding the version stops an old, vulnerable build from being republished under a newer tag.
 
-## One-time setup
+## Signed updates from main
+
+The Windows setup workflow embeds the GitHub run ID and attempt in the desktop version, for example `0.1.1+12345.1`. Always increase the base version for new stable releases. The sign job runs separately without a checkout. Its Ed25519 key is the environment secret `VIRO_MAIN_SIGNING_KEY` in `main-updates`, restricted to the main branch. Keep the stable key separate. Protect main and workflow edits because main can authorize updates. The public key must match both the sign job and `MAIN_KEY`.
+
+The publisher uploads both executables, sums and signature under versioned filenames before changing the update marker on `0.0.0-main`. It retains the previous set for in-flight downloads. Retry by rerunning **all jobs** on current main. For a regression revert the code on main and let a newer run publish the correction. In an incident disable signing, remove the affected secret and distribute a trusted replacement through the stable channel.
+
+Legacy clients discover the one-time 0.1.1 upgrade via GitHub Latest. Its manifest uses the stable key and version 0.1.1 over the same executable hashes as the corresponding main build. New clients also read the rolling release by tag. Run `cargo test --locked --bin viro live_signed_updates -- --ignored --nocapture` after publishing to verify both feeds in disposable directories.
+
+## One-time setup for stable releases
 
 1. **Keep the private key off GitHub's runners except in the publish job.** It is an Ed25519 PEM file. To make a new one:
 
