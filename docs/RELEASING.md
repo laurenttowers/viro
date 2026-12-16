@@ -78,3 +78,38 @@ The `build` job runs on Windows with a read-only token, no cache and no secrets,
 ## Not done yet
 
 The binaries are not Authenticode-signed, so SmartScreen and Smart App Control may warn on first download. Adding it needs a code-signing certificate (for example Azure Trusted Signing) and a signing step in the `publish` job.
+
+## Bundled Windows CPU runtime
+
+The distribution build embeds Microsoft's ONNX Runtime 1.32.0 x64 CPU DLL, MIT license and third-party notices in both binaries. The release ZIP also includes readable copies under ONNXRuntime. Existing signed two-executable updates therefore carry the runtime without adding a third update asset. The model stays optional and is never bundled.
+
+Run these commands from the checkout root in a new PowerShell session to reproduce this build.
+
+```powershell
+. ./scripts/prepare-ort.ps1
+cargo test --lib --locked semantic::runtime::bundled_runtime
+cargo build --release --locked
+```
+
+The preparation script downloads the [Microsoft archive](https://github.com/microsoft/onnxruntime/releases/tag/v1.32.0) only when missing from target. To prepare offline, place the original onnxruntime-win-x64-1.32.0.zip in target. Its SHA-256 is `aaa1d04fcf86bd31e84b90bc0cbde80e632bd0720dcc5d8ba05c4fe45c09d127`. The read-only build job verifies the archive and the build script independently checks every embedded file. When upgrading, update the archive URL, size and digest, build hashes, runtime directory and size, packaging workflow, and smoke test commit identity together. Run the real XS lifecycle test on a machine with the verified model.
+
+```powershell
+cargo test --locked --test semantic -- --include-ignored
+```
+
+The first opted-in inference materializes 20,944,382 bytes under `%LOCALAPPDATA%\Viro\runtime\ort-1.32.0-x64`. The desktop app and MCP reuse this directory. The DLL is compared to the embedded bytes and held read-only through loading. Runtime repair is local. Uninstalling the model leaves this shared application runtime available. An ordinary build without VIRO_ORT_DIR uses the Windows system runtime and needs no preparation. To return to ordinary builds in the same shell, run `Remove-Item Env:VIRO_ORT_DIR`.
+
+## Windows setup builds from main
+
+The [Windows setup workflow](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml) runs on each push to main and on manual dispatch. Each successful run uploads the unsigned V6 setup wizard and SHA256SUMS.txt under a commit-specific artifact name. The workflow has read-only repository permissions. It leaves the published preview, download website and signed updater channel unchanged.
+
+To build the same installer from the repository root on Windows 11 x64, use PowerShell 7 and the normal Rust and Windows SDK prerequisites.
+
+```powershell
+. ./scripts/prepare-ort.ps1
+cargo build --release --locked
+if ($LASTEXITCODE) { throw "Release build failed" }
+./scripts/build-installer.ps1 -FetchCompiler
+```
+
+The script verifies a pinned Inno Setup compiler archive and packages both binaries, the application license, ONNX Runtime notices and first-use instructions. Omit `-FetchCompiler` to use a local Inno Setup 7 compiler. Distribute only `target/installer/Viro-Setup-x64.exe` from the output folder. The inner installer is part of the wizard. Model installation remains optional inside Viro.

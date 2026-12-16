@@ -1,0 +1,7 @@
+using System.Reflection;
+[assembly: AssemblyTitle("Viro Setup")]
+[assembly: AssemblyProduct("Viro")]
+[assembly: AssemblyCompany("Viro contributors")]
+[assembly: AssemblyDescription("Viro Windows installer")]
+[assembly: AssemblyVersion("@VERSION@.0")]
+[assembly: AssemblyFileVersion("@VERSION@.0")]

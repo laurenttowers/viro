@@ -8,6 +8,12 @@ Read, write, or do both side by side. Search your notes, follow backlinks, or se
 
 <p align="center">✦</p>
 
+## Windows setup
+
+Every push to `main` rebuilds the [Windows setup wizard](https://github.com/laurenttowers/viro/actions/workflows/windows-setup.yml). Open a successful run and download its **Viro-Setup-x64** artifact. Extract the ZIP and run `Viro-Setup-x64.exe`. These unsigned builds include the desktop app, MCP helper and CPU runtime. Windows may show an unknown publisher warning. The [published preview](https://github.com/laurenttowers/viro/releases) is updated separately.
+
+[Local semantic search](docs/RETRIEVAL.md) is optional. Skip setup to keep using keyword search offline, or choose individual spaces in Settings → Search.
+
 ## Build and run
 
 You’ll need Rust (MSVC), the Visual C++ build tools, and the Windows SDK.

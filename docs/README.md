@@ -64,6 +64,8 @@ For a larger example, read [Vault Pulse](../examples/plugins/vault-pulse) or [Qu
 
 ## Connect an MCP client
 
+See [local retrieval](RETRIEVAL.md) for hybrid search, section reads, context budgets and per-space model consent.
+
 Build the server on Windows from the repository root:
 
 ```powershell
@@ -100,4 +102,4 @@ The server opens no network port and does not write notes. Your MCP client can s
 | Local MCP process | [src/bin/viro-mcp](../src/bin/viro-mcp) |
 | Tests and Windows CI | [tests](../tests), [CI workflow](../.github/workflows/ci.yml) |
 
-The watcher and parser read the space, and the index feeds the graph, search, and Collections. The editor writes through the authoring/storage path; the rendered preview does not regenerate the Markdown source. MCP launches separately and maintains a read-only index.
+The watcher and parser read the space, and the index feeds the graph, search, and Collections. The editor writes through the authoring/storage path; the rendered preview does not regenerate the Markdown source. MCP verifies source files independently and shares the local vector cache with the desktop app.

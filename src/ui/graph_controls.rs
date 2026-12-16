@@ -144,6 +144,7 @@ impl App {
     }
 
     pub(super) fn graph_filters(&mut self, ui: &mut Ui) {
+        self.semantic_suggestions(ui);
         let filters = &mut self.filters;
         if filters.local {
             let depth = ui.label("Map depth");

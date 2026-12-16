@@ -106,6 +106,9 @@ impl<T> Drop for Job<T> {
 }
 impl<T: Send + 'static> Job<T> {
     pub(super) fn new(work: impl FnOnce(&AtomicBool) -> T + Send + 'static) -> Self {
+        Self::with_token(move |cancel| work(&cancel))
+    }
+    pub(super) fn with_token(work: impl FnOnce(Arc<AtomicBool>) -> T + Send + 'static) -> Self {
         let (sender, receiver) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let token = cancel.clone();
@@ -113,7 +116,7 @@ impl<T: Send + 'static> Job<T> {
             if token.load(Ordering::Relaxed) {
                 return;
             }
-            let result = work(&token);
+            let result = work(token.clone());
             if !token.load(Ordering::Relaxed) {
                 let _ = sender.send(result);
             }
@@ -424,7 +427,7 @@ impl App {
             .recent_options
             .retain(|key, _| self.ws.searches.contains(key));
     }
-    fn open_hit(&mut self, id: usize, offset: Option<usize>, mode: u8) {
+    pub(super) fn open_hit(&mut self, id: usize, offset: Option<usize>, mode: u8) {
         self.remember_query();
         self.close_search();
         if mode == 4 && id < self.g.notes {
@@ -543,6 +546,7 @@ impl App {
         let field = Id::new("note search");
         let mut accept = None;
         if !self.commands.is_open()
+            && !self.knowledge.showing_hits(&self.query)
             && self.results.expanded.is_none()
             && ctx.memory(|m| m.has_focus(field))
         {
@@ -944,6 +948,9 @@ impl App {
             return;
         }
         self.search_controls(ui);
+        if self.hybrid_results(ui) {
+            return;
+        }
         ui.add_space(SPACE_LG);
         if self.query.trim().is_empty() {
             self.search_landing(ui);

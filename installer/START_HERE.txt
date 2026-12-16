@@ -1,0 +1,19 @@
+Start here
+
+1. Open Viro from the Windows Start menu. Viro uses your existing startup
+   or recent space if one is configured. Otherwise, it opens an empty
+   Quick Start folder at %LOCALAPPDATA%\Viro\Quick Start.
+2. To use your own notes, choose Open folder in Viro and pick the folder
+   that holds your Markdown files. Viro does not move the files.
+3. Press Ctrl+N to make a note. Notes stay as ordinary Markdown files.
+
+Uninstalling Viro removes the program and its shortcut, not your notes,
+Quick Start folder, or existing Viro settings. Back up any important notes
+before changing how you store them.
+
+The included viro-mcp.exe is not started or registered by Setup. It's a
+read-only stdio companion you may configure in an MCP client. Only connect
+folders you want that client to read.
+
+Docs: https://github.com/laurenttowers/viro#readme
+Official release files: https://github.com/laurenttowers/viro/releases

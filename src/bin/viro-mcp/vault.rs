@@ -1,8 +1,6 @@
 use serde_json::{json, Value};
-use std::{
-    path::PathBuf,
-    time::{Duration, Instant},
-};
+use std::path::PathBuf;
+use viro::retrieval::{self, accepts, aliases, metadata};
 use viro::{
     graph::{filters::score, Graph, Kind, Node},
     obsidian_uri,
@@ -13,24 +11,7 @@ pub struct Vault {
     root: PathBuf,
     files: Files,
     graph: Graph,
-    /// When file contents were last compared, not just timestamps.
-    verified: Option<Instant>,
-    verify_every: Duration,
-    /// Set whenever a refresh fails or returns an incomplete inventory;
-    /// results are withheld until a complete, verified scan rebuilds `graph`.
-    needs_verified_rebuild: bool,
 }
-/// Timestamps catch normal edits; contents are re-read now and then to catch
-/// tools that restore a file's modification time. `VIRO_MCP_VERIFY_SECONDS`
-/// overrides the interval; 0 re-reads on every call.
-fn verify_every() -> Duration {
-    let seconds = std::env::var("VIRO_MCP_VERIFY_SECONDS")
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(300);
-    Duration::from_secs(seconds)
-}
-
 fn summary(n: &Node) -> Value {
     json!({"title":n.title,"path":n.path,"domain":n.domain,
         "incoming_count":n.incoming.len(),"outgoing_count":n.outgoing.len()})
@@ -42,69 +23,71 @@ impl Vault {
             root,
             files: Files::new(),
             graph: Graph::default(),
-            verified: None,
-            verify_every: verify_every(),
-            needs_verified_rebuild: true,
         }
     }
 
     // Only the launch argument selects a folder. Tool inputs are matched against
     // indexed keys, never opened as filesystem paths.
     pub fn refresh(&mut self) -> Result<usize, String> {
-        // Each tool call refreshes, so a full content read on every call
-        // costs about a second on a 20k-note vault.
-        let verify = self.needs_verified_rebuild
-            || self
-                .verified
-                .is_none_or(|t| t.elapsed() >= self.verify_every);
-        let report = match refresh_index(&self.root, &mut self.files, &[], verify) {
-            Ok(report) => report,
-            Err(e) => {
-                self.needs_verified_rebuild = true;
-                return Err(e);
+        // A file can be locked or rewritten without a timestamp change.
+        // Withhold even metadata until every note can still be read.
+        let report = refresh_index(&self.root, &mut self.files, &[], true)
+            .map_err(|_| "Space unavailable".to_owned())?;
+        if !report.complete || !report.verified {
+            self.graph = Graph::default();
+            self.files.clear();
+            return Err(
+                "Index incomplete. Results withheld until a verified scan completes.".into(),
+            );
+        }
+        if report.changed > 0 || self.graph.files.len() != self.files.len() {
+            self.graph = Graph::build(&self.files)
+        }
+        Ok(report.changed)
+    }
+    pub fn execute(&mut self, name: &str, a: &Value) -> Result<Value, Value> {
+        match name {
+            "get_note" => self.get(a["note"].as_str().unwrap(), a),
+            "search_notes" => Ok(self.search(a["query"].as_str().unwrap().trim(), a)),
+            _ => {
+                let data = retrieval::run(&self.root, &self.graph, name, a)?;
+                // Initial inference can be much slower than a file edit. Do not publish
+                // results from a generation whose inputs have changed during that time.
+                if (data["mode"] == "hybrid"
+                    || data["mode"] == "semantic"
+                    || data["fallback"].is_string())
+                    && self.refresh() != Ok(0)
+                {
+                    return Err(
+                        json!({"error":"Space changed or became inaccessible. Retry with a verified scan."}),
+                    );
+                }
+                Ok(data)
             }
-        };
-        if !report.complete {
-            self.needs_verified_rebuild = true;
-            let detail = report
-                .warnings
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "incomplete scan".into());
-            return Err(format!(
-                "Index incomplete ({} warnings): {detail}. Results withheld until a verified scan completes.",
-                report.warnings.len()
-            ));
         }
-        if self.needs_verified_rebuild {
-            if !report.verified {
-                return Err(
-                    "Index recovery requires a verified scan before returning results.".into(),
-                );
-            }
-            self.graph = Graph::build(&self.files);
-            self.needs_verified_rebuild = false;
-        } else if report.changed > 0 {
-            self.graph = Graph::build(&self.files);
-        }
-        if report.verified {
-            self.verified = Some(Instant::now());
-        }
-        Ok(0)
     }
     fn notes(&self) -> &[Node] {
         &self.graph.nodes[..self.graph.notes]
     }
 
-    pub fn search(&self, query: &str, limit: usize, offset: usize) -> Value {
+    pub fn search(&self, query: &str, a: &Value) -> Value {
+        let limit = a["limit"].as_u64().unwrap_or(20) as usize;
+        let offset = a["offset"].as_u64().unwrap_or(0) as usize;
         let q = query.to_lowercase().replace('\\', "/");
         let mut matches: Vec<_> = self
             .notes()
             .iter()
             .filter_map(|n| {
+                if !accepts(n, a) {
+                    return None;
+                }
                 let title = n.title.to_lowercase();
                 let rank = if title == q || n.search == q {
                     0
+                } else if a["aliases"] == true
+                    && aliases(n).iter().any(|s| s.to_lowercase().contains(&q))
+                {
+                    1
                 } else if let Some(s) = score(&title, &q) {
                     s + 1
                 } else {
@@ -118,23 +101,31 @@ impl Vault {
             .iter()
             .skip(offset)
             .take(limit)
-            .map(|(_, n)| summary(n))
+            .map(|(_, n)| {
+                let mut data = if a["compact"] == true {
+                    json!({"path":n.path,"title":n.title})
+                } else {
+                    summary(n)
+                };
+                metadata(n, &mut data, a);
+                data
+            })
             .collect();
         json!({"total":matches.len(),"offset":offset,"matches":results})
     }
 
-    pub fn get(
-        &self,
-        key: &str,
-        preview: bool,
-        links_limit: usize,
-        links_offset: usize,
-    ) -> Result<Value, Value> {
-        if self.needs_verified_rebuild {
-            return Err(
-                json!({"error":"Index incomplete. Results withheld until a verified scan completes."}),
-            );
-        }
+    pub fn get(&self, key: &str, a: &Value) -> Result<Value, Value> {
+        let preview = a["include_preview"]
+            .as_bool()
+            .unwrap_or(a["compact"] != true);
+        let links_limit = a["links_limit"].as_u64().unwrap_or(100) as usize;
+        let links_offset = a["links_offset"].as_u64().unwrap_or(0) as usize;
+        let incoming_offset = a["incoming_offset"]
+            .as_u64()
+            .map_or(links_offset, |x| x as usize);
+        let outgoing_offset = a["outgoing_offset"]
+            .as_u64()
+            .map_or(links_offset, |x| x as usize);
         let normalized = key.trim().replace('\\', "/");
         let is_path_lookup =
             normalized.contains('/') || normalized.to_ascii_lowercase().ends_with(".md");
@@ -156,7 +147,12 @@ impl Vault {
             self.notes()
                 .iter()
                 .enumerate()
-                .filter(|(_, n)| n.search == exact || n.search.ends_with(&suffix))
+                .filter(|(_, n)| {
+                    n.search == exact
+                        || n.search.ends_with(&suffix)
+                        || a["aliases"] == true
+                            && aliases(n).iter().any(|s| s.to_lowercase() == query)
+                })
                 .collect()
         };
         let [(id, n)] = choices.as_slice() else {
@@ -171,9 +167,17 @@ impl Vault {
             });
         };
         let links = |ids: &[usize], out: bool| {
-            ids.iter()
-                .skip(links_offset)
-                .take(links_limit)
+            let (offset, field) = if out {
+                (outgoing_offset, "outgoing_limit")
+            } else {
+                (incoming_offset, "incoming_limit")
+            };
+            let limit = if a["compact"] == true {
+                0
+            } else {
+                a[field].as_u64().map_or(links_limit, |x| x as usize)
+            };
+            ids.iter().skip(offset).take(limit)
                 .map(|&j| {
                     let target = &self.graph.nodes[j];
                     let pair = if out { (*id, j) } else { (j, *id) };
@@ -203,11 +207,14 @@ impl Vault {
         data["incoming_total"] = json!(incoming_total);
         data["outgoing_total"] = json!(outgoing_total);
         data["incoming_truncated"] =
-            json!(links_offset.saturating_add(incoming.len()) < incoming_total);
+            json!(incoming_offset.saturating_add(incoming.len()) < incoming_total);
         data["outgoing_truncated"] =
-            json!(links_offset.saturating_add(outgoing.len()) < outgoing_total);
+            json!(outgoing_offset.saturating_add(outgoing.len()) < outgoing_total);
         data["incoming"] = json!(incoming);
         data["outgoing"] = json!(outgoing);
+        metadata(n, &mut data, a);
+        data["incoming_offset"] = json!(incoming_offset);
+        data["outgoing_offset"] = json!(outgoing_offset);
         Ok(data)
     }
 }

@@ -47,7 +47,7 @@ const CATEGORIES: [(&str, Icon, &str); 7] = [
     ),
     ("Navigation", Icon::Layers, "sidebar inspector layout icons order toolbar"),
     ("Network", Icon::Graph, "graph groups physics node filters arrows lens map"),
-    ("Search", Icon::Search, "history delay"),
+    ("Search", Icon::Search, "history delay semantic meaning model index embeddings snowflake"),
     ("Shortcuts", Icon::Code, "bindings keys commands keyboard"),
     (
         "Space",
@@ -435,6 +435,7 @@ impl App {
                 |ui| self.graph_controls(ui),
             ),
             SEARCH => {
+                self.knowledge.settings(ui, &self.root);
                 ui_section_card(
                     ui,
                     "Recent searches",

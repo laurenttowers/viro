@@ -112,6 +112,41 @@ fn resolve_rc() -> PathBuf {
         .unwrap_or_else(|| "rc.exe".into())
 }
 
+fn bundle_ort(out: &Path) {
+    use sha2::{Digest, Sha256};
+    println!("cargo:rustc-check-cfg=cfg(bundled_ort)");
+    println!("cargo:rerun-if-env-changed=VIRO_ORT_DIR");
+    let Some(dir) = env::var_os("VIRO_ORT_DIR") else {
+        return;
+    };
+    assert_eq!(env::var("TARGET").unwrap(), "x86_64-pc-windows-msvc");
+    for (name, digest) in [
+        (
+            "onnxruntime.dll",
+            "348c3d29d6995eee37e3451825eaddb7ea7400be3afda6ca2286b12bc775f042",
+        ),
+        (
+            "LICENSE",
+            "c250d6278f0b47a6439fb7592b08b58a55eb9f535aa49a1db63211c3f982b674",
+        ),
+        (
+            "ThirdPartyNotices.txt",
+            "bf8073fd6a112ac2a656bb60799652127e881689e51d37ad20df446cd5188b2d",
+        ),
+    ] {
+        let path = Path::new(&dir).join(name);
+        println!("cargo:rerun-if-changed={}", path.display());
+        let bytes = fs::read(&path).expect("Run scripts/prepare-ort.ps1 first");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(&bytes)),
+            digest,
+            "Unverified {name}"
+        );
+        fs::write(out.join(name), bytes).unwrap();
+    }
+    println!("cargo:rustc-cfg=bundled_ort");
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=src/mark.rs");
     println!("cargo:rerun-if-changed=rust-toolchain.toml");
@@ -119,6 +154,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=VIRO_RC_EXE");
     println!("cargo:rerun-if-env-changed=VIRO_BUILD_MANIFEST_PATH");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    bundle_ort(&out);
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         record_build_inputs(&out, "none", None);
         return;

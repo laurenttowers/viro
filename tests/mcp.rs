@@ -46,12 +46,180 @@ fn stdio_links_refresh_and_boundaries() {
         assert_eq!(init["result"]["protocolVersion"], "2025-06-18");
         send(json!({"jsonrpc":"2.0","method":"notifications/initialized"}));
         let list = send(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
-        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 2);
+        assert_eq!(list["result"]["tools"].as_array().unwrap().len(), 14);
         let mut call = |name: &str, arguments: Value| {
             send(
                 json!({"jsonrpc":"2.0","id":"request","method":"tools/call","params":{"name":name,"arguments":arguments}}),
             )
         };
+        for path in ["Alpha.md", "Beta.md"] {
+            fs::write(dir.join(path), "UniquePageMarker").unwrap();
+        }
+        let mut pages = Vec::new();
+        for offset in 0..2 {
+            let response = call(
+                "build_context",
+                json!({"task":"UniquePageMarker","max_notes":1,"offset":offset}),
+            );
+            let page = &response["result"]["structuredContent"];
+            assert_eq!(page["total"], 2);
+            assert_eq!(page["omitted"], 1 - offset);
+            assert_eq!(page["truncated"], offset == 0);
+            assert_eq!(
+                page["next_offset"],
+                if offset == 0 { json!(1) } else { Value::Null }
+            );
+            assert_eq!(page["results"].as_array().unwrap().len(), 1);
+            pages.push(page["results"][0]["path"].clone());
+        }
+        assert_ne!(pages[0], pages[1]);
+        for path in ["Alpha.md", "Beta.md"] {
+            fs::remove_file(dir.join(path)).unwrap();
+        }
+        fs::write(dir.join("Widget.md"), "RepaintWidget and canvas_layer").unwrap();
+        fs::write(
+            dir.join("Noise.md"),
+            "RepaintWidgets and canvases and player",
+        )
+        .unwrap();
+        for query in ["RepaintWidget", "Widget", "layer", "canvas"] {
+            let result = call("search_content", json!({"query":query,"mode":"lexical"}));
+            let data = &result["result"]["structuredContent"];
+            if query == "RepaintWidget" {
+                assert_eq!(data["total"], 2);
+                assert_eq!(data["results"][0]["reason"], "exact match");
+                assert_eq!(data["results"][1]["reason"], "keyword");
+            } else {
+                assert_eq!(data["total"], 1, "{query}");
+            }
+            assert_eq!(data["results"][0]["path"], "Widget.md");
+        }
+        for path in ["Widget.md", "Noise.md"] {
+            fs::remove_file(dir.join(path)).unwrap();
+        }
+        fs::write(dir.join("Notes.md"), "## Tutorial\nRendering screenshots at high resolution.\n\n```rust\ndraw();\n```\n### Warning\nAvoid memory spikes.\n## Unrelated\n```rust\nother();\n```").unwrap();
+        let result = call(
+            "build_context",
+            json!({"task":"export rendered images","include_code":true,"include_pitfalls":true}),
+        );
+        let rows = result["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert_eq!(rows.len(), 3);
+        assert!(rows
+            .iter()
+            .any(|r| r["excerpt"].as_str().unwrap().contains("draw();")));
+        assert!(rows
+            .iter()
+            .any(|r| r["excerpt"].as_str().unwrap().contains("memory spikes")));
+        assert!(rows
+            .iter()
+            .all(|r| !r["excerpt"].as_str().unwrap().contains("other();")));
+        fs::remove_file(dir.join("Notes.md")).unwrap();
+        let large = format!(
+            "# Example\nUse HugeTest.\n\n```rust\nfn HugeTest() {{ /* {} */ }}\n```\n",
+            "λ".repeat(3200)
+        );
+        fs::write(dir.join("Long.md"), &large).unwrap();
+        let result = call("get_code_examples", json!({"query":"HugeTest"}));
+        let item = &result["result"]["structuredContent"]["results"][0];
+        assert_eq!(item["truncated"], true);
+        let next = &item["continue_with"];
+        let more = call(
+            "read_note",
+            json!({"note":next["note"],"generation":next["generation"],"offset":next["offset"]}),
+        );
+        assert_eq!(
+            more["result"]["structuredContent"]["text"],
+            large[next["offset"].as_u64().unwrap() as usize..]
+        );
+        let result = call(
+            "build_context",
+            json!({"task":"HugeTest","include_code":true}),
+        );
+        let rows = result["result"]["structuredContent"]["results"]
+            .as_array()
+            .unwrap();
+        assert!(rows.iter().any(|r| r["language"] == "rust"));
+        assert!(rows
+            .iter()
+            .any(|r| r["excerpt"].as_str().unwrap().contains("Use HugeTest.")));
+        fs::remove_file(dir.join("Long.md")).unwrap();
+        let fixture_text="---\naliases: [Follow Me]\ndescription: Camera tips\ntags: [mobile]\n---\n# Motion\n## Fix\nAvoid noise. [[INDEX]]\n\n```luau\n# fake\nlocal x = CFrame.Angles(0, yaw, 0)\n```\n## Fix\n🎲 second\n";
+        fs::write(dir.join("one/Motion.md"), fixture_text).unwrap();
+        let outline = call("list_sections", json!({"note":"Motion"}));
+        let sections = &outline["result"]["structuredContent"]["results"];
+        assert_eq!(sections.as_array().unwrap().len(), 3);
+        assert_ne!(sections[1]["section_id"], sections[2]["section_id"]);
+        assert_eq!(sections[1]["code_count"], 1);
+        let section = call(
+            "read_section",
+            json!({"note":"Motion","section_id":sections[2]["section_id"]}),
+        );
+        assert_eq!(
+            section["result"]["structuredContent"]["text"],
+            "## Fix\n🎲 second\n"
+        );
+        let read = call("read_note", json!({"note":"Motion"}));
+        assert_eq!(read["result"]["structuredContent"]["text"], fixture_text);
+        let result = call(
+            "search_notes",
+            json!({"query":"Follow Me","aliases":true,"tag":"mobile","folder":"one"}),
+        );
+        assert_eq!(result["result"]["structuredContent"]["total"], 1);
+        for name in [
+            "search_content",
+            "get_code_examples",
+            "find_symptoms",
+            "get_project_memory",
+        ] {
+            let result = call(name, json!({"query":"CFrame.Angles","tag":"mobile"}));
+            let data = &result["result"]["structuredContent"];
+            assert_eq!(data["results"][0]["path"], "one/Motion.md", "{name}");
+            assert_eq!(data["mode"], "lexical");
+            assert!(data["fallback"].is_string());
+        }
+        let result = call(
+            "build_context",
+            json!({"task":"CFrame.Angles","include_code":true,"max_depth":2,"max_notes":15,"token_budget":8000}),
+        );
+        assert_eq!(
+            result["result"]["structuredContent"]["results"][0]["path"],
+            "one/Motion.md"
+        );
+        let batch = call(
+            "get_notes_batch",
+            json!({"notes":["Motion","one/Motion.md","../Secret"],"view":"full"}),
+        );
+        let results = &batch["result"]["structuredContent"]["results"];
+        assert_eq!(results.as_array().unwrap().len(), 2);
+        assert_eq!(results[0]["text"], fixture_text);
+        assert!(results[1]["error"].is_object());
+        for name in ["get_connections", "explore_graph", "find_related"] {
+            let result = call(name, json!({"note":"Motion"}));
+            assert_eq!(
+                result["result"]["structuredContent"]["results"][0]["path"],
+                "one/INDEX.md"
+            );
+        }
+        fs::rename(dir.join("one/Motion.md"), dir.join("one/New.md")).unwrap();
+        assert_eq!(
+            call("read_note", json!({"note":"Motion"}))["result"]["isError"],
+            true
+        );
+        fs::write(dir.join("one/New.md"), "changed").unwrap();
+        assert_eq!(
+            call(
+                "read_section",
+                json!({"note":"New","section_id":sections[2]["section_id"]})
+            )["result"]["isError"],
+            true
+        );
+        fs::remove_file(dir.join("one/New.md")).unwrap();
+        assert_eq!(
+            call("read_note", json!({"note":"New"}))["result"]["isError"],
+            true
+        );
         let response = call("get_note", json!({"note":"a"}));
         let note = &response["result"]["structuredContent"];
         assert_eq!(note["tags"], json!(["demo"]));

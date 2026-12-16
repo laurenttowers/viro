@@ -1,5 +1,7 @@
 pub mod graph;
 pub mod parse;
+pub mod retrieval;
+pub mod semantic;
 use percent_encoding::{utf8_percent_encode, NON_ALPHANUMERIC};
 use std::path::Path;
 pub fn obsidian_uri(root: &Path, path: &str) -> String {

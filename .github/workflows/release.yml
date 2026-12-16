@@ -99,7 +99,12 @@ jobs:
       - name: Build release binaries
         env:
           VIRO_BUILD_MANIFEST_PATH: ${{ github.workspace }}/dist/build-inputs.json
-        run: cargo build --release --locked
+        shell: pwsh
+        run: |
+          . ./scripts/prepare-ort.ps1
+          cargo test --lib --locked semantic::runtime::bundled_runtime
+          if ($LASTEXITCODE) { throw "Bundled CPU runtime test failed" }
+          cargo build --release --locked
       - name: Package
         shell: pwsh
         run: |
@@ -121,6 +126,8 @@ jobs:
             try {
               $entries = @(
                 @{ Name = "LICENSE"; Path = "$PWD/LICENSE" },
+                @{ Name = "ONNXRuntime/LICENSE"; Path = "$PWD/target/onnxruntime-win-x64-1.32.0/LICENSE" },
+                @{ Name = "ONNXRuntime/ThirdPartyNotices.txt"; Path = "$PWD/target/onnxruntime-win-x64-1.32.0/ThirdPartyNotices.txt" },
                 @{ Name = "README.md"; Path = "$PWD/README.md" },
                 @{ Name = "viro-mcp.exe"; Path = "$PWD/dist/viro-mcp.exe" },
                 @{ Name = "viro.exe"; Path = "$PWD/dist/viro.exe" }
@@ -157,6 +164,7 @@ jobs:
             target               = if ($buildInputs) { $buildInputs.target } else { "x86_64-pc-windows-msvc" }
             windows_sdk          = if ($buildInputs) { $buildInputs.windows_sdk } else { "unknown" }
             rc_exe               = if ($buildInputs) { $buildInputs.rc_exe } else { "unknown" }
+            onnxruntime          = '1.32.0 windows-x64 CPU'
             runner_os            = $env:RUNNER_OS
             runner_image_os      = $env:ImageOS
             runner_image_version = $env:ImageVersion
@@ -199,6 +207,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout-cone-mode: false
           sparse-checkout: |
             src/ui/update.rs
             .github/release-key-rotation.json
@@ -223,30 +232,30 @@ jobs:
           # exact-tag key-rotation bridge plan.
           public=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | od -An -tx1 | tr -d ' \n')
           expected_signer=$(python3 - "$GITHUB_REF_NAME" <<'PY'
-import json, re, sys
+          import json, re, sys
 
-tag = sys.argv[1]
-update_src = open("src/ui/update.rs", encoding="utf-8").read()
-match = re.search(r'const RELEASE_KEY: &str = "([0-9a-f]{64})";', update_src)
-if not match:
-    sys.exit("Could not find RELEASE_KEY in src/ui/update.rs")
-embedded_key = match.group(1)
+          tag = sys.argv[1]
+          update_src = open("src/ui/update.rs", encoding="utf-8").read()
+          match = re.search(r'const RELEASE_KEY: &str = "([0-9a-f]{64})";', update_src)
+          if not match:
+              sys.exit("Could not find RELEASE_KEY in src/ui/update.rs")
+          embedded_key = match.group(1)
 
-plan = json.load(open(".github/release-key-rotation.json", encoding="utf-8"))
-bridge = plan.get("bridge")
-if bridge is None:
-    print(embedded_key)
-else:
-    if bridge.get("tag") != tag:
-        sys.exit(f"Key rotation bridge tag {bridge.get('tag')!r} does not match {tag!r}")
-    if bridge.get("embedded_key") != embedded_key:
-        sys.exit("Key rotation bridge embedded_key does not match RELEASE_KEY in src/ui/update.rs")
-    signer = bridge.get("signer_key", "")
-    if not re.fullmatch(r"[0-9a-f]{64}", signer) or signer == embedded_key:
-        sys.exit("Key rotation bridge signer_key must be a distinct 64-hex Ed25519 public key")
-    print(signer)
-PY
-)
+          plan = json.load(open(".github/release-key-rotation.json", encoding="utf-8"))
+          bridge = plan.get("bridge")
+          if bridge is None:
+              print(embedded_key)
+          else:
+              if bridge.get("tag") != tag:
+                  sys.exit(f"Key rotation bridge tag {bridge.get('tag')!r} does not match {tag!r}")
+              if bridge.get("embedded_key") != embedded_key:
+                  sys.exit("Key rotation bridge embedded_key does not match RELEASE_KEY in src/ui/update.rs")
+              signer = bridge.get("signer_key", "")
+              if not re.fullmatch(r"[0-9a-f]{64}", signer) or signer == embedded_key:
+                  sys.exit("Key rotation bridge signer_key must be a distinct 64-hex Ed25519 public key")
+              print(signer)
+          PY
+          )
           if [ "$public" != "$expected_signer" ]; then
             echo "VIRO_RELEASE_KEY public key ($public) does not match expected signer ($expected_signer) for $GITHUB_REF_NAME"
             exit 1

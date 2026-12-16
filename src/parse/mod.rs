@@ -96,6 +96,92 @@ pub fn is_hidden_metadata(_: &std::fs::Metadata) -> bool {
     false
 }
 
+fn checked_root(root: &Path) -> std::io::Result<std::path::PathBuf> {
+    let absolute = std::path::absolute(root)?;
+    for ancestor in absolute.ancestors() {
+        if is_redirect(&ancestor.symlink_metadata()?) {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+    }
+    absolute.canonicalize()
+}
+
+// Resolve relative names under the already authorized canonical directory. A
+// directory can be replaced after enumeration, so inspect the opened handle.
+fn read_source(root: &Path, name: &str) -> std::io::Result<Vec<u8>> {
+    use std::io::{ErrorKind, Read};
+    let mut path = root.to_owned();
+    let mut parts = Path::new(name).components().peekable();
+    while let Some(part) = parts.next() {
+        let std::path::Component::Normal(part) = part else {
+            return Err(ErrorKind::PermissionDenied.into());
+        };
+        path.push(part);
+        if parts.peek().is_some() {
+            let meta = path.symlink_metadata()?;
+            if excluded_directory(part) || is_redirect(&meta) || is_hidden_metadata(&meta) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let mut file = opts.open(&path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() || is_hidden_metadata(&meta) || is_redirect(&meta) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let mut buf = vec![0u16; path.as_os_str().len() + 2];
+        // SAFETY: file owns the open handle, buf contains the stated number of UTF-16 units.
+        let n = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if n == 0 || n >= buf.len() || std::ffi::OsString::from_wide(&buf[..n]) != path.as_os_str()
+        {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+    }
+    #[cfg(not(windows))]
+    if path.canonicalize()? != path {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Check a watcher generation without rebuilding its graph. A lock or ACL
+/// change need not trigger a watcher event.
+pub fn sources_current(
+    root: &Path,
+    g: &crate::graph::Graph,
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let Ok(root) = checked_root(root) else {
+        return false;
+    };
+    g.nodes[..g.notes].par_iter().all(|n| {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return false;
+        }
+        read_source(&root, &n.path).is_ok_and(|bytes| {
+            let text = decode(bytes);
+            let text = text.trim_start_matches('\u{feff}');
+            text == n.info.source.as_ref()
+                || (text.contains("\r\n") && text.replace("\r\n", "\n") == n.info.source.as_ref())
+        })
+    })
+}
+
 pub fn refresh_index(
     root: &Path,
     files: &mut Files,
@@ -120,7 +206,8 @@ pub fn refresh_index_cancellable(
     stop: &std::sync::atomic::AtomicBool,
 ) -> Result<Refresh, String> {
     let cancelled = || stop.load(std::sync::atomic::Ordering::Relaxed);
-    if !root.is_dir() {
+    let authorized = checked_root(root).map_err(|_| "Space directory unavailable")?;
+    if !authorized.is_dir() {
         return Err("Space directory unavailable".into());
     }
     let changed: std::collections::HashSet<_> = changed
@@ -215,7 +302,7 @@ pub fn refresh_index_cancellable(
                 return None;
             }
             let data = if markdown {
-                let bytes = match std::fs::read(root.join(n)) {
+                let bytes = match read_source(&authorized, n) {
                     Ok(raw) => decode(raw),
                     Err(e) => return Some((n, Err(format!("{n}: {e}")))),
                 };
@@ -421,15 +508,27 @@ fn tag(t: &str) -> String {
 #[cfg(test)]
 mod tests;
 fn hidden(e: &walkdir::DirEntry) -> bool {
-    e.metadata().is_ok_and(|m| is_hidden_walk_metadata(&m))
+    e.file_type().is_symlink() || e.metadata().is_ok_and(|m| is_hidden_walk_metadata(&m))
 }
-// walkdir 3 returns its own Metadata type, so the hidden-attribute check is repeated for it.
+// walkdir 3 has a distinct Metadata type. Exclude hidden entries and reparse points.
 #[cfg(windows)]
 fn is_hidden_walk_metadata(meta: &walkdir::Metadata) -> bool {
     use walkdir::os::windows::MetadataExt;
-    meta.file_attributes() & 2 != 0
+    meta.file_attributes() & (2 | 0x400) != 0
 }
 #[cfg(not(windows))]
 fn is_hidden_walk_metadata(_: &walkdir::Metadata) -> bool {
     false
+}
+
+fn is_redirect(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink()
+    }
 }

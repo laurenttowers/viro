@@ -33,6 +33,7 @@ mod workspace;
 use workspace::*;
 mod canvas;
 pub mod gpu;
+mod knowledge;
 mod panels;
 mod reader;
 mod refactor;
@@ -83,6 +84,7 @@ pub struct App {
     replace: replace::State,
     folio: folio::Folio,
     update: update::Updater,
+    knowledge: knowledge::State,
     lua: extensions::lua::Engine,
     platform: platform::Platform,
     pending_root: Option<PathBuf>,
@@ -227,6 +229,8 @@ impl App {
             ws.section = 0;
             ws.right = false;
         }
+        let knowledge =
+            knowledge::State::start(&root, writer.is_some() && last_saved.is_empty() && !safe);
         let mut platform = platform::Platform::new(&ws.extensions, profile, safe);
         if !repaired.is_empty() {
             platform.notify(
@@ -275,6 +279,7 @@ impl App {
             }
         });
         Self {
+            knowledge,
             author: author::Desk::open(&root, writer.is_some() && !restore_error),
             batch: None,
             rename: None,
@@ -470,6 +475,9 @@ impl App {
                 self.platform.warning(INDEX_ATTENTION_WARNING);
             }
             self.error = update.error;
+            if update.graph.is_some() || error_changed {
+                self.knowledge.invalidate(self.error.is_empty());
+            }
             if update.media_changed || uncertain_media {
                 self.invalidate_media(ctx);
             }
@@ -796,6 +804,12 @@ impl eframe::App for App {
         }
         self.platform.overlays(ctx, &self.ws);
         self.update.bar(ctx);
+        self.knowledge.frame(
+            ctx,
+            &self.root,
+            &self.g,
+            self.worker.is_some() && self.error.is_empty(),
+        );
         self.poll_search(ctx);
         self.poll_records_export(ctx);
         if self.route.poll(ctx) {

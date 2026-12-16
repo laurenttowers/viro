@@ -602,6 +602,19 @@ impl App {
         let (draw, recycled) = marks.commit(&mut self.graph_runtime.gpu_slots[slot]);
         scratch.instances = recycled;
         paint.add(eframe::egui_wgpu::Callback::new_paint_callback(rect, draw));
+        if let Some(i) = self.selected.filter(|&i| visible.get(i) == Some(&true)) {
+            for j in self.knowledge.edges(&g, self.selected) {
+                if visible.get(j) == Some(&true) {
+                    let dash = (screen[i].distance(screen[j]) / 300.).max(6.);
+                    paint.extend(Shape::dashed_line(
+                        &[screen[i], screen[j]],
+                        Stroke::new(1.5_f32, tokens().lavender),
+                        dash,
+                        dash * 0.8,
+                    ));
+                }
+            }
+        }
         scratch.occupied.clear();
         // Keep the dense graph budget unchanged. On small maps, try above the node
         // when a neighbouring disk would obscure the label below it.
