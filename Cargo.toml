@@ -30,7 +30,7 @@ ureq = { version = "=3.6.0", default-features = false, features = ["rustls", "gz
 semver = { version = "1", features = ["serde"] }
 url = "2"
 unicode-segmentation = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 # Already in the tree through rustls; verifies release signatures.
 ring = "0.17"
 
@@ -38,4 +38,4 @@ ring = "0.17"
 windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_Storage_FileSystem", "Win32_System_SystemInformation"] }
 
 [build-dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
